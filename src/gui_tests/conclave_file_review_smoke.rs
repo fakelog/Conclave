@@ -2629,3 +2629,247 @@ fn exercise_mixed_picker(cx: &mut gpui_kit::TestAppContext) {
     })
     .unwrap();
 }
+
+#[test]
+fn native_eight_reviewed_attachment_chips_scroll_and_remove_last() {
+    std::thread::Builder::new()
+        .name("conclave-eight-chips".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            for (width, height) in [(1440., 900.), (1024., 768.)] {
+                exercise_eight_attachment_chips(width, height);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_eight_attachment_chips(width: f32, height: f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let long_name = "第八附件-очень-длинное-имя-東京-Ω-attachment.txt";
+    let names = (1..=7)
+        .map(|n| format!("attachment-{n:02}.txt"))
+        .chain(std::iter::once(long_name.to_owned()))
+        .collect::<Vec<_>>();
+    let paths = names
+        .iter()
+        .map(|name| dir.path().join(name))
+        .collect::<Vec<_>>();
+    for (index, path) in paths.iter().enumerate() {
+        std::fs::write(path, format!("synthetic file {index}\n")).unwrap();
+    }
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut a = Account::new(
+        "Attachment fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("eight-chip-profile".into());
+    a.remote_room = Some("eight-chip-room".into());
+    let id = a.id;
+    let mut data = Snapshot::default();
+    data.add_account(a).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let caption = "Retain this caption exactly.";
+    let last = paths.last().unwrap();
+    let raw =
+        serde_json::to_vec(&(last.as_os_str().to_string_lossy(), long_name, "text/plain")).unwrap();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &raw);
+    let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let remove = SharedString::from(format!("composer-remove-file-{hash}"));
+    let last_chip = SharedString::from(format!("composer-chip-{remove}"));
+    let capture = |cx: &mut gpui_kit::HeadlessAppContext, state: &str| {
+        if let Ok(root) = std::env::var("CONCLAVE_EIGHT_CHIPS_SCREENSHOTS") {
+            let image = cx
+                .capture_screenshot(handle)
+                .expect("actual GPUI attachment frame");
+            assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+            let stem = format!(
+                "{root}/eight-chips-{state}-{}x{}",
+                width as u32, height as u32
+            );
+            image.save(format!("{stem}-native.png")).unwrap();
+            image::imageops::resize(
+                &image,
+                width as u32,
+                height as u32,
+                image::imageops::FilterType::Lanczos3,
+            )
+            .save(format!("{stem}.png"))
+            .unwrap();
+        }
+    };
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(id, "synthetic-local-only".into())
+                .unwrap();
+            v.dot_pane = DotPane::Chat;
+            v.inspector = false;
+            v.composer.update(cx, |i, cx| i.set_value(caption, w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        platform_composer_drop(w, cx, paths.clone());
+        assert_eq!(
+            view.read(cx).picked_dot_files.as_ref().unwrap().paths,
+            paths
+        );
+        assert!(view.read(cx).dot_files.is_none());
+        w.render_frame(cx);
+        w.click("composer-attachment-review", cx);
+        for _ in 0..40 {
+            let control = w.find("dot-files-review");
+            let b = control.bounds();
+            let area = w.find("workbench-scroll").bounds();
+            if control.visible()
+                && b.origin.y >= area.origin.y
+                && b.origin.y + b.size.height <= area.origin.y + area.size.height
+            {
+                break;
+            }
+            let delta = if b.origin.y < area.origin.y {
+                160.
+            } else {
+                -160.
+            };
+            w.scroll(
+                "workbench-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(delta))),
+                cx,
+            );
+            w.render_frame(cx);
+        }
+        assert!(w.find("dot-files-review").visible());
+        w.click("dot-files-review", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let old_rows = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let reviewed = v.dot_files.as_ref().unwrap();
+            assert_eq!(
+                reviewed
+                    .journal
+                    .files
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>(),
+                names.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+            assert_eq!(v.composer.read(cx).value().as_ref(), caption);
+            assert!(w.find("conversation-composer-frame").visible() && w.find("send").visible());
+            assert_eq!(w.find("send").disabled(), Some(true));
+            let area = w.find("composer-file-chips").bounds();
+            assert!(area.size.height <= px(144.));
+            let b = w.find(last_chip.clone()).bounds();
+            assert!(
+                b.origin.y + b.size.height > area.origin.y + area.size.height,
+                "the actual last card should require scrolling"
+            );
+            assert!(w.find("messages").bounds().size.height >= px(250.));
+            v.dot_files_input.read(cx).value().to_string()
+        })
+        .unwrap();
+    capture(&mut cx, "before-scroll");
+    cx.update_window(handle, |_, w, cx| {
+        let mut fully_visible = false;
+        for _ in 0..24 {
+            w.render_frame(cx);
+            let area = w.find("composer-file-chips").bounds();
+            let chip = w.find(last_chip.clone());
+            let button = w.find(remove.clone());
+            if chip.visible()
+                && button.visible()
+                && [chip.bounds(), button.bounds()].iter().all(|b| {
+                    b.origin.y >= area.origin.y
+                        && b.origin.y + b.size.height <= area.origin.y + area.size.height
+                        && b.origin.x >= area.origin.x
+                        && b.origin.x + b.size.width <= area.origin.x + area.size.width
+                })
+            {
+                fully_visible = true;
+                break;
+            }
+            w.scroll(
+                "composer-file-chips",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-100.))),
+                cx,
+            );
+        }
+        assert!(
+            fully_visible,
+            "{width}x{height}: final reviewed chip is not fully reachable via scrolling"
+        );
+        assert!(w.find("conversation-composer-frame").visible() && w.find("send").visible());
+        assert_ne!(w.find(remove.clone()).disabled(), Some(true));
+        assert_eq!(
+            w.find(remove.clone()).label(),
+            Some(format!("Remove {long_name}").as_str())
+        );
+        assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), caption);
+    })
+    .unwrap();
+    capture(&mut cx, "last-visible");
+    cx.update_window(handle, |_, w, cx| {
+        w.click(remove.clone(), cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, paths[..7]);
+        let expected = old_rows.lines().take(7).collect::<Vec<_>>().join("\n");
+        assert_eq!(v.dot_files_input.read(cx).value().as_ref(), expected);
+        assert!(v.dot_files.is_none() && v.busy.is_empty());
+        assert_eq!(v.composer.read(cx).value().as_ref(), caption);
+        assert!(w.try_find(last_chip.clone()).is_none());
+        assert!(w.find("conversation-composer-frame").visible() && w.find("send").visible());
+        assert_eq!(w.find("send").disabled(), Some(true));
+        assert!(v.data.messages(id).is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    capture(&mut cx, "last-removed");
+    println!(
+        "Eight reviewed chips {width}x{height}: actual last card scrolled/reached/removed, retained seven exact grants and caption, old review invalidated."
+    );
+}
