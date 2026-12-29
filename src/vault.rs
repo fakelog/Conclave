@@ -2,14 +2,14 @@
 //! No OS keychain migration, browser profile access or background login.
 //! Format: fixed magic/version, random 16-byte salt + 24-byte XChaCha nonce,
 //! authenticated ciphertext. Password, derived keys and plaintext are ephemeral.
-use crate::{Credentials, Error, Id, Result};
+use crate::{Credentials, Error, Id, Result, Store};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -29,6 +29,40 @@ impl Vault {
     }
     pub fn exists(&self) -> bool {
         self.path.is_file()
+    }
+    /// A directory may contain independently locked workspace files that
+    /// share the existing sibling vault. Hold the vault's own cooperative
+    /// sidecar lock across authenticated read/merge/write, not just rename.
+    /// Retain existing records whose IDs are absent from this workspace:
+    /// absence is not consent to purge an encrypted credential.
+    pub fn save_session(
+        &self,
+        password: &str,
+        mut current: Credentials,
+        account_ids: &BTreeSet<Id>,
+    ) -> Result<()> {
+        let lease = Store::new(self.path.clone()).lock()?;
+        let vault = Self::new(lease.path().to_owned());
+        let mut merged = match fs::symlink_metadata(&vault.path) {
+            Ok(meta) if meta.is_file() => vault.open(password)?,
+            Ok(_) => return Err(Error::Local),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Credentials::default(),
+            Err(_) => return Err(Error::Local),
+        };
+        // Never introduce orphaned session values; do not silently delete
+        // any previously stored record (including an older workspace).
+        current.retain_accounts(account_ids);
+        merged.merge(current);
+        vault.save(password, &merged)
+    }
+    /// Only the selected workspace's exact account IDs become available to
+    /// the session; other encrypted records stay local and untouched.
+    pub fn open_session(&self, password: &str, account_ids: &BTreeSet<Id>) -> Result<Credentials> {
+        let lease = Store::new(self.path.clone()).lock()?;
+        let vault = Self::new(lease.path().to_owned());
+        let mut loaded = vault.open(password)?;
+        loaded.retain_accounts(account_ids);
+        Ok(loaded)
     }
     pub(crate) fn key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         if password.chars().count() < 12 || password.len() > 1024 {
@@ -173,5 +207,185 @@ mod tests {
         b[n - 1] ^= 1;
         fs::write(&file, b).unwrap();
         assert!(v.open("an example vault passphrase").is_err());
+    }
+}
+
+#[cfg(test)]
+mod workspace_session_tests {
+    use super::*;
+    use crate::{Account, Provider, Snapshot};
+
+    const PASS: &str = "synthetic-local-vault-passphrase";
+
+    fn workspace(path: PathBuf, name: &str) -> (Store, Id, Credentials) {
+        let store = Store::new(path).lock().unwrap();
+        let mut state = Snapshot::default();
+        let account = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = account.id;
+        state.add_account(account).unwrap();
+        store.save(&state).unwrap();
+        let mut keys = Credentials::default();
+        keys.set(id, format!("synthetic-workspace-{name}")).unwrap();
+        (store, id, keys)
+    }
+
+    #[test]
+    fn independent_workspace_saves_preserve_encrypted_records_and_unlock_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a_store, a, a_keys) = workspace(dir.path().join("workspace.json"), "A");
+        let (b_store, b, mut b_keys) = workspace(dir.path().join("second.json"), "B");
+        let path = a_store.path().with_file_name("credentials.vault");
+        assert_eq!(path, b_store.path().with_file_name("credentials.vault"));
+        let a_vault = Vault::new(path.clone());
+        let b_vault = Vault::new(b_store.path().with_file_name("credentials.vault"));
+        let a_ids = BTreeSet::from([a]);
+        let b_ids = BTreeSet::from([b]);
+        // Two valid workspace stores hold simultaneous locks. Each save
+        // authenticates and modifies the same historical file, without
+        // renaming/migrating it or silently pruning unrelated entries.
+        a_vault.save_session(PASS, a_keys.clone(), &a_ids).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(a_vault.open_session(PASS, &b_ids).unwrap().is_empty());
+        let orphan = Id::new_v4();
+        b_keys
+            .set(orphan, "synthetic-unowned-value".into())
+            .unwrap();
+        b_vault.save_session(PASS, b_keys.clone(), &b_ids).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), before);
+        let assert_local = |vault: &Vault, ids: &BTreeSet<Id>, id: Id, value: &str| {
+            let local = vault.open_session(PASS, ids).unwrap();
+            assert_eq!(local.len(), 1);
+            assert_eq!(local.get(id).unwrap().as_str(), value);
+        };
+        assert_local(&a_vault, &a_ids, a, "synthetic-workspace-A");
+        assert_local(&b_vault, &b_ids, b, "synthetic-workspace-B");
+        assert!(!a_vault.open(PASS).unwrap().contains(orphan));
+        // Simulate another explicit local save after a local account was
+        // removed from this workspace: absence cannot select a vault purge.
+        a_vault
+            .save_session(PASS, Credentials::default(), &BTreeSet::new())
+            .unwrap();
+        assert!(
+            a_vault
+                .open_session(PASS, &BTreeSet::new())
+                .unwrap()
+                .is_empty()
+        );
+        assert_local(&a_vault, &a_ids, a, "synthetic-workspace-A");
+        let mut updated = a_keys;
+        updated
+            .set(a, "synthetic-workspace-A-updated".into())
+            .unwrap();
+        a_vault.save_session(PASS, updated, &a_ids).unwrap();
+        assert_local(&a_vault, &a_ids, a, "synthetic-workspace-A-updated");
+        assert_local(&b_vault, &b_ids, b, "synthetic-workspace-B");
+        assert_eq!(a_store.load().unwrap().accounts[0].id, a);
+        assert_eq!(b_store.load().unwrap().accounts[0].id, b);
+    }
+
+    #[test]
+    fn vault_session_lock_contention_and_wrong_password_leave_bytes_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, id, keys) = workspace(dir.path().join("workspace.json"), "A");
+        let path = store.path().with_file_name("credentials.vault");
+        let vault = Vault::new(path.clone());
+        let ids = BTreeSet::from([id]);
+        vault.save_session(PASS, keys.clone(), &ids).unwrap();
+        let before = fs::read(&path).unwrap();
+        let held = Store::new(path.clone()).lock().unwrap();
+        assert!(matches!(
+            vault.save_session(PASS, keys.clone(), &ids),
+            Err(Error::WorkspaceLocked)
+        ));
+        assert!(matches!(
+            vault.open_session(PASS, &ids),
+            Err(Error::WorkspaceLocked)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(held);
+        assert!(
+            vault
+                .save_session("synthetic-wrong-vault-passphrase", keys.clone(), &ids)
+                .is_err()
+        );
+        assert!(
+            vault
+                .open_session("synthetic-wrong-vault-passphrase", &ids)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // The ordinary workspace lease remains held and distinct.
+        assert!(matches!(
+            Store::new(store.path().to_owned()).lock(),
+            Err(Error::WorkspaceLocked)
+        ));
+        vault.save_session(PASS, keys, &ids).unwrap();
+        assert_eq!(vault.open_session(PASS, &ids).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merged_vault_cap_fails_without_pruning_or_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, id, keys) = workspace(dir.path().join("workspace.json"), "new");
+        let path = store.path().with_file_name("credentials.vault");
+        let vault = Vault::new(path.clone());
+        let mut old = Credentials::default();
+        let mut old_ids = BTreeSet::new();
+        for i in 0..512 {
+            let old_id = Id::new_v4();
+            old_ids.insert(old_id);
+            old.set(old_id, format!("synthetic-other-{i}")).unwrap();
+        }
+        vault.save(PASS, &old).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            vault.save_session(PASS, keys, &BTreeSet::from([id])),
+            Err(Error::Limit)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(vault.open_session(PASS, &old_ids).unwrap().len(), 512);
+        assert!(
+            vault
+                .open_session(PASS, &BTreeSet::from([id]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_session_rejects_symlink_existing_vault_or_lock() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, id, keys) = workspace(dir.path().join("workspace.json"), "A");
+        let path = store.path().with_file_name("credentials.vault");
+        let target = dir.path().join("existing.vault");
+        Vault::new(target.clone()).save(PASS, &keys).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        symlink(&target, &path).unwrap();
+        let vault = Vault::new(path.clone());
+        let ids = BTreeSet::from([id]);
+        assert!(vault.save_session(PASS, keys.clone(), &ids).is_err());
+        assert!(vault.open_session(PASS, &ids).is_err());
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::remove_file(&path).unwrap();
+        let sidecar = dir.path().join("credentials.vault.dotpool-lock");
+        symlink(&target, &sidecar).unwrap();
+        assert!(vault.save_session(PASS, keys, &ids).is_err());
+        assert!(vault.open_session(PASS, &ids).is_err());
+        assert!(!path.exists());
+        assert!(
+            fs::symlink_metadata(sidecar)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(target).unwrap(), bytes);
     }
 }

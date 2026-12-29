@@ -76,7 +76,7 @@ impl View {
             review.account().name
         );
         let description = format!(
-            "Local account {id}. {} {} Only this unused local account is removed. No conversation, schedule, group history, remote profile, sign-out or revocation. The encrypted vault is not changed: an older stored credential may remain there until you explicitly save the vault. It cannot be installed for this removed local ID.",
+            "Local account {id}. {} {} Only this unused local account is removed. No conversation, schedule, group history, remote profile, sign-out or revocation. The encrypted vault is not changed: an older encrypted entry may remain but cannot be installed for this removed local ID. Saving other accounts does not purge it.",
             if review.pinned() {
                 "Its local sidebar pin will be removed."
             } else {

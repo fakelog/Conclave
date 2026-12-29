@@ -3602,19 +3602,10 @@ impl View {
         let task = cx.background_executor().spawn(async move {
             let vault = conclave::vault::Vault::new(path);
             if save {
-                let mut merged = if vault.exists() {
-                    vault.open(&password)?
-                } else {
-                    Credentials::default()
-                };
-                merged.merge(current);
-                merged.retain_accounts(&ids);
-                vault.save(&password, &merged)?;
-                Ok(merged)
+                vault.save_session(&password, current, &ids)?;
+                Ok(Credentials::default())
             } else {
-                let mut loaded = vault.open(&password)?;
-                loaded.retain_accounts(&ids);
-                Ok(loaded)
+                vault.open_session(&password, &ids)
             }
         });
         cx.spawn(async move |weak, cx| {
