@@ -146,6 +146,20 @@ impl FastMemoryPlan {
             state.adapter_for_active(&self.account, crate::active_route::RouteUse::Management)?;
         self.collect_with_adapter(adapter, secret, cancel)
     }
+    /// Synthetic local observation only, no adapter or network.
+    #[cfg(feature = "desktop-smoke")]
+    #[doc(hidden)]
+    pub fn collect_desktop_fixture(&self) -> Result<FastMemoryDocument> {
+        let a = &self.account;
+        if a.remote_profile.as_deref() != Some("verified-memory-fixture-profile")
+            || a.remote_room.as_deref() != Some("verified-memory-fixture-room")
+            || a.dot_account_id.as_deref() != Some("verified-memory-fixture-workspace")
+        {
+            return Err(Error::Conflict);
+        }
+        let (global, _) = crate::dot::verified_memory_observation_for_desktop_fixture(a)?;
+        self.render_observed(&global, 100, None, None)
+    }
     fn collect_with_adapter(
         &self,
         adapter: Adapter,

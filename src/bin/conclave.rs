@@ -82,6 +82,8 @@ mod group_text_reference;
 mod mcp_import_dialog;
 #[path = "conclave/mcp_remove_dialog.rs"]
 mod mcp_remove_dialog;
+#[path = "conclave/memory_fast_export.rs"]
+mod memory_fast_export;
 #[path = "conclave/memory_local_chooser.rs"]
 mod memory_local_chooser;
 #[path = "conclave/memory_migration.rs"]
@@ -2076,6 +2078,11 @@ struct View {
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
     dot_memory_path: Entity<InputState>,
+    fast_memory_path: memory_fast_export::PathState,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    fast_memory_fixture_hold: bool,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    fast_memory_fixture: Option<memory_fast_export::HeldFastMemory>,
     verified_memory_pending: Option<memory_verified_export::VerifiedMemoryPending>,
     verified_memory_review: Option<memory_verified_export::VerifiedMemoryReview>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2752,8 +2759,16 @@ impl View {
         let dot_memory_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute private .md path"));
         cx.observe(&dot_memory_path, |this, _, cx| {
+            this.reconcile_fast_memory_path(false, cx);
             this.reconcile_verified_memory_path(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&dot_memory_path, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.reconcile_fast_memory_path(true, cx);
+                cx.notify();
+            }
         })
         .detach();
         let dot_memory_source_path =
@@ -3016,6 +3031,11 @@ impl View {
             dot_workspace_id,
             dot_download_path,
             dot_memory_path,
+            fast_memory_path: memory_fast_export::PathState::default(),
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            fast_memory_fixture_hold: false,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            fast_memory_fixture: None,
             verified_memory_pending: None,
             verified_memory_review: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -4895,64 +4915,6 @@ impl View {
                     },
                 ),
         )
-    }
-    fn export_dot_memory_snapshot(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id)
-            || self.proxy_locked(id)
-            || self.vault_busy
-            || self.busy.contains_key(&id)
-        {
-            return;
-        }
-        let path = std::path::PathBuf::from(self.dot_memory_path.read(cx).value().to_string());
-        let destination = match conclave::export::PinnedOutput::markdown(&path) {
-            Ok(destination) => destination,
-            Err(e) => {
-                self.status = e.to_string();
-                cx.notify();
-                return;
-            }
-        };
-        let plan = match conclave::dot_memory_snapshot::FastMemoryPlan::new(&self.data, id) {
-            Ok(plan) => plan,
-            Err(e) => {
-                self.status = e.to_string();
-                cx.notify();
-                return;
-            }
-        };
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        let credential_pin = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.status =
-            "Reading explicitly approved private memory snapshot; no message will be sent…".into();
-        cx.notify();
-        let cancel = flag.clone();
-        let task = cx.background_executor().spawn(async move {
-            let result = plan.collect(Some(secret.as_str()), &cancel);
-            (plan, result)
-        });
-        cx.spawn(async move |weak,cx| {
-            let (plan,result)=task.await;
-            let _=weak.update(cx, |this,cx| {
-                this.busy.remove(&id);
-                if !flag.load(Ordering::Acquire) && this.selection == Selection::Account(id) && plan.matches(&this.data,id) && !this.vault_busy && this.credentials.get(id).is_some_and(|key| ring::digest::digest(&ring::digest::SHA256,key.as_bytes()).as_ref()==credential_pin.as_ref()) {
-                    this.status=match result.and_then(|doc| {
-                        doc.save_pinned(&destination)?;
-                        Ok((doc.memory_count(),doc.local_history_count(),doc.goal_observed()))
-                    }) {
-                        Ok((memory,history,goal)) => format!("Private Markdown saved: {memory} global rows, {history} local records; root goal observed: {goal}. Completeness unknown."),
-                        Err(e) => e.to_string(),
-                    };
-                }
-                cx.notify();
-            });
-        }).detach();
     }
     fn read_dot_memory_count(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
@@ -17360,7 +17322,11 @@ impl View {
                                 .when(!self.group_management, |panel| panel.child(self.memory_organize_panel(id,cx)))
                                 .child(div().text_xs().child("Private fast snapshot: account-wide global memories, exact selected root goal only on supported route, recent local room text cache. Explicit local Markdown export only, never import/send/overwrite."))
                                 .child(div().id("dot-memory-snapshot-path").test_support().child(Input::new(&self.dot_memory_path)))
-                                .child(Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()).on_click(cx.listener(move|this,_,_,cx|this.export_dot_memory_snapshot(id,cx))))
+                                .child({
+                                    let intent=self.fast_memory_intent(id,cx);
+                                    Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||intent.is_none())
+                                        .on_click(cx.listener(move|this,_,w,cx|if let Some(intent)=intent.as_ref(){this.export_dot_memory_snapshot(intent,w,cx)}))
+                                })
                                 .child(self.verified_memory_export_panel(id,cx))
                                 .child(self.local_dot_memory_draft_panel(id,cx))
 ;
