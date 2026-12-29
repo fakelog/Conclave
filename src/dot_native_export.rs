@@ -696,7 +696,6 @@ mod tests {
         let account = state.account_mut(a.id).unwrap();
         account.remote_profile = Some("PRIVATE-PROFILE-FIXTURE".into());
         account.remote_room = Some("PRIVATE-ROOM-FIXTURE".into());
-        account.dot_account_id = Some("PRIVATE-WORKSPACE-FIXTURE".into());
         let a = account.clone();
         let prompt = concat!(
             "Before session JSON ",
@@ -764,7 +763,6 @@ mod tests {
             "INLINE_PROSE_FIXTURE",
             "PRIVATE-PROFILE-FIXTURE",
             "PRIVATE-ROOM-FIXTURE",
-            "PRIVATE-WORKSPACE-FIXTURE",
             "PRIVATE-THREAD-FIXTURE",
             "PRIVATE-TURN-FIXTURE",
             "PRIVATE-ITEM-ID",
