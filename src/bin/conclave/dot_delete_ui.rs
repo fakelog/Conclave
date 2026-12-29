@@ -80,6 +80,14 @@ pub(super) struct DeleteUiFixture {
     claims: Vec<DeleteReviewPin>,
 }
 impl View {
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn library_delete_fixture_target(&self) -> Option<&str> {
+        let (_, row, _) = self.dot_delete_fixture.as_ref()?.pending.as_ref()?;
+        match &row.row {
+            DeleteUiRow::Page(node) => Some(&node.id),
+            _ => None,
+        }
+    }
     fn dot_delete_scope(&self, id: Id, kind: DeleteKind) -> Option<DeleteScope> {
         if self.selection != Selection::Account(id)
             || !matches!(
