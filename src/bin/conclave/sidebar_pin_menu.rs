@@ -280,6 +280,7 @@ impl View {
                 );
                 {
                     let action_owner = owner.clone();
+                    let rename_action = action.clone();
                     menu = menu.item(
                         PopupMenuItem::new(
                             if matches!(action.pin.row, Row::Account(_))
@@ -294,7 +295,7 @@ impl View {
                         .on_click(move |_, w, cx| {
                             if let Some(entity) = action_owner.upgrade() {
                                 entity.update(cx, |view, cx| {
-                                    view.sidebar_rename_apply(&action, w, cx)
+                                    view.sidebar_rename_apply(&rename_action, w, cx)
                                 });
                             }
                         }),
