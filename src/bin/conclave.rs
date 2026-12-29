@@ -2229,6 +2229,7 @@ struct View {
     dot_live_mode: DotLiveMode,
     live_notice_gate: conclave::local_settings::LiveNoticeGate,
     live_bell: Option<live_notices::LiveBell>,
+    live_activity: Option<live_notices::LiveActivity>,
     live_bell_nonce: Id,
     observed_unread: conclave::observed_unread::ObservedUnread,
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
@@ -3223,6 +3224,7 @@ impl View {
             dot_live_mode: DotLiveMode::Sse,
             live_notice_gate: Default::default(),
             live_bell: None,
+            live_activity: None,
             live_bell_nonce: Id::new_v4(),
             observed_unread: Default::default(),
             dot_threads_observed: None,
@@ -4282,6 +4284,7 @@ impl View {
     }
     fn invalidate_profile_switch_route(&mut self) {
         self.profile_switch_route_generation = Id::new_v4();
+        self.live_activity = None;
         self.clear_live_bell();
         self.invalidate_goal_editor_registration();
         self.invalidate_page_editor_scope();
@@ -5298,6 +5301,7 @@ impl View {
         if let Some((target, flag)) = &self.dot_live {
             if target.id == id && self.dot_live_mode == mode {
                 flag.store(true, Ordering::Release);
+                self.live_activity = None;
                 self.clear_live_bell();
                 self.status = format!("Stopping {} subscription (bounded timeout)", mode.label());
                 cx.notify();
@@ -5345,8 +5349,10 @@ impl View {
         let flag = pin.cancellation();
         let pin = Arc::new(pin);
         self.clear_live_bell();
+        self.live_activity = None;
         self.dot_live = Some((a.clone(), flag.clone()));
         self.dot_live_mode = mode;
+        let activity_pin = self.live_bell_pin(id);
         let live_started_ms = conclave::now_ms();
         self.status = format!(
             "Verifying selected Dot room and opening one bounded {} subscription…",
@@ -5434,6 +5440,9 @@ impl View {
                         this.status=format!("{}: remote message change signal observed. Stop live, then explicitly refresh history; nothing fetched.",mode.label());
                     }
                     if let Some((busy, label)) = activity {
+                        if let Some(activity_pin) = &activity_pin {
+                            this.record_live_activity(activity_pin, busy, label.as_deref());
+                        }
                         this.status = if busy {
                             format!(
                                 "{}: {}",
@@ -5474,6 +5483,7 @@ impl View {
                     .is_some_and(|(_, current)| Arc::ptr_eq(current, &flag))
                 {
                     this.dot_live = None;
+                    this.live_activity = None;
                     this.clear_live_bell();
                     if this.selection == Selection::Account(id)
                         && this.data.active_account_for(&expected, conclave::active_route::RouteUse::Direct).is_ok()
@@ -13833,7 +13843,9 @@ impl View {
                     .gap(px(12.))
                     .pl(px(16.)).pr(px(12.))
                     .items_center()
-                    .child(div().flex_1().min_w_0())
+                    .child(div().flex_1().min_w_0().overflow_hidden().when(is_dot && !room, |slot| {
+                        slot.when_some(self.live_activity_label(id, cx), |slot, label| slot.child(label))
+                    }))
                     .child(
                         Button::new("conversation-identity-pill")
                             .outline().rounded_full().h(rems(2.5)).max_w(relative(0.5)).min_w_0().shadow_sm()
@@ -17844,6 +17856,7 @@ impl Render for View {
         self.reconcile_verified_memory_path(cx);
         self.invalidate_native_completion_watch(cx);
         self.reconcile_live_bell();
+        self.reconcile_live_activity();
         self.invalidate_native_tool_roster(cx);
         self.invalidate_dot_delete_review();
         self.invalidate_paused_schedule_run_review();

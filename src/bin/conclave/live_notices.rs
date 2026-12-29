@@ -44,6 +44,10 @@ impl LiveBellPin {
             && self.settings == other.settings
     }
 }
+pub(super) struct LiveActivity {
+    pin: LiveBellPin,
+    label: SharedString,
+}
 pub(super) struct LiveBell {
     pin: LiveBellPin,
     armed_ms: u64,
@@ -86,7 +90,7 @@ impl View {
         self.status = "Test desktop notification requested; the desktop controls delivery.".into();
         cx.notify();
     }
-    fn live_bell_pin(&self, id: Id) -> Option<LiveBellPin> {
+    pub(super) fn live_bell_pin(&self, id: Id) -> Option<LiveBellPin> {
         let (account, lease) = self.dot_live.as_ref()?;
         if account.id != id
             || account.provider != Provider::Dot
@@ -120,6 +124,74 @@ impl View {
             route: self.profile_switch_route_generation,
             settings: self.app_settings_scope_generation,
         })
+    }
+    /// Called only after the existing authenticated live callback admits an
+    /// activity event. Unknown wire states are not admitted by the parser;
+    /// absence of an event is not evidence of idle or completion.
+    pub(super) fn record_live_activity(
+        &mut self,
+        pin: &LiveBellPin,
+        busy: bool,
+        label: Option<&str>,
+    ) {
+        if !self
+            .live_bell_pin(pin.account.id)
+            .is_some_and(|current| current.matches(pin))
+        {
+            return;
+        }
+        self.live_activity = busy.then(|| {
+            let label = label
+                .filter(|s| s.len() <= 512 && !s.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                }))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Busy");
+            LiveActivity {
+                pin: pin.clone(),
+                label: format!("Last observed: {label}").into(),
+            }
+        });
+    }
+    pub(super) fn reconcile_live_activity(&mut self) {
+        if self.live_activity.as_ref().is_some_and(|activity| {
+            !self
+                .live_bell_pin(activity.pin.account.id)
+                .is_some_and(|current| current.matches(&activity.pin))
+        }) {
+            self.live_activity = None;
+        }
+    }
+    pub(super) fn live_activity_label(&self, id: Id, cx: &App) -> Option<impl IntoElement> {
+        let activity = self.live_activity.as_ref()?;
+        if !self
+            .live_bell_pin(id)
+            .is_some_and(|current| current.matches(&activity.pin))
+        {
+            return None;
+        }
+        let label = activity.label.clone();
+        let tooltip: SharedString = format!(
+            "{label}\nLast admitted busy observation; not current status or a delivery guarantee."
+        )
+        .into();
+        Some(
+            div()
+                .id("dot-live-activity")
+                .role(gpui_kit::Role::Status)
+                .aria_label(label.clone())
+                .min_w_0()
+                .w_full()
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.clone().test_text(label.clone()))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                })
+                .test_support(),
+        )
     }
     pub(super) fn clear_live_bell(&mut self) {
         self.live_bell = None;
@@ -472,6 +544,247 @@ mod tests {
             assert!(view.read(cx).data.messages(id).iter().any(|m|m.remote_id.as_deref()==Some("new")));
             assert_ne!(std::fs::read(&path).unwrap(), original);
         }).unwrap();
+    }
+    #[::core::prelude::v1::test]
+    fn live_header_last_observed_activity_is_exact_and_bounded() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .name(format!("live-activity-fixture-{width}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_live_activity(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_live_activity(width: f32, height: f32) {
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc};
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Fixture Dot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let id = account.id;
+        data.add_account(account.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let live_dir = dir.path().join("live");
+        std::fs::create_dir(&live_dir).unwrap();
+        let path = live_dir.join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, window, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, _| {
+                v.credentials
+                    .set(id, "fixture-not-a-real-token".into())
+                    .unwrap();
+            });
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{id}")), cx);
+            w.render_frame(cx);
+
+            assert!(w.try_find("dot-live-activity").is_none());
+            let flag = Arc::new(AtomicBool::new(false));
+            let pin = view.update(cx, |v, cx| {
+                v.dot_pane = DotPane::Chat;
+                v.workbench_page = WorkbenchPage::Chat;
+                v.inspector = false;
+                v.dot_live = Some((account.clone(), flag.clone()));
+                v.dot_live_mode = DotLiveMode::Sse;
+                cx.notify();
+                v.live_bell_pin(id).unwrap()
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("dot-live-activity").is_none());
+            let identity = w.find("conversation-identity-pill").bounds();
+            let bell = w.find("dot-message-bell").bounds();
+            let long = "Checking fixture source — σύνθεση ".repeat(8);
+            assert!(long.len() <= 512);
+            let expected = format!("Last observed: {}", long.trim());
+            view.update(cx, |v, cx| {
+                v.record_live_activity(&pin, true, Some(&long));
+                v.status = "Unrelated local operation completed".into();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let row = w.find("dot-live-activity");
+            assert!(row.visible());
+            assert_eq!(row.label(), Some(expected.as_str()));
+            assert_eq!(row.role(), Some(gpui_kit::Role::Status));
+            assert!(row.bounds().origin.x + row.bounds().size.width <= identity.origin.x);
+            assert_eq!(w.find("conversation-identity-pill").bounds(), identity);
+            assert_eq!(w.find("dot-message-bell").bounds(), bell);
+            assert_eq!(view.read(cx).status, "Unrelated local operation completed");
+            // Unknown room state is intentionally not admitted by the parser;
+            // absence of an event, unrelated status, or Bell is not idle.
+            view.update(cx, |v, cx| {
+                v.clear_live_bell();
+                v.status = "Another unrelated local operation".into();
+                v.inspector = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let identity = w.find("conversation-identity-pill").bounds();
+            let row = w.find("dot-live-activity");
+            assert!(row.bounds().origin.x + row.bounds().size.width <= identity.origin.x);
+            assert_eq!(row.label(), Some(expected.as_str()));
+            view.update(cx, |v, cx| {
+                v.record_live_activity(&pin, false, Some("Done"));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("dot-live-activity").is_none());
+            view.update(cx, |v, cx| {
+                v.inspector = false;
+                v.record_live_activity(&pin, true, Some("\u{202e}not a safe label"));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("dot-live-activity").label(),
+                Some("Last observed: Busy")
+            );
+            view.update(cx, |v, cx| {
+                v.record_live_activity(&pin, true, None);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("dot-live-activity").label(),
+                Some("Last observed: Busy")
+            );
+            // Stop and old observer cannot repaint a new lease.
+            view.update(cx, |v, cx| {
+                flag.store(true, Ordering::Release);
+                v.record_live_activity(&pin, true, Some("Late stopped source"));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("dot-live-activity").is_none());
+            let new = view.update(cx, |v, cx| {
+                v.dot_live = Some((account.clone(), Arc::new(AtomicBool::new(false))));
+                let new = v.live_bell_pin(id).unwrap();
+                v.record_live_activity(&new, true, Some("Synthetic current lease"));
+                v.record_live_activity(&pin, false, None);
+                v.record_live_activity(&pin, true, Some("Stale old lease"));
+                cx.notify();
+                new
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("dot-live-activity").label(),
+                Some("Last observed: Synthetic current lease")
+            );
+            let new = view.update(cx, |v, cx| {
+                v.dot_live_mode = DotLiveMode::Celsius;
+                v.reconcile_live_activity();
+                assert!(v.live_activity.is_none());
+                v.record_live_activity(&new, true, Some("Wrong mode"));
+                assert!(v.live_activity.is_none());
+                v.dot_live_mode = DotLiveMode::Sse;
+                v.invalidate_profile_switch_route();
+                v.record_live_activity(&new, true, Some("Old route revision"));
+                assert!(v.live_activity.is_none());
+                let scoped = v.live_bell_pin(id).unwrap();
+                v.record_live_activity(&scoped, true, Some("Current route revision"));
+                v.app_settings_scope_generation = Id::new_v4();
+                v.reconcile_live_activity();
+                assert!(v.live_activity.is_none());
+                v.record_live_activity(&scoped, true, Some("Old settings revision"));
+                assert!(v.live_activity.is_none());
+                let new = v.live_bell_pin(id).unwrap();
+                v.record_live_activity(&new, true, Some("Current settings"));
+                cx.notify();
+                new
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("dot-live-activity").label(),
+                Some("Last observed: Current settings")
+            );
+            // Same account and observer pointer cannot bypass changed
+            // credential generation or active lifecycle revision.
+            let new = view.update(cx, |v, cx| {
+                v.credentials
+                    .set(id, "second-fixture-not-a-real-token".into())
+                    .unwrap();
+                v.reconcile_live_activity();
+                v.record_live_activity(&new, true, Some("Old credential"));
+                assert!(v.live_activity.is_none());
+                let new = v.live_bell_pin(id).unwrap();
+                v.record_live_activity(&new, true, Some("Current credential"));
+                let mut snapshot = serde_json::to_value(&v.data).unwrap();
+                snapshot["account_lifecycle"] =
+                    serde_json::json!([{"account":id,"revision":Id::new_v4(),"state":"active"}]);
+                v.data = serde_json::from_value(snapshot).unwrap();
+                v.data.validate().unwrap();
+                v.reconcile_live_activity();
+                v.record_live_activity(&new, true, Some("Old lifecycle"));
+                assert!(v.live_activity.is_none());
+                let new = v.live_bell_pin(id).unwrap();
+                v.record_live_activity(&new, true, Some("Current lifecycle"));
+                cx.notify();
+                new
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("dot-live-activity").label(),
+                Some("Last observed: Current lifecycle")
+            );
+            view.update(cx, |v, cx| {
+                v.invalidate_profile_switch_route();
+                v.selection = Selection::Workspace;
+                v.reconcile_live_activity();
+                assert!(v.live_activity.is_none());
+                v.selection = Selection::Account(id);
+                v.record_live_activity(&new, true, Some("Old selection route"));
+                v.dot_live = None;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("dot-live-activity").is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(view.read(cx).dot_watch.is_none());
+        })
+        .unwrap();
     }
     #[::core::prelude::v1::test]
     fn one_shot_notice_backend_dedupes_global_and_bypasses_cooldown() {
