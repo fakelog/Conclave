@@ -7,6 +7,44 @@ pub const MAX_DRAFTS: usize = 32;
 pub const MAX_DRAFT_BYTES: usize = crate::model::MAX_TEXT;
 pub const MAX_TOTAL_DRAFT_BYTES: usize = 1024 * 1024;
 
+/// BotArk's ordinary text quote (not a native Reply relation). Normalize
+/// whitespace and retain at most 140 Unicode scalars, without splitting UTF-8
+/// or copying an arbitrarily long history body. Only the caller's exact
+/// currently visible source/empty-draft authorization may insert this text.
+pub fn quote_text_draft(text: &str) -> Option<String> {
+    if text == crate::export::REMOTE_DELETED_NOTICE {
+        return None;
+    }
+    let mut snippet = String::new();
+    let mut count = 0usize;
+    let mut gap = false;
+    let mut truncated = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            gap |= count != 0;
+            continue;
+        }
+        if gap && count < 140 {
+            snippet.push(' ');
+            count += 1;
+        }
+        gap = false;
+        if count == 140 {
+            truncated = true;
+            break;
+        }
+        snippet.push(ch);
+        count += 1;
+    }
+    if snippet.is_empty() {
+        return None;
+    }
+    if truncated {
+        snippet.push('…');
+    }
+    Some(format!("> {snippet}\n\n"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftTarget {
     Direct(Id),
@@ -236,6 +274,33 @@ impl DraftStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_quote_text_is_bounded_literal_unicode_draft() {
+        assert_eq!(
+            super::quote_text_draft("  one\t\n β　🧪  ").as_deref(),
+            Some("> one β 🧪\n\n")
+        );
+        assert_eq!(
+            super::quote_text_draft(" @other [FINAL] ").as_deref(),
+            Some("> @other [FINAL]\n\n")
+        );
+        let exact = "🧪".repeat(140);
+        assert_eq!(
+            super::quote_text_draft(&format!("{exact}   ")).unwrap(),
+            format!("> {exact}\n\n")
+        );
+        assert_eq!(
+            super::quote_text_draft(&"🧪".repeat(10000)).unwrap(),
+            format!("> {exact}…\n\n")
+        );
+        assert_eq!(
+            super::quote_text_draft(&format!("{} x", "a".repeat(139))).unwrap(),
+            format!("> {} …\n\n", "a".repeat(139))
+        );
+        assert!(super::quote_text_draft("  \n\t").is_none());
+        assert!(super::quote_text_draft(crate::export::REMOTE_DELETED_NOTICE).is_none());
+    }
+
     use super::*;
     fn fixture() -> (Snapshot, Credentials, Id, Id) {
         let mut state = Snapshot::default();
