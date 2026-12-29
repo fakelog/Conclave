@@ -244,7 +244,7 @@ impl View {
         cx.notify();
     }
     pub(super) fn live_bell_button(&self, id: Id, cx: &mut Context<Self>) -> Button {
-        use gpui_kit::assets::IconName;
+        use gpui_kit::{assets::IconName, component::Selectable as _};
         let action = self.bell_action(id);
         let armed = action.as_ref().is_some_and(|action| action.armed);
         let title = if armed {
@@ -255,13 +255,10 @@ impl View {
             "One-shot message notice requires an existing live observation"
         };
         Button::new("dot-message-bell")
-            .icon(if armed {
-                IconName::BellRing
-            } else {
-                IconName::Bell
-            })
+            .icon(IconName::Bell)
             .small()
             .ghost()
+            .selected(armed)
             .rounded_full()
             .w(rems(2.))
             .h(rems(2.))

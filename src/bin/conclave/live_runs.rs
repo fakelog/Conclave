@@ -261,7 +261,7 @@ impl View {
     pub(super) fn live_runs_button(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let (_, count) = runs(&self.data);
         let label = format!("Live runs · {count} local records");
-        let icon = gpui_kit::assets::IconName::Activity;
+        let icon = gpui_kit::assets::IconName::GalleryVerticalEnd;
         let selected = self.selection == Selection::LiveRuns;
         Button::new("live-runs-nav")
             .ghost()
@@ -298,7 +298,7 @@ impl View {
         let border = cx.theme().border;
         v_flex().id("live-runs-panel").test_support().size_full().min_h_0()
             .child(h_flex().h(px(52.)).px_4().items_center().gap_2().border_b_1().border_color(border)
-                .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Activity).small())
+                .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::GalleryVerticalEnd).small())
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Live runs")))
             .child(v_flex().id("live-runs-list").min_h_0().flex_1().overflow_y_scroll().p_4().gap_2()
                 .child(div().text_sm().child(format!("{count} local records requiring attention or with outstanding claims")))

@@ -152,7 +152,7 @@ impl View {
         cx.notify();
     }
     pub(super) fn group_bell_button(&self, room: Id, cx: &mut Context<Self>) -> Button {
-        use gpui_kit::assets::IconName;
+        use gpui_kit::{assets::IconName, component::Selectable as _};
         let action = self.group_bell_action(room);
         let armed = action.as_ref().is_some_and(|action| action.armed);
         let title = if armed {
@@ -163,13 +163,10 @@ impl View {
             "One-shot group notice requires an existing group observation"
         };
         Button::new("group-message-bell")
-            .icon(if armed {
-                IconName::BellRing
-            } else {
-                IconName::Bell
-            })
+            .icon(IconName::Bell)
             .small()
             .ghost()
+            .selected(armed)
             .rounded_full()
             .w(rems(2.))
             .h(rems(2.))
