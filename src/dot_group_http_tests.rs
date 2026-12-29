@@ -764,6 +764,49 @@ fn forward_cursor_loop_empty_budget_repeated_page_and_legacy_gap() {
     assert!(matches!(invalid, Err(Error::Protocol)));
 }
 #[test]
+fn forward_terminal_wholly_repeated_page_is_reported_as_gap() {
+    use crate::dot_history_cursor::HistoryGap;
+    let a = make_account("cursor");
+    let mut credentials = crate::Credentials::default();
+    credentials
+        .set(a.id, "fixture-cursor-token".into())
+        .unwrap();
+    let mut state = Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let generation = credentials.generation(a.id).unwrap();
+    let row = cursor_row("same", "same", "2026-01-01T00:00:01Z");
+    let scan = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![
+            (None, json!({"items":[row.clone()],"next_cursor":"first"})),
+            (
+                Some("first".into()),
+                json!({"items":[row],"has_more":false}),
+            ),
+        ],
+    )
+    .unwrap();
+    // The server explicitly stopped, but did not provide any new record
+    // on the wholly repeated continuation. Import its bounded observations,
+    // rather than infer that it completed the requested window.
+    assert_eq!(scan.report().pages, 2);
+    assert_eq!(scan.report().observed_ids, 1);
+    assert_eq!(scan.report().duplicate_ids, 1);
+    assert!(!scan.report().has_more);
+    assert_eq!(scan.report().gaps, vec![HistoryGap::RepeatedPage]);
+    assert_eq!(
+        scan.merge_direct(&mut state, &credentials).unwrap(),
+        Merge {
+            added: 1,
+            updated: 0
+        }
+    );
+    assert_eq!(state.messages(a.id).len(), 1);
+}
+
+#[test]
 fn forward_scan_rejects_stale_credential_generation_and_exact_account_change() {
     use crate::{Credentials, dot_history_cursor::ForwardScan};
     let a = make_account("cursor");

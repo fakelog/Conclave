@@ -629,6 +629,13 @@ impl ForwardScan {
         let more = page.has_more();
         self.result.pages.push(page);
         if !more {
+            // An explicitly terminal window need not contain new rows, but
+            // a wholly repeated nonempty continuation is not proof of a
+            // completed scan. Preserve its observations and stop without
+            // following another cursor or inferring missing coverage.
+            if new == 0 && !ids.is_empty() {
+                self.gap(HistoryGap::RepeatedPage);
+            }
             self.finished = true;
             return Ok(None);
         }
