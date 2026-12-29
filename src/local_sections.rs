@@ -438,6 +438,7 @@ pub struct SectionChangeReview {
     assigned_lifecycle_revision: Option<Id>,
     remove_member_lifecycle: Vec<(Id, Option<Id>)>,
     account_order_pin: Option<SectionAccountOrderPin>,
+    sidebar_direct_assignment: bool,
     summary: SectionChangeSummary,
 }
 impl SectionChangeReview {
@@ -489,6 +490,7 @@ impl SectionChangeReview {
             assigned_lifecycle_revision,
             remove_member_lifecycle,
             account_order_pin: None,
+            sidebar_direct_assignment: false,
             summary,
         })
     }
@@ -678,6 +680,28 @@ impl SectionChangeReview {
         Ok(review)
     }
     pub fn assign(state: &Snapshot, account: Id, to: Option<Id>) -> Result<Self> {
+        Self::assign_inner(state, account, to, false)
+    }
+
+    /// Row-local Dot sidebar action. Expand the named destination in the
+    /// same transaction, so the moved row remains visible. Settings keeps
+    /// its existing assignment-only behavior and may organize grouped accounts.
+    pub fn assign_from_sidebar(state: &Snapshot, account: Id, to: Option<Id>) -> Result<Self> {
+        Self::assign_inner(state, account, to, true)
+    }
+
+    fn assign_inner(
+        state: &Snapshot,
+        account: Id,
+        to: Option<Id>,
+        sidebar_direct_assignment: bool,
+    ) -> Result<Self> {
+        if sidebar_direct_assignment {
+            let active = state.active_account(account, crate::active_route::RouteUse::Direct)?;
+            if active.account().provider != crate::Provider::Dot {
+                return Err(Error::Conflict);
+            }
+        }
         state.require_active_lifecycle(account)?;
         let current = state.account(account)?.clone();
         current.validate()?;
@@ -697,6 +721,13 @@ impl SectionChangeReview {
         if let Some(section) = to {
             next.assignments.push(Assignment { account, section });
             next.append_ordered_account(section, account);
+            if sidebar_direct_assignment {
+                next.sections
+                    .iter_mut()
+                    .find(|s| s.id == section)
+                    .ok_or(Error::NotFound)?
+                    .collapsed = false;
+            }
         }
         let summary = SectionChangeSummary::Assign {
             account,
@@ -704,12 +735,18 @@ impl SectionChangeReview {
             from: source,
             to: destination,
         };
-        Self::prepare(state, next, Some(current), summary)
+        let mut review = Self::prepare(state, next, Some(current), summary)?;
+        review.sidebar_direct_assignment = sidebar_direct_assignment;
+        Ok(review)
     }
     pub fn current(&self, state: &Snapshot) -> bool {
         state.local_sections == self.original
             && self.assigned_account.as_ref().is_none_or(|a| {
                 state.account(a.id).ok() == Some(a)
+                    && (!self.sidebar_direct_assignment
+                        || state
+                            .active_account_for(a, crate::active_route::RouteUse::Direct)
+                            .is_ok())
                     && !state.is_account_archived(a.id)
                     && state
                         .account_lifecycle_revision(a.id)
@@ -812,6 +849,137 @@ mod tests {
         value.as_object_mut().unwrap().remove("local_sections");
         value
     }
+    #[test]
+    fn sidebar_assignment_expands_atomically_and_only_moves_active_direct_dot() {
+        use crate::account_lifecycle::{LifecycleReview, LifecycleState};
+        let (mut state, a, b, c) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let room = state
+            .create_owned_room("Group", vec![b.id], RoomMode::Manual)
+            .unwrap();
+        state.set_account_pinned(c.id, true).unwrap();
+        let mut sections = Vec::new();
+        for name in ["Work", "Personal"] {
+            let review = SectionChangeReview::create(&state, name).unwrap();
+            sections.push(created_id(&review));
+            store
+                .confirm_section_change(&mut state, review, true)
+                .unwrap();
+        }
+        let (work, personal) = (sections[0], sections[1]);
+        for (account, section) in [(a.id, work), (b.id, personal)] {
+            let review = SectionChangeReview::assign(&state, account, Some(section)).unwrap();
+            store
+                .confirm_section_change(&mut state, review, true)
+                .unwrap();
+        }
+        let revision = state.local_sections().revision();
+        store
+            .toggle_local_section(&mut state, work, revision, false)
+            .unwrap();
+        let revision = state.local_sections().revision();
+        store
+            .toggle_local_section(&mut state, personal, revision, false)
+            .unwrap();
+        let baseline = other_state(&state);
+        let settings = SectionChangeReview::assign(&state, c.id, Some(work)).unwrap();
+        assert!(settings.successor.section(work).unwrap().collapsed());
+        let before = std::fs::read(&path).unwrap();
+        let old = SectionChangeReview::assign_from_sidebar(&state, c.id, Some(work)).unwrap();
+        assert!(!old.successor.section(work).unwrap().collapsed());
+        assert!(old.successor.section(personal).unwrap().collapsed());
+        assert!(SectionChangeReview::assign_from_sidebar(&state, b.id, Some(work)).is_err());
+        assert!(SectionChangeReview::assign_from_sidebar(&state, c.id, None).is_err());
+        assert!(
+            SectionChangeReview::assign_from_sidebar(&state, c.id, Some(Id::new_v4())).is_err()
+        );
+        // Exact save failure is atomic, and an unchanged unapproved review
+        // can never silently mutate either the assignment or collapse state.
+        let unlocked = Store::new(dir.path().join("unlocked.json"));
+        let original = serde_json::to_vec(&state).unwrap();
+        assert!(
+            unlocked
+                .confirm_section_change(&mut state, old, true)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(&state).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let old = SectionChangeReview::assign_from_sidebar(&state, c.id, Some(work)).unwrap();
+        assert!(
+            store
+                .confirm_section_change(&mut state, old, false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let stale = SectionChangeReview::assign_from_sidebar(&state, c.id, Some(work)).unwrap();
+        let rename = SectionChangeReview::rename(&state, work, "Research").unwrap();
+        store
+            .confirm_section_change(&mut state, rename, true)
+            .unwrap();
+        let changed = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .confirm_section_change(&mut state, stale, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        let old = SectionChangeReview::assign_from_sidebar(&state, c.id, Some(work)).unwrap();
+        let mut grouped = state.clone();
+        // This does not alter the already reviewed LocalSections or Account,
+        // yet a group now owns the target. Core must independently reject.
+        grouped
+            .create_owned_room("Different group", vec![c.id], RoomMode::Manual)
+            .unwrap();
+        assert!(!old.current(&grouped));
+        assert!(SectionChangeReview::assign_from_sidebar(&grouped, c.id, Some(work)).is_err());
+        assert!(grouped.require_direct_owner(c.id).is_err());
+        assert_eq!(state.room_owner(b.id).unwrap(), RoomOwner::Group(room));
+        let mut lifecycle = state.clone();
+        let keys = Credentials::default();
+        let lifecycle_store = Store::new(dir.path().join("lifecycle.json"))
+            .lock()
+            .unwrap();
+        lifecycle_store.save(&lifecycle).unwrap();
+        for target in [LifecycleState::Archived, LifecycleState::Active] {
+            let review =
+                LifecycleReview::prepare(&lifecycle, &keys, c.id, target, &BTreeSet::new())
+                    .unwrap();
+            let id = review.id();
+            lifecycle_store
+                .confirm_account_lifecycle(&mut lifecycle, &keys, review, id, &BTreeSet::new())
+                .unwrap();
+            assert!(!old.current(&lifecycle));
+            if target == LifecycleState::Archived {
+                assert!(
+                    SectionChangeReview::assign_from_sidebar(&lifecycle, c.id, Some(work)).is_err()
+                );
+            }
+        }
+        store.confirm_section_change(&mut state, old, true).unwrap();
+        assert_eq!(state.local_sections().assigned_section(c.id), Some(work));
+        assert!(!state.local_sections().section(work).unwrap().collapsed());
+        assert!(
+            state
+                .local_sections()
+                .section(personal)
+                .unwrap()
+                .collapsed()
+        );
+        assert!(state.is_account_pinned(c.id));
+        assert_eq!(other_state(&state), baseline);
+        assert_eq!(other_state(&store.load().unwrap()), baseline);
+        let back = SectionChangeReview::assign_from_sidebar(&state, c.id, None).unwrap();
+        store
+            .confirm_section_change(&mut state, back, true)
+            .unwrap();
+        assert_eq!(state.local_sections().assigned_section(c.id), None);
+        assert_eq!(other_state(&state), baseline);
+        assert_eq!(other_state(&store.load().unwrap()), baseline);
+    }
+
     #[test]
     fn backward_default_omitted_and_invalid_preferences_rejected() {
         let (state, a, _, _) = fixture();
