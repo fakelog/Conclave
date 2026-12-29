@@ -82,6 +82,8 @@ mod group_text_reference;
 mod mcp_import_dialog;
 #[path = "conclave/mcp_remove_dialog.rs"]
 mod mcp_remove_dialog;
+#[path = "conclave/memory_local_chooser.rs"]
+mod memory_local_chooser;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
 #[path = "conclave/memory_organize.rs"]
@@ -2083,6 +2085,7 @@ struct View {
         Id,
         conclave::dot_memory_snapshot::VerifiedFastMemoryPlan,
     )>,
+    local_memory_editor: memory_local_chooser::EditorUi,
     dot_memory_source_path: Entity<InputState>,
     dot_memory_edit_text: Entity<TextareaState>,
     dot_memory_draft_path: Entity<InputState>,
@@ -2728,6 +2731,7 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("New private draft .md path"));
         let sealed_memory = memory_sealed_draft::SealedMemoryUi::new(window, cx);
         cx.observe(&dot_memory_source_path, |this, _, cx| {
+            this.reconcile_local_memory_fields(false, cx);
             let raw = this.dot_memory_source_path.read(cx).value().to_string();
             if this
                 .dot_memory_source_review
@@ -2743,14 +2747,39 @@ impl View {
         })
         .detach();
         cx.observe(&dot_memory_edit_text, |this, _, cx| {
+            this.reconcile_local_memory_fields(false, cx);
             this.invalidate_dot_memory_save_review(cx);
             this.reconcile_sealed_memory_form(cx);
             cx.notify();
         })
         .detach();
         cx.observe(&dot_memory_draft_path, |this, _, cx| {
+            this.reconcile_local_memory_fields(false, cx);
             this.invalidate_dot_memory_save_review(cx);
             cx.notify();
+        })
+        .detach();
+        // User changes rotate the editor action even after an edit/undo ABA;
+        // observers above also catch programmatic field updates.
+        cx.subscribe(&dot_memory_source_path, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.reconcile_local_memory_fields(true, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&dot_memory_draft_path, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.reconcile_local_memory_fields(true, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&dot_memory_edit_text, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.reconcile_local_memory_fields(true, cx);
+                cx.notify();
+            }
         })
         .detach();
         let export_path =
@@ -2959,6 +2988,7 @@ impl View {
             verified_memory_fixture_hold: false,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             verified_memory_fixture_plan: None,
+            local_memory_editor: memory_local_chooser::EditorUi::default(),
             dot_memory_source_path,
             dot_memory_edit_text,
             dot_memory_draft_path,
@@ -4324,6 +4354,7 @@ impl View {
         self.dot_memory_edit_route(id) && !self.proxy_locked(id) && !self.vault_busy
     }
     fn clear_dot_memory_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.retire_local_memory_action(cx);
         self.close_memory_migration(w, cx);
         self.clear_sealed_memory_scope(w, cx);
         self.dot_memory_source_review = None;
@@ -4362,10 +4393,20 @@ impl View {
             ));
         }
     }
-    fn prepare_dot_memory_source(&mut self, id: Id, cx: &mut Context<Self>) {
-        if !self.dot_memory_edit_allowed(id) || self.dot_memory_draft_origin.is_some() {
+    fn prepare_dot_memory_source(
+        &mut self,
+        pin: &memory_local_chooser::ActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_memory_action_current(pin, w, cx)
+            || self.local_memory_editor.pending()
+            || self.dot_memory_draft_origin.is_some()
+        {
             return;
         }
+        let id = pin.account_id();
+        self.retire_local_memory_action(cx);
         self.dot_memory_source_review = None;
         let path =
             std::path::PathBuf::from(self.dot_memory_source_path.read(cx).value().to_string());
@@ -4386,17 +4427,31 @@ impl View {
         );
         cx.notify();
     }
-    fn open_dot_memory_draft(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.dot_memory_edit_allowed(id) || self.dot_memory_draft_origin.is_some() {
+    fn open_dot_memory_draft(
+        &mut self,
+        pin: &memory_local_chooser::ActionPin,
+        approval: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = pin.account_id();
+        if !self.local_memory_action_current(pin, w, cx)
+            || self.local_memory_editor.pending()
+            || self.dot_memory_draft_origin.is_some()
+            || !self.dot_memory_source_review.as_ref().is_some_and(|r| {
+                r.matches(&self.data, id)
+                    && r.summary().approval_sha256 == approval
+                    && r.summary().source.to_str()
+                        == Some(self.dot_memory_source_path.read(cx).value().as_ref())
+            })
+        {
             return;
         }
-        let Some(review) = self.dot_memory_source_review.take() else {
-            return;
-        };
+        self.retire_local_memory_action(cx);
+        let review = self.dot_memory_source_review.take().unwrap();
         let path =
             std::path::PathBuf::from(self.dot_memory_source_path.read(cx).value().to_string());
-        let approval = review.summary().approval_sha256.clone();
-        self.dot_memory_edit_feedback = Some(match review.open(&self.data, id, &path, &approval) {
+        self.dot_memory_edit_feedback = Some(match review.open(&self.data, id, &path, approval) {
             Ok((origin, text)) => {
                 self.dot_memory_edit_text
                     .update(cx, |i, cx| i.set_value(text.as_str(), w, cx));
@@ -4411,10 +4466,17 @@ impl View {
         });
         cx.notify();
     }
-    fn prepare_dot_memory_draft_save(&mut self, id: Id, cx: &mut Context<Self>) {
-        if !self.dot_memory_edit_allowed(id) {
+    fn prepare_dot_memory_draft_save(
+        &mut self,
+        pin: &memory_local_chooser::ActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_memory_action_current(pin, w, cx) || self.local_memory_editor.pending() {
             return;
         }
+        let id = pin.account_id();
+        self.retire_local_memory_action(cx);
         self.dot_memory_save_review = None;
         let Some(origin) = self.dot_memory_draft_origin.as_ref() else {
             return;
@@ -4435,22 +4497,34 @@ impl View {
             });
         cx.notify();
     }
-    fn confirm_dot_memory_draft_save(&mut self, id: Id, cx: &mut Context<Self>) {
-        if !self.dot_memory_edit_allowed(id) {
+    fn confirm_dot_memory_draft_save(
+        &mut self,
+        pin: &memory_local_chooser::ActionPin,
+        approval: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_memory_action_current(pin, w, cx)
+            || self.local_memory_editor.pending()
+            || !self.dot_memory_save_review_current(cx)
+            || !self
+                .dot_memory_save_review
+                .as_ref()
+                .is_some_and(|r| r.summary().approval_sha256 == approval)
+        {
             return;
         }
-        let Some(review) = self.dot_memory_save_review.take() else {
-            return;
-        };
+        let id = pin.account_id();
+        self.retire_local_memory_action(cx);
+        let review = self.dot_memory_save_review.take().unwrap();
         let Some(origin) = self.dot_memory_draft_origin.as_ref() else {
             return;
         };
         let edited = self.dot_memory_edit_text.read(cx).value();
         let path =
             std::path::PathBuf::from(self.dot_memory_draft_path.read(cx).value().to_string());
-        let approved = review.summary().approval_sha256.clone();
         self.dot_memory_edit_feedback = Some(
-            match review.confirm(origin, &self.data, id, &edited, &path, &approved) {
+            match review.confirm(origin, &self.data, id, &edited, &path, approval) {
                 Ok(()) => (
                     "New private Markdown draft saved locally. Nothing uploaded or migrated."
                         .into(),
@@ -4466,7 +4540,9 @@ impl View {
             form::{Field, Form},
             group_box::{GroupBox, GroupBoxVariants},
         };
-        let allowed = self.dot_memory_edit_allowed(id);
+        use memory_local_chooser::Choice;
+        let pin = self.local_memory_action_pin(id, cx);
+        let allowed = pin.is_some() && !self.local_memory_editor.pending();
         let muted = cx.theme().muted_foreground;
         let mut body=v_flex().gap_2().min_w_0()
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Edit saved memory snapshot locally"))
@@ -4515,10 +4591,41 @@ impl View {
                                 .label("New private Markdown path")
                                 .required(true)
                                 .child(
-                                    Input::new(&self.dot_memory_draft_path)
-                                        .id("dot-memory-draft-path")
-                                        .accessibility_id("conclave.dot.memory-draft.destination")
-                                        .aria_label("New private Markdown path"),
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("dot-memory-choose-destination")
+                                                .small()
+                                                .label("Choose destination…")
+                                                .disabled(!pin.as_ref().is_some_and(|pin| {
+                                                    self.local_memory_choice_allowed(
+                                                        pin,
+                                                        Choice::Destination,
+                                                        cx,
+                                                    )
+                                                }))
+                                                .on_click(cx.listener({
+                                                    let pin = pin.clone();
+                                                    move |this, _, w, cx| {
+                                                        if let Some(pin) = pin.as_ref() {
+                                                            this.choose_local_memory_path(
+                                                                pin,
+                                                                Choice::Destination,
+                                                                w,
+                                                                cx,
+                                                            )
+                                                        }
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Input::new(&self.dot_memory_draft_path)
+                                                .id("dot-memory-draft-path")
+                                                .accessibility_id(
+                                                    "conclave.dot.memory-draft.destination",
+                                                )
+                                                .aria_label("New private Markdown path"),
+                                        ),
                                 ),
                         ),
                 )
@@ -4531,8 +4638,13 @@ impl View {
                                 || edited.len()
                                     > conclave::dot_memory_snapshot::MAX_LOCAL_DRAFT_BYTES,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.prepare_dot_memory_draft_save(id, cx)
+                        .on_click(cx.listener({
+                            let pin = pin.clone();
+                            move |this, _, w, cx| {
+                                if let Some(pin) = pin.as_ref() {
+                                    this.prepare_dot_memory_draft_save(pin, w, cx)
+                                }
+                            }
                         })),
                 );
             body = body.child(
@@ -4586,8 +4698,14 @@ impl View {
                             .primary()
                             .label("Save reviewed draft")
                             .disabled(!allowed || !self.dot_memory_save_review_current(cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_dot_memory_draft_save(id, cx)
+                            .on_click(cx.listener({
+                                let pin = pin.clone();
+                                let approval = s.approval_sha256.clone();
+                                move |this, _, w, cx| {
+                                    if let Some(pin) = pin.as_ref() {
+                                        this.confirm_dot_memory_draft_save(pin, &approval, w, cx)
+                                    }
+                                }
                             })),
                     );
             }
@@ -4599,10 +4717,39 @@ impl View {
                             .label("Existing fast memory snapshot path")
                             .required(true)
                             .child(
-                                Input::new(&self.dot_memory_source_path)
-                                    .id("dot-memory-source-path")
-                                    .accessibility_id("conclave.dot.memory-draft.source")
-                                    .aria_label("Existing fast memory snapshot path"),
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("dot-memory-choose-source")
+                                            .small()
+                                            .label("Choose file…")
+                                            .disabled(!pin.as_ref().is_some_and(|pin| {
+                                                self.local_memory_choice_allowed(
+                                                    pin,
+                                                    Choice::Source,
+                                                    cx,
+                                                )
+                                            }))
+                                            .on_click(cx.listener({
+                                                let pin = pin.clone();
+                                                move |this, _, w, cx| {
+                                                    if let Some(pin) = pin.as_ref() {
+                                                        this.choose_local_memory_path(
+                                                            pin,
+                                                            Choice::Source,
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    }
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Input::new(&self.dot_memory_source_path)
+                                            .id("dot-memory-source-path")
+                                            .accessibility_id("conclave.dot.memory-draft.source")
+                                            .aria_label("Existing fast memory snapshot path"),
+                                    ),
                             ),
                     ),
                 )
@@ -4610,8 +4757,13 @@ impl View {
                     Button::new("dot-memory-review-source")
                         .label("Review saved snapshot source")
                         .disabled(!allowed)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.prepare_dot_memory_source(id, cx)
+                        .on_click(cx.listener({
+                            let pin = pin.clone();
+                            move |this, _, w, cx| {
+                                if let Some(pin) = pin.as_ref() {
+                                    this.prepare_dot_memory_source(pin, w, cx)
+                                }
+                            }
                         })),
                 );
             if let Some(review) = self
@@ -4657,8 +4809,14 @@ impl View {
                                             self.dot_memory_source_path.read(cx).value().as_ref(),
                                         ),
                             )
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.open_dot_memory_draft(id, w, cx)
+                            .on_click(cx.listener({
+                                let pin = pin.clone();
+                                let approval = s.approval_sha256.clone();
+                                move |this, _, w, cx| {
+                                    if let Some(pin) = pin.as_ref() {
+                                        this.open_dot_memory_draft(pin, &approval, w, cx)
+                                    }
+                                }
                             })),
                     );
             }
@@ -4673,9 +4831,16 @@ impl View {
                             Button::new("dot-memory-discard-draft")
                                 .small()
                                 .label("Discard local draft")
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.clear_dot_memory_edit(w, cx)),
-                                ),
+                                .on_click(cx.listener({
+                                    let pin = pin.clone();
+                                    move |this, _, w, cx| {
+                                        if let Some(pin) = pin.as_ref() {
+                                            if this.local_memory_action_current(pin, w, cx) {
+                                                this.clear_dot_memory_edit(w, cx);
+                                            }
+                                        }
+                                    }
+                                })),
                         )
                     },
                 )
@@ -17706,6 +17871,7 @@ impl Render for View {
         // the exact direct owner/pane is gone, including alternate navigation.
         self.reconcile_sealed_memory_render(window, cx);
         let memory_edit_has_state = self.sealed_memory.has_scope(cx)
+            || self.local_memory_editor.pending()
             || self.dot_memory_edit_feedback.is_some()
             || self.dot_memory_source_review.is_some()
             || self.dot_memory_draft_origin.is_some()

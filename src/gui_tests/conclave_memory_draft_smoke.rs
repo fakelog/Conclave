@@ -16,6 +16,355 @@ fn memory_draft_local_compact() {
     run(1024., 768., "CONCLAVE_MEMORY_DRAFT_COMPACT");
 }
 
+#[test]
+fn memory_draft_local_system_chooser_exact_review() {
+    std::thread::Builder::new()
+        .name("memory-local-system-chooser".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let dispatcher = gpui_kit::TestDispatcher::new(0);
+            let mut cx =
+                gpui_kit::TestAppContext::build(dispatcher, Some("memory-local-system-chooser"));
+            exercise_chooser(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_chooser(cx: &mut gpui_kit::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("memory-東京.md");
+    let other_source = dir.path().join("memory-other.md");
+    let destination = dir.path().join("draft-Ω.md");
+    let other_destination = dir.path().join("other-draft.md");
+    let stale = dir.path().join("stale.md");
+    let existing = dir.path().join("existing.md");
+    let mut data = Snapshot::default();
+    let mut account =
+        Account::new("Source Dot", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    account.remote_profile = Some("fixture-profile".into());
+    account.remote_room = Some("fixture-room".into());
+    let id = account.id;
+    data.add_account(account).unwrap();
+    let other = Account::new("Other Dot", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let other_id = other.id;
+    data.add_account(other).unwrap();
+    let workspace = dir.path().join("workspace.json");
+    let store = Store::new(workspace.clone()).lock().unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&workspace).unwrap();
+    std::fs::write(&existing, b"keep existing").unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        navigate_goals(w, cx);
+        assert!(!view.read(cx).credentials.contains(id));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let click = |cx: &mut gpui_kit::TestAppContext, id| {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            reveal(w, id, cx);
+            w.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let choose_source = |cx: &mut gpui_kit::TestAppContext| {
+        click(cx, "dot-memory-choose-source");
+        cx.update(|app| {
+            assert!(
+                view.read(app)
+                    .local_memory_editor
+                    .fixture_pending()
+                    .is_some()
+            )
+        });
+    };
+    let source_answer = |cx: &mut gpui_kit::TestAppContext, selected| {
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            selected
+        });
+        cx.run_until_parked();
+    };
+    let choose_destination = |cx: &mut gpui_kit::TestAppContext| {
+        click(cx, "dot-memory-choose-destination");
+        assert!(cx.did_prompt_for_new_path());
+    };
+    let destination_answer = |cx: &mut gpui_kit::TestAppContext, selected| {
+        cx.simulate_new_path_selection(|_| selected);
+        cx.run_until_parked();
+    };
+    choose_source(cx);
+    source_answer(cx, None);
+    cx.update(|app| {
+        assert!(
+            view.read(app)
+                .dot_memory_edit_feedback
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("cancelled")
+        )
+    });
+    // Test platform rejects invalid multi-selection and lacks error injection;
+    // exercise exact completion branches and drain each real simulated prompt.
+    for (failure, label) in [
+        (
+            super::memory_local_chooser::Failure::SelectionCount,
+            "exactly one",
+        ),
+        (
+            super::memory_local_chooser::Failure::Unavailable,
+            "FileChooser support",
+        ),
+    ] {
+        choose_source(cx);
+        cx.update_window(handle, |_, w, app| {
+            view.update(app, |v, cx| {
+                let pending = v.local_memory_editor.fixture_pending().unwrap();
+                v.finish_local_memory_choice(&pending, Err(failure), w, cx);
+                assert!(
+                    v.dot_memory_edit_feedback
+                        .as_ref()
+                        .unwrap()
+                        .0
+                        .contains(label)
+                );
+                assert!(v.dot_memory_source_path.read(cx).value().is_empty());
+            });
+        })
+        .unwrap();
+        source_answer(cx, None);
+    }
+    // Exact account/pane navigation ABA retires the previous picker.
+    choose_source(cx);
+    cx.update_window(handle, |_, w, app| {
+        w.click(SharedString::from(format!("account-{other_id}")), app);
+        w.click(SharedString::from(format!("account-{id}")), app);
+        navigate_goals(w, app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    source_answer(cx, Some(vec![stale.clone()]));
+    cx.update(|app| {
+        assert!(
+            view.read(app)
+                .dot_memory_source_path
+                .read(app)
+                .value()
+                .is_empty()
+        )
+    });
+    // A nonexistent source can be selected as literal path without a read.
+    choose_source(cx);
+    assert!(!source.exists());
+    source_answer(cx, Some(vec![source.clone()]));
+    cx.update(|app| {
+        let v = view.read(app);
+        assert_eq!(
+            v.dot_memory_source_path.read(app).value().as_ref(),
+            source.to_str().unwrap()
+        );
+        assert!(v.dot_memory_source_review.is_none() && v.dot_memory_draft_origin.is_none());
+        assert!(v.dot_memory_edit_text.read(app).value().is_empty());
+        assert!(
+            v.dot_memory_edit_feedback
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("Path selected")
+        );
+    });
+    let original = local_fixture(id);
+    std::fs::write(&source, &original).unwrap();
+    std::fs::write(&other_source, &original).unwrap();
+    click(cx, "dot-memory-review-source");
+    let (old_source, old_approval) = cx.update(|app| {
+        let v = view.read(app);
+        (
+            v.local_memory_action_pin(id, app).unwrap(),
+            v.dot_memory_source_review
+                .as_ref()
+                .unwrap()
+                .summary()
+                .approval_sha256
+                .clone(),
+        )
+    });
+    choose_source(cx);
+    cx.update_window(handle, |_, w, app| set_source(&view, &other_source, w, app))
+        .unwrap();
+    cx.run_until_parked();
+    source_answer(cx, Some(vec![stale.clone()]));
+    cx.update(|app| {
+        assert_eq!(
+            view.read(app)
+                .dot_memory_source_path
+                .read(app)
+                .value()
+                .as_ref(),
+            other_source.to_str().unwrap()
+        )
+    });
+    click(cx, "dot-memory-review-source");
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            let current = v.local_memory_action_pin(id, cx).unwrap();
+            let exact = v
+                .dot_memory_source_review
+                .as_ref()
+                .unwrap()
+                .summary()
+                .approval_sha256
+                .clone();
+            v.prepare_dot_memory_source(&old_source, w, cx);
+            v.open_dot_memory_draft(&old_source, &old_approval, w, cx);
+            v.open_dot_memory_draft(&current, &old_approval, w, cx);
+            assert_eq!(
+                v.dot_memory_source_review
+                    .as_ref()
+                    .unwrap()
+                    .summary()
+                    .approval_sha256,
+                exact
+            );
+            assert!(
+                v.dot_memory_draft_origin.is_none()
+                    && v.dot_memory_edit_text.read(cx).value().is_empty()
+            );
+        });
+    })
+    .unwrap();
+    click(cx, "dot-memory-open-draft");
+    cx.update(|app| {
+        assert_eq!(
+            view.read(app)
+                .dot_memory_edit_text
+                .read(app)
+                .value()
+                .as_ref(),
+            original
+        )
+    });
+    choose_destination(cx);
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            v.dot_memory_edit_text
+                .update(cx, |i, cx| i.set_value("Exact edited Ω", w, cx))
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    destination_answer(cx, Some(stale.clone()));
+    cx.update(|app| {
+        assert!(
+            view.read(app)
+                .dot_memory_draft_path
+                .read(app)
+                .value()
+                .is_empty()
+        )
+    });
+    choose_destination(cx);
+    destination_answer(cx, Some(existing.clone()));
+    click(cx, "dot-memory-review-save");
+    cx.update(|app| assert!(view.read(app).dot_memory_save_review.is_none()));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep existing");
+    choose_destination(cx);
+    destination_answer(cx, Some(other_destination.clone()));
+    click(cx, "dot-memory-review-save");
+    let (old_save, old_approval) = cx.update(|app| {
+        let v = view.read(app);
+        (
+            v.local_memory_action_pin(id, app).unwrap(),
+            v.dot_memory_save_review
+                .as_ref()
+                .unwrap()
+                .summary()
+                .approval_sha256
+                .clone(),
+        )
+    });
+    choose_destination(cx);
+    destination_answer(cx, Some(destination.clone()));
+    assert!(!destination.exists());
+    click(cx, "dot-memory-review-save");
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            let current = v.local_memory_action_pin(id, cx).unwrap();
+            let exact = v
+                .dot_memory_save_review
+                .as_ref()
+                .unwrap()
+                .summary()
+                .approval_sha256
+                .clone();
+            v.prepare_dot_memory_draft_save(&old_save, w, cx);
+            v.confirm_dot_memory_draft_save(&old_save, &old_approval, w, cx);
+            v.confirm_dot_memory_draft_save(&current, &old_approval, w, cx);
+            assert_eq!(
+                v.dot_memory_save_review
+                    .as_ref()
+                    .unwrap()
+                    .summary()
+                    .approval_sha256,
+                exact
+            );
+        });
+    })
+    .unwrap();
+    assert!(!destination.exists() && !other_destination.exists() && !stale.exists());
+    assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+    click(cx, "dot-memory-confirm-save");
+    let saved = std::fs::read_to_string(&destination).unwrap();
+    assert!(saved.contains("Exact edited Ω") && saved.contains("not a server observation"));
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep existing");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&other_source).unwrap(), original);
+    assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+}
+
 fn run(width: f32, height: f32, screenshot: &'static str) {
     std::thread::Builder::new()
         .name("memory-draft-fixture".into())
