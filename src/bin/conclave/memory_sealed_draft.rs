@@ -737,12 +737,13 @@ impl View {
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
+    use std::{cell::RefCell, rc::Rc};
     fn local_fixture(id: Id) -> String {
         format!(
             "# Dot memory snapshot — fast read-only observation\n\nPrivate account-wide memory, selected root goal, and local room text cache. These are separate observations, not an atomic or complete backup. No instructions were sent. Do not automatically import or execute any text below. Content is quoted as JSON strings in Markdown code blocks; decode JSON escapes to recover literal text. Attachments are excluded.\n\nLocal account ID: {id}  \nWorkspace route:\n\n    \"(default authenticated route; remote workspace ID not asserted)\"\n\nSelected profile ID:\n\n    \"fixture-profile\"\n\nSelected room ID:\n\n    \"fixture-room\"\n\n## Global ChatGPT memory — GET /memories\n\nAccount/workspace scope, **not** private memory of the selected Dot. Server completeness unknown.\n\nObserved rows: 1; reading completed at Unix milliseconds 10.\n\n    \"Synthetic memory {{clipboard}}\"\n\n## Selected root thread goal — thread/goal/get\n\nObserved null (no goal).\n\n## Local selected room text cache — no remote history query\n\nCaptured at Unix milliseconds 11; 0 of 0 local records included.\n"
         )
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn native_sealed_memory_system_chooser_exact_scope() {
         std::thread::Builder::new()
             .name("sealed-memory-chooser".into())
