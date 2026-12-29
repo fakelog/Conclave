@@ -2762,6 +2762,7 @@ impl View {
             cx.subscribe(input, |this, _, event, cx| {
                 if matches!(event, gpui_kit::component::input::InputEvent::Change)
                     && this.picked_image().is_none()
+                    && !this.clipboard_image_present()
                 {
                     this.dot_image_source_revision = Id::new_v4();
                     cx.notify();
@@ -7038,7 +7039,8 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         let id = expected.account.id;
-        if !Self::image_review_window_clear(w, cx)
+        if expected.source.is_clipboard()
+            || !Self::image_review_window_clear(w, cx)
             || self.proxy_locked(id)
             || self.image_prepare_pin(id, cx).as_ref() != Some(expected)
         {
@@ -14216,7 +14218,11 @@ impl View {
                             })
                             .child(Button::new("workbench-prompts").icon(IconName::BookOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Prompt library").accessibility_label("Prompt library").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
                             .when(!room,|bar|bar.child(Button::new("workbench-context").icon(IconName::FolderOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Workspace context").accessibility_label("Workspace context").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Context,w,cx)))))
-                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false).bordered(false).text_size(px(14.)).line_height(px(22.))))
+                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false).bordered(false).text_size(px(14.)).line_height(px(22.))
+                                .when_some(is_dot.then(||self.clipboard_image_pin(id,cx)).flatten(),|input,pin|{
+                                    let weak=cx.weak_entity();
+                                    input.on_paste(move|clipboard,w,app|weak.update(app,|this,cx|this.paste_clipboard_image(id,&pin,clipboard,w,cx)).unwrap_or(false))
+                                })))
                             .when(is_dot, |bar|bar.child(Button::new("queue-locally").small().ghost().label("Queue").disabled(self.unsent_disabled_reason(id,cx).is_some()).tooltip(self.unsent_disabled_reason(id,cx).unwrap_or(if cx.platform_info().is_mac() {"Queue text locally without sending (Cmd+Enter)"} else {"Queue text locally without sending (Ctrl+Enter)"})).on_click(cx.listener(move|this,_,w,cx|this.enqueue_unsent(id,w,cx)))))
                             .child(
                                 Button::new("send")
@@ -17312,15 +17318,17 @@ impl View {
                                     .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.direct_dot_send_blocked(id)||self.dot_image.is_some()||self.picked_image().is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx)))
                                     .child(self.signed_files_button(id,cx)))
                             })
-                            .child(div().text_sm().child("Attach a single local PNG/JPEG image"))
+                            .child(div().text_sm().child(if self.clipboard_image_present(){"Pasted PNG/JPEG image · local review"}else{"Attach a single local PNG/JPEG image"}))
                             .when_some(self.picked_image(), |p,picked| {
+                                let revision=self.dot_image_source_revision;
+                                let reviewed=self.dot_image.as_ref().map(|d|d.image.clone());
                                 let label=picked.paths.first().map_or_else(||"Image grant invalidated; discard and choose again.".into(),|path|path.display().to_string());
                                 p.child(v_flex().gap_1()
                                 .child(div().id("dot-picker-image-path").text_xs().child(label.clone().test_text(label)).test_support())
-                                .child(Button::new("dot-picker-image-discard").label("Discard chosen image").disabled(self.proxy_locked(id)).on_click(cx.listener(|this,_,_,cx|{this.dot_image_source_revision=Id::new_v4();this.dot_image=None;this.picked_dot_files=None;this.status="Chosen image discarded; nothing uploaded.".into();cx.notify();}))))
+                                .child(Button::new("dot-picker-image-discard").label("Discard chosen image").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|{if this.image_discard_current(revision,reviewed.as_ref()){this.dot_image_source_revision=Id::new_v4();this.dot_image=None;this.picked_dot_files=None;this.status="Chosen image discarded; nothing uploaded.".into();cx.notify();}}))))
                             })
-                            .when(self.picked_image().is_none(),|p|p.child(Input::new(&self.workspace_file)))
-                            .child(
+                            .when(self.picked_image().is_none()&&!self.clipboard_image_present(),|p|p.child(Input::new(&self.workspace_file)))
+                            .when(!self.clipboard_image_present(),|p|p.child(
                                 {let pin=self.image_prepare_pin(id,cx);
                                 Button::new("dot-prepare-image")
                                     .label("Preview image locally")
@@ -17328,11 +17336,13 @@ impl View {
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if let Some(pin)=pin.as_ref(){this.prepare_dot_image(pin,w,cx);}
                                     }))},
-                            )
+                            ))
                             .when_some(
                                 self.dot_image.as_ref().filter(|d| d.target == *a),
                                 |panel, d| {
                                     let receipt = d.image.receipt();
+                                    let revision=self.dot_image_source_revision;
+                                    let reviewed=d.image.clone();
                                     let send_pin=self.image_send_pin(id,cx);
                                     panel
                                         .child(
@@ -17373,10 +17383,12 @@ impl View {
                                         .child(
                                             Button::new("dot-discard-image")
                                                 .label("Discard image preview")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.dot_image_source_revision=Id::new_v4();
-                                                    this.dot_image = None;
-                                                    cx.notify();
+                                                .on_click(cx.listener(move|this, _, _, cx| {
+                                                    if this.image_discard_current(revision,Some(&reviewed)) {
+                                                        this.dot_image_source_revision=Id::new_v4();
+                                                        this.dot_image = None;
+                                                        cx.notify();
+                                                    }
                                                 })),
                                         )
                                 },
@@ -17384,13 +17396,17 @@ impl View {
                             .when(
                                 self.dot_image.as_ref().is_some_and(|d| d.target != *a),
                                 |panel| {
+                                    let revision=self.dot_image_source_revision;
+                                    let reviewed=self.dot_image.as_ref().map(|d|d.image.clone());
                                     panel.child(
                                         Button::new("dot-discard-other")
                                             .label("Discard preview for previous target")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.dot_image_source_revision=Id::new_v4();
-                                                this.dot_image = None;
-                                                cx.notify();
+                                            .on_click(cx.listener(move|this, _, _, cx| {
+                                                if this.image_discard_current(revision,reviewed.as_ref()) {
+                                                    this.dot_image_source_revision=Id::new_v4();
+                                                    this.dot_image = None;
+                                                    cx.notify();
+                                                }
                                             })),
                                     )
                                 },

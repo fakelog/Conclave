@@ -714,12 +714,18 @@ impl View {
             if self.nonimage_generic_files_pending(cx) {
                 panel=panel.child(div().text_xs().text_color(muted).child("Other file rows are also pending. Remove the image or discard those rows in Media."));
             }
-            let label = image_picker
-                .and_then(|p| p.paths.first())
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("image.png")
-                .to_owned();
+            let revision = self.dot_image_source_revision;
+            let reviewed_image = self.dot_image.as_ref().map(|draft| draft.image.clone());
+            let label = if self.clipboard_image_present() {
+                "Clipboard image".to_owned()
+            } else {
+                image_picker
+                    .and_then(|p| p.paths.first())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.png")
+                    .to_owned()
+            };
             let detail = if invalid_image {
                 "Selection invalidated; remove and choose again".into()
             } else if let Some(d) = image_review {
@@ -775,7 +781,9 @@ impl View {
                             .accessibility_label(format!("Remove {label}"))
                             .disabled(!idle)
                             .on_click(cx.listener(move |this, _, w, cx| {
-                                this.remove_composer_image(id, w, cx)
+                                if this.image_discard_current(revision, reviewed_image.as_ref()) {
+                                    this.remove_composer_image(id, w, cx)
+                                }
                             })),
                     )
                     .test_support(),
