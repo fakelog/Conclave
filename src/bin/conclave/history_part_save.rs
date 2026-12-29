@@ -799,7 +799,12 @@ impl View {
         }
         .into();
         cx.notify();
-        let choice = HistoryChoice { token, scope, plan, paused_group };
+        let choice = HistoryChoice {
+            token,
+            scope,
+            plan,
+            paused_group,
+        };
         cx.spawn_in(w, async move |weak, cx| {
             let result = match response.await {
                 Ok(Ok(path)) => Ok(path),
@@ -808,7 +813,8 @@ impl View {
             let _ = weak.update_in(cx, |v, w, cx| {
                 v.finish_history_attachment_choice(choice, result, w, cx)
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn finish_history_attachment_choice(
@@ -818,8 +824,17 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let HistoryChoice { token, scope, plan, paused_group } = choice;
-        if !self.history_save_picker.as_ref().is_some_and(|picker| picker.token == token) {
+        let HistoryChoice {
+            token,
+            scope,
+            plan,
+            paused_group,
+        } = choice;
+        if !self
+            .history_save_picker
+            .as_ref()
+            .is_some_and(|picker| picker.token == token)
+        {
             return;
         }
         self.history_save_picker = None;
@@ -828,8 +843,8 @@ impl View {
             || w.has_active_sheet(cx)
             || (scope.media() && w.has_active_prompt())
             || !self.history_part_scope_idle(&scope)
-            || !self.history_part_scope_current(&scope,cx)
-            || !plan.current(&self.data,&self.credentials)
+            || !self.history_part_scope_current(&scope, cx)
+            || !plan.current(&self.data, &self.credentials)
         {
             self.status = "Save chooser target changed. Nothing downloaded.".into();
             cx.notify();
@@ -842,20 +857,28 @@ impl View {
         };
         match result {
             Ok(Some(path)) if path.is_absolute() => match PinnedOutput::prepare(&path) {
-                Ok(destination) => self.show_history_part_review(&scope,plan,destination,w,cx),
-                Err(_) => {self.status=invalid.into();cx.notify();}
+                Ok(destination) => self.show_history_part_review(&scope, plan, destination, w, cx),
+                Err(_) => {
+                    self.status = invalid.into();
+                    cx.notify();
+                }
             },
             Ok(None) => {
-                self.status=if paused_group {
+                self.status = if paused_group {
                     "Save chooser cancelled. Group observation remains stopped; nothing downloaded."
                 } else {
                     "Save chooser cancelled. Nothing downloaded."
-                }.into();
+                }
+                .into();
                 cx.notify();
-            },
-            Ok(Some(_)) => {self.status=invalid.into();cx.notify();}
+            }
+            Ok(Some(_)) => {
+                self.status = invalid.into();
+                cx.notify();
+            }
             Err(()) => {
-                self.status=system_chooser_failure_status(SystemChooserFailure::Save{paused_group});
+                self.status =
+                    system_chooser_failure_status(SystemChooserFailure::Save { paused_group });
                 cx.notify();
             }
         }
@@ -1853,13 +1876,19 @@ mod tests {
         assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
     }
     fn exercise(kind: SourceKind) {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            exercise_media_at_size(kind, width, height);
+        }
+    }
+
+    fn exercise_media_at_size(kind: SourceKind, width: f32, height: f32) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
             .unwrap();
         let mut state = Snapshot::default();
         let mut account = Account::new(
-            "Synthetic part-only",
+            "Synthetic history attachment",
             Provider::Dot,
             Provider::Dot.default_url(),
             "",
@@ -1891,11 +1920,8 @@ mod tests {
         let workspace = store.path().to_owned();
         let slot = Rc::new(RefCell::new(None::<Entity<View>>));
         let capture = slot.clone();
-        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
-            gpui_kit::platform::current_platform(true).text_system(),
-            Arc::new(gpui_kit::assets::Assets),
-            gpui_kit::platform::current_headless_renderer,
-        );
+        let dispatcher = gpui_kit::TestDispatcher::new(0);
+        let mut cx = gpui_kit::TestAppContext::build(dispatcher, Some("media-history-save"));
         cx.update(gpui_kit::init);
         cx.update(|app| Theme::change(ThemeMode::Light, None, app));
         let opening = cx.update(move |app| {
@@ -1903,7 +1929,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1440.), px(900.)),
+                        size: size(px(width), px(height)),
                     })),
                     focus: false,
                     show: false,
@@ -1921,16 +1947,19 @@ mod tests {
         let window = cx.update(|app| app.windows().last().copied()).unwrap();
         drop(opening);
         let view = slot.borrow_mut().take().unwrap();
-        let output = dir.path().join("saved.txt");
+        let data = b"exact local fixture bytes";
+        let output = dir.path().join("saved-東京.txt");
         let stale = dir.path().join("stale.txt");
+        let existing = dir.path().join("existing.txt");
+        let raw = dir.path().join("account-only-path.txt");
+        let other = dir.path().join("other-account-only-path.txt");
         let button = SharedString::from(match kind {
             SourceKind::Part => format!("history-part-save-{local}-fixture-part"),
             SourceKind::File => format!("history-file-save-{local}-CalpicoFile_fixture"),
         });
-        let stale_review = RefCell::new(None);
         cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| {
-                v.history_part_fixture_transport = Some(b"exact local fixture bytes".to_vec());
+                v.history_part_fixture_transport = Some(data.to_vec());
                 v.navigate(Selection::Account(id), w, cx);
                 assert!(v.open_inspector_pane(id, DotPane::Media, w, cx));
                 v.inspector = true;
@@ -1941,18 +1970,19 @@ mod tests {
             })
         })
         .unwrap();
-        let set_path = |cx: &mut gpui_kit::HeadlessAppContext, p: &std::path::Path| {
+        cx.run_until_parked();
+        let set_raw = |cx: &mut gpui_kit::TestAppContext, path: &std::path::Path| {
             cx.update_window(window, |_, w, app| {
                 view.update(app, |v, cx| {
                     v.dot_download_path
-                        .update(cx, |i, cx| i.set_value(p.display().to_string(), w, cx));
+                        .update(cx, |i, cx| i.set_value(path.to_str().unwrap(), w, cx));
                     cx.notify();
                 })
             })
             .unwrap();
             cx.run_until_parked();
         };
-        let confirm = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 crate::reveal_inspector_section(w, button.clone(), app);
@@ -1976,7 +2006,69 @@ mod tests {
                     );
                 }
                 w.click(button.clone(), app);
-                let d = view.read(app).history_part_review.as_ref().unwrap();
+                let v = view.read(app);
+                let picker = v.history_save_picker.as_ref().unwrap();
+                assert!(
+                    picker
+                        .media
+                        .as_ref()
+                        .is_some_and(|s| s.local_message == local && s.kind == kind)
+                );
+                assert!(
+                    v.history_part_review.is_none()
+                        && v.history_part_fixture_pending.is_none()
+                        && v.busy.is_empty()
+                );
+                assert!(v.attachment_choose_reason(id, app).is_some());
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<std::path::PathBuf>| {
+            cx.simulate_new_path_selection(|_| path);
+            cx.run_until_parked();
+        };
+        let motion = |cx: &mut gpui_kit::TestAppContext| {
+            cx.dispatcher.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        let idle = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|app| {
+                let v = view.read(app);
+                assert!(
+                    !v.history_media_save_active()
+                        && v.history_part_fixture_pending.is_none()
+                        && v.busy.is_empty()
+                );
+                assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+            });
+        };
+        let pending_choice = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|app| {
+                let v = view.read(app);
+                let p = v.history_save_picker.as_ref().unwrap();
+                let scope = p.media.clone().unwrap();
+                let plan = Plan::prepare(&scope, &v.data, &v.credentials).unwrap();
+                HistoryChoice {
+                    token: p.token,
+                    scope,
+                    plan,
+                    paused_group: false,
+                }
+            })
+        };
+        let open = |cx: &mut gpui_kit::TestAppContext, path: &std::path::Path| {
+            choose(cx);
+            answer(cx, Some(path.to_owned()));
+            assert!(!path.exists());
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find(kind.review_element()).visible());
+                let v = view.read(app);
+                let d = v.history_part_review.as_ref().unwrap();
+                assert!(d.scope.media());
+                assert_eq!(d.destination.path(), path);
                 assert_eq!(
                     d.plan.identity(),
                     if kind == SourceKind::Part {
@@ -1990,86 +2082,249 @@ mod tests {
                     d.plan.attachment().file_id.is_some(),
                     kind == SourceKind::File
                 );
-                if let Some((handle, id)) = stale_review.borrow_mut().take() {
-                    view.update(app, |v, cx| v.confirm_history_part(handle, id, w, cx));
-                    assert!(view.read(app).history_part_fixture_pending.is_none());
-                    assert!(view.read(app).history_part_review.is_some());
-                }
+                assert!(v.history_part_fixture_pending.is_none() && v.busy.is_empty());
+                (d.handle, d.id)
+            })
+            .unwrap()
+        };
+        let confirm = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
-                assert!(w.try_find(kind.review_element()).is_some());
                 assert_ne!(w.find(kind.confirm_element()).disabled(), Some(true));
                 w.click(kind.confirm_element(), app);
-                assert!(view.read(app).history_part_fixture_pending.is_some());
+                let v = view.read(app);
+                assert!(
+                    v.history_part_review.is_none()
+                        && v.history_part_fixture_pending.is_some()
+                        && v.busy.contains_key(&id)
+                );
             })
             .unwrap();
-            cx.advance_clock(Duration::from_secs(1));
-            cx.run_until_parked();
+            motion(cx);
         };
-        let complete = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let complete = |cx: &mut gpui_kit::TestAppContext| {
             cx.update(|app| {
                 view.update(app, |v, cx| {
-                    let completion = v.history_part_fixture_pending.take().unwrap();
-                    v.finish_history_part(
-                        completion.pin,
-                        completion.transfer,
-                        completion.result,
-                        cx,
-                    );
+                    let c = v.history_part_fixture_pending.take().unwrap();
+                    v.finish_history_part(c.pin, c.transfer, c.result, cx);
                 })
             });
             cx.run_until_parked();
         };
-        set_path(&mut cx, &stale);
-        if kind == SourceKind::File {
-            cx.update_window(window, |_, w, app| {
-                w.render_frame(app);
-                crate::reveal_inspector_section(w, button.clone(), app);
-                w.click(button.clone(), app);
-                let d = view.read(app).history_part_review.as_ref().unwrap();
-                *stale_review.borrow_mut() = Some((d.handle, d.id));
-                w.render_frame(app);
-                w.click(kind.cancel_element(), app);
-                assert!(view.read(app).history_part_review.is_none());
+
+        // No shared raw path is needed. A held chooser has no worker or output.
+        choose(&mut cx);
+        answer(&mut cx, None);
+        idle(&mut cx);
+        cx.update(|app| {
+            assert!(
+                view.read(app)
+                    .dot_download_path
+                    .read(app)
+                    .value()
+                    .is_empty()
+            )
+        });
+        std::fs::write(&existing, b"keep").unwrap();
+        choose(&mut cx);
+        answer(&mut cx, Some(existing.clone()));
+        idle(&mut cx);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+        choose(&mut cx);
+        answer(&mut cx, Some("relative.txt".into()));
+        idle(&mut cx);
+        choose(&mut cx);
+        let failed = pending_choice(&mut cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.finish_history_attachment_choice(failed, Err(()), w, cx);
+                assert!(v.status.contains("FileChooser support"));
             })
-            .unwrap();
-            cx.advance_clock(Duration::from_secs(1));
-            cx.run_until_parked();
-        }
-        confirm(&mut cx);
+        })
+        .unwrap();
+        answer(&mut cx, Some(stale.clone()));
+        idle(&mut cx);
+
+        // Scope cancellation and one-shot token replacement. Returning to
+        // the same pane and source cannot reauthorize the old native result.
+        choose(&mut cx);
+        let old_choice = pending_choice(&mut cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.open_inspector_pane(id, DotPane::Library, w, cx));
+                assert!(v.history_save_picker.is_none());
+                assert!(v.open_inspector_pane(id, DotPane::Media, w, cx));
+                cx.notify();
+            })
+        })
+        .unwrap();
+        answer(&mut cx, Some(stale.clone()));
+        idle(&mut cx);
+        choose(&mut cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let token = v.history_save_picker.as_ref().unwrap().token;
+                v.finish_history_attachment_choice(old_choice, Ok(Some(stale.clone())), w, cx);
+                assert!(
+                    v.history_save_picker
+                        .as_ref()
+                        .is_some_and(|p| p.token == token)
+                );
+            })
+        })
+        .unwrap();
+        answer(&mut cx, None);
+        idle(&mut cx);
+
+        // Exact current credential/lifecycle pin and row metadata.
+        choose(&mut cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials
+                    .set(id, "intermediate-synthetic".into())
+                    .unwrap();
+                v.credentials
+                    .set(id, "synthetic-no-provider".into())
+                    .unwrap();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        answer(&mut cx, Some(stale.clone()));
+        idle(&mut cx);
+        choose(&mut cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                let mut json = serde_json::to_value(&v.data).unwrap();
+                json["account_lifecycle"] =
+                    serde_json::json!([{"account":id,"revision":Id::new_v4(),"state":"active"}]);
+                v.data = serde_json::from_value(json).unwrap();
+                v.data.validate().unwrap();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        answer(&mut cx, Some(stale.clone()));
+        idle(&mut cx);
+        choose(&mut cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.data.conversations.get_mut(&id).unwrap().messages[0].dot_attachments[0].name =
+                    Some("changed.txt".into());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        answer(&mut cx, Some(stale.clone()));
+        idle(&mut cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.data.conversations.get_mut(&id).unwrap().messages[0].dot_attachments[0].name =
+                    Some("part.txt".into());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
         assert!(!stale.exists());
-        set_path(&mut cx, &output);
-        set_path(&mut cx, &stale);
-        complete(&mut cx);
-        assert!(!stale.exists() && !output.exists());
-        assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
-        set_path(&mut cx, &output);
-        if kind == SourceKind::File {
-            // Same path and same local message, but different credential
-            // generation while the exact synthetic worker is held.
-            confirm(&mut cx);
-            cx.update_window(window, |_, w, app| {
-                view.update(app, |v, cx| {
-                    v.credentials
-                        .set(id, "replacement-synthetic-no-provider".into())
-                        .unwrap();
-                    v.invalidate_history_part_scope(w, cx);
-                    cx.notify();
-                })
-            })
-            .unwrap();
-            complete(&mut cx);
-            assert!(!output.exists());
-        }
+
+        // Unrelated account-file path edits do not change this destination or
+        // cancel its approval. Real chooser, then exact dialog/focus.
+        set_raw(&mut cx, &raw);
+        let old = open(&mut cx, &output);
+        cx.update_window(window, |_, w, app| {
+            w.click(kind.cancel_element(), app);
+            assert!(view.read(app).history_part_review.is_none());
+        })
+        .unwrap();
+        motion(&mut cx);
+        choose(&mut cx);
+        set_raw(&mut cx, &other);
+        answer(&mut cx, Some(output.clone()));
+        let current = cx.update(|app| {
+            let v = view.read(app);
+            let d = v.history_part_review.as_ref().unwrap();
+            assert_eq!(d.destination.path(), output.as_path());
+            assert_eq!(
+                v.dot_download_path.read(app).value().as_ref(),
+                other.to_str().unwrap()
+            );
+            (d.handle, d.id)
+        });
+        assert_ne!(old, current);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| v.confirm_history_part(old.0, old.1, w, cx));
+            let top = w.open_dialog(app, |dialog, _, _| {
+                dialog.title("Synthetic covering dialog")
+            });
+            view.update(app, |v, cx| {
+                v.confirm_history_part(current.0, current.1, w, cx)
+            });
+            assert!(view.read(app).history_part_fixture_pending.is_none());
+            w.close_dialog_by_id(top, app);
+        })
+        .unwrap();
+        motion(&mut cx);
         confirm(&mut cx);
+        assert!(!output.exists());
+        set_raw(&mut cx, &raw);
         complete(&mut cx);
-        assert_eq!(
-            std::fs::read(&output).unwrap(),
-            b"exact local fixture bytes"
-        );
-        assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+        idle(&mut cx);
+        assert_eq!(std::fs::read(&output).unwrap(), data);
         cx.update(|app| {
             let v = view.read(app);
-            assert!(v.history_part_worker.is_none() && !v.busy.contains_key(&id));
+            let sha = ring::digest::digest(&ring::digest::SHA256, data)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert!(
+                v.status.contains("Saved exact history attachment:") && v.status.contains(&sha)
+            );
+            assert_eq!(
+                v.dot_download_path.read(app).value().as_ref(),
+                raw.to_str().unwrap()
+            );
         });
+        assert!(!raw.exists() && !other.exists());
+
+        // Exact pinned parent identity/no overwrite, including changes after
+        // explicit approval while a synthetic transport receipt is held.
+        let parent = dir.path().join("parent");
+        let moved = dir.path().join("moved-parent");
+        std::fs::create_dir(&parent).unwrap();
+        let replaced = parent.join("file.txt");
+        open(&mut cx, &replaced);
+        confirm(&mut cx);
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        complete(&mut cx);
+        idle(&mut cx);
+        assert!(!replaced.exists() && !moved.join("file.txt").exists());
+
+        open(&mut cx, &stale);
+        confirm(&mut cx);
+        std::fs::write(&stale, b"keep instead").unwrap();
+        complete(&mut cx);
+        idle(&mut cx);
+        assert_eq!(std::fs::read(&stale).unwrap(), b"keep instead");
+
+        let late = dir.path().join("late.txt");
+        open(&mut cx, &late);
+        confirm(&mut cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials
+                    .set(id, "replacement-synthetic-no-provider".into())
+                    .unwrap();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        complete(&mut cx);
+        idle(&mut cx);
+        assert!(!late.exists());
+        assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+        cx.quit();
+        cx.run_until_parked();
     }
 }
