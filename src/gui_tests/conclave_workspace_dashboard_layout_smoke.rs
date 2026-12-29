@@ -1445,3 +1445,269 @@ fn run_empty(width: f32, height: f32, screenshot: &'static str) {
         .join()
         .unwrap();
 }
+
+#[test]
+fn native_workspace_artifact_final_system_destination() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut cx = gpui_kit::TestAppContext::build(
+                gpui_kit::TestDispatcher::new(0),
+                Some("workspace-artifact-final-destination"),
+            );
+            exercise_artifact_final_destination(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_artifact_final_destination(cx: &mut gpui_kit::TestAppContext) {
+    use conclave::artifact_gallery::{Kind, Source};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let member = Account::new("Member", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let id = member.id;
+    data.add_account(member).unwrap();
+    data.append(
+        id,
+        Message::new(
+            Role::Assistant,
+            "[FINAL] RETAINED PRIVATE".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let group = data
+        .create_owned_room("Public group", vec![id], RoomMode::Manual)
+        .unwrap();
+    let final_row = Message::new(
+        Role::Assistant,
+        "[FINAL] Exact final Ω".into(),
+        Some(id),
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let row = final_row.id;
+    data.rooms[0].messages.push(final_row);
+    data.rooms[0].messages.push(
+        Message::new(
+            Role::Assistant,
+            "ADJACENT UNSELECTED".into(),
+            Some(id),
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    );
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    let card = SharedString::from(format!(
+        "artifact-source-{:?}-{row}-{:?}",
+        Source::Group(group),
+        Kind::Final
+    ));
+    let old = dir.path().join("old.md");
+    let edited = dir.path().join("edited.md");
+    let stale = dir.path().join("stale.md");
+    let destination = dir.path().join("reply-東京 Ω.md");
+    let existing = dir.path().join("existing.md");
+    std::fs::write(&existing, "keep exact old bytes").unwrap();
+    let answer = |cx: &mut gpui_kit::TestAppContext, result: Option<PathBuf>| {
+        cx.simulate_new_path_selection(|_| result);
+        cx.run_until_parked();
+    };
+    let set_path = |cx: &mut gpui_kit::TestAppContext, path: &Path| {
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.artifact_final_path.update(cx, |input, cx| {
+                    input.set_value(path.to_str().unwrap(), w, cx)
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let choose = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("artifact-final-choose-destination", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let chooser = v.artifact_final_chooser.clone().unwrap();
+            assert!(v.artifact_final_review.is_none());
+            assert_eq!(w.find("artifact-final-review").disabled(), Some(true));
+            assert_eq!(w.find("artifact-final-confirm").disabled(), Some(true));
+            assert_eq!(w.find("artifact-final-cancel").disabled(), Some(false));
+            view.update(cx, |v, cx| {
+                v.prepare_artifact_final_export(&chooser.action, w, cx);
+                v.confirm_artifact_final_export(&chooser.action, w, cx);
+                assert!(v.artifact_final_review.is_none());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let assert_path = |cx: &mut gpui_kit::TestAppContext, path: &Path, status: &str| {
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(
+                v.artifact_final_path.read(cx).value().as_ref(),
+                path.to_str().unwrap()
+            );
+            assert!(v.artifact_final_chooser.is_none() && v.artifact_final_review.is_none());
+            assert!(v.artifact_final_chooser_status.unwrap().contains(status));
+        });
+    };
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.within("workspace-lens-tabs").click(1usize, cx);
+        w.click(card.clone(), cx);
+        w.click("artifact-final-export", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    set_path(cx, &old);
+    choose(cx);
+    answer(cx, None);
+    assert_path(cx, &old, "cancelled");
+    choose(cx);
+    answer(cx, Some("relative.md".into()));
+    assert_path(cx, &old, "absolute");
+    choose(cx);
+    cx.update_window(handle, |_, w, cx| {
+        let pin = view.read(cx).artifact_final_chooser.clone().unwrap();
+        view.update(cx, |v, cx| {
+            v.finish_artifact_final_destination(&pin, Err(()), w, cx)
+        });
+    })
+    .unwrap();
+    answer(cx, None);
+    assert_path(cx, &old, "XDG desktop portal");
+    choose(cx);
+    set_path(cx, &edited);
+    set_path(cx, &old);
+    answer(cx, Some(stale.clone()));
+    assert_path(cx, &old, "changed");
+    choose(cx);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("artifact-final-cancel", cx);
+        w.click("artifact-final-export", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    answer(cx, Some(stale.clone()));
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert!(v.artifact_final_chooser.is_none());
+        assert!(v.artifact_final_path.read(cx).value().is_empty());
+    });
+    choose(cx);
+    answer(cx, Some(existing.clone()));
+    assert_path(cx, &existing, "selected");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("artifact-final-review", cx);
+        assert!(view.read(cx).artifact_final_review.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "keep exact old bytes"
+        );
+    })
+    .unwrap();
+    choose(cx);
+    answer(cx, Some(destination.clone()));
+    assert_path(cx, &destination, "selected");
+    assert!(!destination.exists());
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("artifact-final-review", cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.artifact_final_review.as_ref().unwrap().markdown(),
+            "# Public group\n\nExact final Ω\n"
+        );
+        assert!(!destination.exists());
+        w.click("artifact-final-confirm", cx);
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "# Public group\n\nExact final Ω\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        w.click("artifact-final-export", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    choose(cx);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.data.rooms[0]
+                .messages
+                .iter_mut()
+                .find(|m| m.id == row)
+                .unwrap()
+                .text
+                .push_str(" changed");
+            cx.notify();
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    answer(cx, Some(stale.clone()));
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert!(v.artifact_final_target.is_none() && v.artifact_final_chooser.is_none());
+        assert!(v.artifact_final_review.is_none() && v.credentials.is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    });
+    assert!(!old.exists() && !edited.exists() && !stale.exists());
+    println!(
+        "Workspace final chooser: Unicode, exact final-only output, no overwrite, cancel/error/relative/ABA/reopen/source change fenced, workspace unchanged."
+    );
+}

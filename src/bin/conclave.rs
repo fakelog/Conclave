@@ -1890,6 +1890,15 @@ struct ArtifactFinalActionPin {
     approval: Option<String>,
 }
 
+/// One outstanding system Save chooser bound to the exact current local
+/// artifact review opening, revision, public source key and Workspace route.
+#[derive(Clone, PartialEq, Eq)]
+struct ArtifactFinalChooser {
+    token: Id,
+    action: ArtifactFinalActionPin,
+    workspace: WorkspaceHeaderPin,
+}
+
 /// Paint-time Workspace canvas identity. Route/lens/source ABA cannot reuse
 /// an earlier toolbar or overview command after navigation/review changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1963,6 +1972,8 @@ struct View {
     artifact_final_opening: Id,
     artifact_final_revision: Id,
     artifact_final_observed_path: String,
+    artifact_final_chooser: Option<ArtifactFinalChooser>,
+    artifact_final_chooser_status: Option<&'static str>,
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
@@ -2495,11 +2506,18 @@ impl View {
         cx.observe(&artifact_final_path, |this, _, cx| {
             let path = this.artifact_final_path.read(cx).value().to_string();
             if this.artifact_final_observed_path != path {
-                this.artifact_final_observed_path = path;
-                this.artifact_final_revision = Id::new_v4();
-                this.artifact_final_review = None;
+                this.artifact_final_path_edited(path);
+                cx.notify();
             }
-            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&artifact_final_path, |this, input, event, cx| {
+            // Actual edit/undo events invalidate a held chooser even if
+            // the final string equals its original destination again.
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.artifact_final_path_edited(input.read(cx).value().to_string());
+                cx.notify();
+            }
         })
         .detach();
         let app_settings_state =
@@ -2837,6 +2855,8 @@ impl View {
             artifact_final_opening: Id::new_v4(),
             artifact_final_revision: Id::new_v4(),
             artifact_final_observed_path: String::new(),
+            artifact_final_chooser: None,
+            artifact_final_chooser_status: None,
             direct_search_query,
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
@@ -12049,6 +12069,19 @@ impl View {
         self.artifact_final_revision = Id::new_v4();
         self.artifact_final_target = None;
         self.artifact_final_review = None;
+        self.artifact_final_chooser = None;
+        self.artifact_final_chooser_status = None;
+    }
+    fn artifact_final_path_edited(&mut self, path: String) {
+        self.artifact_final_observed_path = path;
+        self.artifact_final_revision = Id::new_v4();
+        self.artifact_final_review = None;
+        if self.artifact_final_chooser.take().is_some() {
+            self.artifact_final_chooser_status = Some("Destination changed. Nothing saved.");
+        } else if self.artifact_final_chooser_status != Some("Destination changed. Nothing saved.")
+        {
+            self.artifact_final_chooser_status = None;
+        }
     }
     fn clear_artifact_source(&mut self) {
         self.artifact_open = None;
@@ -12114,13 +12147,119 @@ impl View {
             .focus(w, cx);
         cx.notify();
     }
+    fn choose_artifact_final_destination(
+        &mut self,
+        pin: &ArtifactFinalActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.artifact_final_chooser.is_some()
+            || self.artifact_final_observed_path != pin.path
+            || !self.artifact_final_action_current(pin, w, cx)
+        {
+            return;
+        }
+        let Some(workspace) = self.workspace_header_pin() else {
+            return;
+        };
+        let Some(dirs) = directories::BaseDirs::new() else {
+            self.artifact_final_chooser_status =
+                Some("No local home directory for the system Save chooser. Nothing saved.");
+            cx.notify();
+            return;
+        };
+        // A new destination selection always requires a new explicit review.
+        self.artifact_final_review = None;
+        self.artifact_final_revision = Id::new_v4();
+        let Some(action) = self.artifact_final_action_pin(&pin.key, cx) else {
+            return;
+        };
+        let chooser = ArtifactFinalChooser {
+            token: Id::new_v4(),
+            action,
+            workspace,
+        };
+        self.artifact_final_chooser = Some(chooser.clone());
+        self.artifact_final_chooser_status = Some("Choose a new local file. Nothing saved.");
+        let response = cx.prompt_for_new_path(dirs.home_dir(), Some("reply.md"));
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |view, w, cx| {
+                view.finish_artifact_final_destination(&chooser, result, w, cx);
+            });
+        })
+        .detach();
+    }
+    fn finish_artifact_final_destination(
+        &mut self,
+        chooser: &ArtifactFinalChooser,
+        result: std::result::Result<Option<std::path::PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.artifact_final_chooser.as_ref() != Some(chooser) {
+            return;
+        }
+        let current = self.workspace_header_current(&chooser.workspace, w, cx)
+            && self.artifact_final_action_current(&chooser.action, w, cx)
+            && self.artifact_final_observed_path == chooser.action.path;
+        self.artifact_final_chooser = None;
+        self.artifact_final_revision = Id::new_v4();
+        if !current {
+            self.artifact_final_chooser_status =
+                Some("Artifact or destination changed. Nothing saved.");
+            cx.notify();
+            return;
+        }
+        self.artifact_final_chooser_status = Some(match result {
+            Ok(Some(path)) if path.is_absolute() && path.file_name().is_some() => {
+                if let Some(value) = path
+                    .to_str()
+                    .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+                {
+                    self.artifact_final_path
+                        .update(cx, |input, cx| input.set_value(value, w, cx));
+                    if self.artifact_final_path.read(cx).value().as_ref() == value {
+                        self.artifact_final_observed_path = value.to_owned();
+                        "Destination selected. Nothing saved."
+                    } else {
+                        self.artifact_final_path
+                            .update(cx, |input, cx| input.set_value(&chooser.action.path, w, cx));
+                        self.artifact_final_observed_path =
+                            self.artifact_final_path.read(cx).value().to_string();
+                        "Choose a path that can be represented exactly. Nothing saved."
+                    }
+                } else {
+                    "Choose a path that can be represented exactly. Nothing saved."
+                }
+            }
+            Ok(Some(_)) => "Choose an absolute local file path. Nothing saved.",
+            Ok(None) => "Save chooser cancelled. Nothing saved.",
+            Err(()) => {
+                #[cfg(target_os = "linux")]
+                {
+                    "System Save chooser unavailable. Check XDG desktop portal FileChooser support. Nothing saved."
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "System Save chooser unavailable. Nothing saved."
+                }
+            }
+        });
+        cx.notify();
+    }
     fn prepare_artifact_final_export(
         &mut self,
         pin: &ArtifactFinalActionPin,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.artifact_final_action_current(pin, w, cx) {
+        if self.artifact_final_chooser.is_some() || !self.artifact_final_action_current(pin, w, cx)
+        {
             return;
         }
         self.artifact_final_review = None;
@@ -12144,7 +12283,8 @@ impl View {
     ) {
         // Never consume the current review or recompute its approval on
         // behalf of an earlier painted button.
-        if !self.artifact_final_action_current(pin, w, cx) {
+        if self.artifact_final_chooser.is_some() || !self.artifact_final_action_current(pin, w, cx)
+        {
             return;
         }
         let Some(approved) = pin.approval.as_deref() else {
@@ -12185,6 +12325,8 @@ impl View {
         let review_pin = self.artifact_final_action_pin(&key, cx);
         let confirm_pin = review_pin.clone();
         let cancel_pin = review_pin.clone();
+        let chooser_pin = review_pin.clone();
+        let pending = self.artifact_final_chooser.is_some();
         let current_review = self.artifact_final_review.as_ref().filter(|_| {
             confirm_pin
                 .as_ref()
@@ -12196,7 +12338,15 @@ impl View {
             .when(active,|panel|panel.child(v_flex().id("artifact-final-export-review").test_support().gap_2().p_2().border_1().border_color(cx.theme().border).rounded_md()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Export only this group final"))
                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("New local absolute .md path. No adjacent messages, private retained history, attachment content, or remote share."))
-                .child(div().id("artifact-final-export-path").test_support().child(Input::new(&self.artifact_final_path)))
+                .child(h_flex().gap_2().items_center()
+                    .child(div().id("artifact-final-export-path").test_support().flex_1().min_w_0()
+                        .child(Input::new(&self.artifact_final_path).aria_label("New absolute output path")))
+                    .child(Button::new("artifact-final-choose-destination").small()
+                        .label(if pending {"Choosing…"} else {"Choose destination…"})
+                        .disabled(pending || chooser_pin.is_none())
+                        .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=chooser_pin.as_ref(){this.choose_artifact_final_destination(pin,w,cx)}))))
+                .when_some(self.artifact_final_chooser_status,|panel,status|panel.child(div()
+                    .id("artifact-final-chooser-status").test_support().text_xs().text_color(cx.theme().muted_foreground).child(status.test_text(status))))
                 .when_some(current_review,|panel,review|{
                     let summary=review.summary();
                     panel.child(v_flex().gap_1().text_xs().text_color(cx.theme().muted_foreground)
@@ -12208,10 +12358,10 @@ impl View {
                 })
                 .child(h_flex().items_center().flex_wrap().gap_2()
                     .child(Button::new("artifact-final-review").small().label("Review Markdown")
-                        .disabled(review_pin.is_none())
+                        .disabled(pending || review_pin.is_none())
                         .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=review_pin.as_ref(){this.prepare_artifact_final_export(pin,w,cx)})))
                     .child(Button::new("artifact-final-confirm").small().primary().label("Save reviewed final")
-                        .disabled(confirm_pin.as_ref().is_none_or(|pin|pin.approval.is_none()))
+                        .disabled(pending || confirm_pin.as_ref().is_none_or(|pin|pin.approval.is_none()))
                         .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=confirm_pin.as_ref(){this.confirm_artifact_final_export(pin,w,cx)})))
                     .child(Button::new("artifact-final-cancel").small().label("Cancel")
                         .disabled(cancel_pin.is_none())
