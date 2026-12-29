@@ -26,6 +26,8 @@ mod group_observed_unread_ui;
 mod live_notices;
 #[path = "conclave/live_runs.rs"]
 mod live_runs;
+#[path = "conclave/new_bot_shortcut.rs"]
+mod new_bot_shortcut;
 #[path = "conclave/observed_unread_ui.rs"]
 mod observed_unread_ui;
 #[path = "conclave/quick_brief.rs"]
@@ -225,7 +227,13 @@ use std::{
 
 gpui_kit::actions!(
     conclave_nav,
-    [OpenPalette, OpenSearch, ToggleDetails, FindTranscript]
+    [
+        OpenPalette,
+        OpenSearch,
+        ToggleDetails,
+        FindTranscript,
+        OpenNewBot
+    ]
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11178,7 +11186,11 @@ impl View {
                             .icon(IconName::Plus)
                             .accessibility_label("Add account")
                             .accessibility_id("conclave.sidebar.add")
-                            .tooltip("Add account")
+                            .tooltip(if cx.platform_info().is_mac() {
+                                "Add account (Cmd+N)"
+                            } else {
+                                "Add account (Ctrl+N)"
+                            })
                             .on_click(cx.listener(|this, _, w, cx| this.open_add_dialog(w, cx))),
                     )
                     .child(
@@ -11560,7 +11572,7 @@ impl View {
                         .when(self.command_palette.is_some(),|b|b.primary())
                         .on_click(cx.listener(|this,_,w,cx|this.open_command_palette(w,cx))))
                     .child(Button::new("add").small().size(px(34.)).rounded(px(17.)).icon(IconName::Plus)
-                        .accessibility_label("Add account").accessibility_id("conclave.sidebar.add").tooltip("Add account")
+                        .accessibility_label("Add account").accessibility_id("conclave.sidebar.add").tooltip(if cx.platform_info().is_mac() {"Add account (Cmd+N)"} else {"Add account (Ctrl+N)"})
                         .on_click(cx.listener(|this,_,w,cx|{
                             this.open_add_dialog(w,cx);
                         })))))
@@ -17885,6 +17897,7 @@ impl Render for View {
             .id("conclave-root")
             .track_focus(&self.shortcut_focus)
             .key_context("Conclave")
+            .on_action(cx.listener(|this, _: &OpenNewBot, w, cx| this.keyboard_open_new_bot(w, cx)))
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_command_palette(w, cx)))
             .on_action(
                 cx.listener(|this, _: &OpenSearch, w, cx| this.navigate(Selection::Search, w, cx)),
@@ -17985,6 +17998,14 @@ fn bind_navigation_keys(cx: &mut App) {
     direct_reader::bind_keys(cx);
     saved_document::bind_keys(cx);
     let mac = cx.platform_info().is_mac();
+    // BotArk's New bot shortcut is available in normal navigation and the
+    // existing conversation input context, not arbitrary inspector/modal
+    // editors whose composition state belongs to the component.
+    let new_bot = if mac { "cmd-n" } else { "ctrl-n" };
+    cx.bind_keys([
+        KeyBinding::new(new_bot, OpenNewBot, Some("Conclave && !Input")),
+        KeyBinding::new(new_bot, OpenNewBot, Some("ConclaveTranscript > Input")),
+    ]);
     cx.bind_keys([
         KeyBinding::new(
             if mac { "cmd-k" } else { "ctrl-k" },
