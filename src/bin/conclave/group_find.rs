@@ -573,6 +573,7 @@ mod tests {
             data.rooms[0].messages.splice(insert..insert, filler);
             assert_eq!(data.rooms[0].messages.len(), 600);
         }
+        let canonical_before = serde_json::to_vec(data.messages(a)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("group-search.json"))
             .lock()
@@ -746,7 +747,10 @@ mod tests {
             assert!(w.try_find("group-transcript-search").is_none());
             assert!(view.read(cx).group_find.is_none());
             assert!(view.read(cx).busy.is_empty() && view.read(cx).credentials.is_empty());
-            assert_eq!(view.read(cx).data.messages(a).len(), 2);
+            assert_eq!(
+                serde_json::to_vec(view.read(cx).data.messages(a)).unwrap(),
+                canonical_before
+            );
             assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
             if long {
                 view.update(cx, |v, cx| v.navigate(Selection::Workspace, w, cx));
