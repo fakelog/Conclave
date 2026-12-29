@@ -219,6 +219,161 @@ fn missing_credential_duplicate_owner_and_active_pending_block_claim() {
             .is_some()
     );
 }
+// Legacy/staged snapshots can contain a group queue alongside durable
+// direct claims. Their structural validity is not dispatch authorization.
+fn assert_claim_blocked_without_mutation(store: &Store, s: &mut Snapshot, rid: Id) {
+    let disk_before = std::fs::read(store.path()).unwrap();
+    let memory_before = serde_json::to_vec(s).unwrap();
+    assert!(matches!(
+        store.claim_dot_room_turn(s, rid, true),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(serde_json::to_vec(s).unwrap(), memory_before);
+    assert_eq!(std::fs::read(store.path()).unwrap(), disk_before);
+}
+
+#[test]
+fn saved_pending_survives_restart_and_blocks_group_claim_atomically() {
+    let (_dir, store, mut s, rid, aid, bid) = setup();
+    let pending_key = format!("{aid}:remote:older-room");
+    let other_key = format!("{bid}:remote:other-room");
+    for (id, key, deliveries) in [
+        (
+            aid,
+            pending_key.clone(),
+            vec![Delivery::Pending, Delivery::Sending],
+        ),
+        (bid, other_key.clone(), vec![Delivery::Pending]),
+    ] {
+        s.saved_sessions.insert(
+            key,
+            crate::Conversation {
+                account: id,
+                messages: deliveries
+                    .into_iter()
+                    .map(|delivery| {
+                        Message::new(Role::User, "retained direct fixture".into(), None, delivery)
+                            .unwrap()
+                    })
+                    .collect(),
+            },
+        );
+    }
+    store.save(&s).unwrap();
+    let mut reopened = store.load().unwrap();
+    assert_eq!(
+        reopened.saved_sessions[&pending_key].messages[0].delivery,
+        Delivery::Pending
+    );
+    assert_eq!(
+        reopened.saved_sessions[&pending_key].messages[1].delivery,
+        Delivery::Unknown
+    );
+    assert!(reopened.messages(aid).is_empty());
+    room_at_mut(&mut reopened, rid)
+        .unwrap()
+        .submit("explicit queued group turn".into(), &[aid])
+        .unwrap();
+    let queued = room_at(&reopened, rid).unwrap().queue[0].id;
+    store.save(&reopened).unwrap();
+    assert_claim_blocked_without_mutation(&store, &mut reopened, rid);
+    assert_eq!(room_at(&reopened, rid).unwrap().queue[0].id, queued);
+    assert!(room_at(&reopened, rid).unwrap().active.is_none());
+
+    // Terminal history is evidence rather than an active lock. A different
+    // member's Pending row must not block this exact member's group claim.
+    reopened
+        .saved_sessions
+        .get_mut(&pending_key)
+        .unwrap()
+        .messages[0]
+        .delivery = Delivery::Unknown;
+    store.save(&reopened).unwrap();
+    let d = store
+        .claim_dot_room_turn(&mut reopened, rid, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.turn(), queued);
+    assert_eq!(
+        reopened.saved_sessions[&other_key].messages[0].delivery,
+        Delivery::Pending
+    );
+}
+
+#[test]
+fn staged_native_or_schedule_claim_blocks_group_then_restart_retires_it() {
+    use crate::dot_native_journal::{NativeMode, NativeState};
+    use crate::schedule::{Outcome, Run, Schedule};
+    for native in [true, false] {
+        let (_dir, store, mut s, rid, aid, _) = setup();
+        let account = s.account(aid).unwrap().clone();
+        room_at_mut(&mut s, rid)
+            .unwrap()
+            .submit("explicit queued group turn".into(), &[aid])
+            .unwrap();
+        // These are structurally valid legacy records, not new grouped
+        // direct claims admitted through the normal user-facing Store APIs.
+        if native {
+            s.native_journal
+                .claim(
+                    &account,
+                    "fixture-thread",
+                    NativeMode::ExistingThread,
+                    "fixture-model",
+                    "medium",
+                    "fixture prompt",
+                    1,
+                )
+                .unwrap();
+        } else {
+            let mut job = Schedule::new(account, "fixture", "fixture prompt", 0, 1, None).unwrap();
+            job.next_at_ms = None;
+            job.history.push(Run {
+                id: Id::new_v4(),
+                slot_ms: 60_000,
+                decision_at_ms: Some(60_000),
+                finished_ms: None,
+                outcome: Outcome::Claimed,
+                manual: false,
+                archived_rule: None,
+            });
+            s.schedules.push(job);
+        }
+        assert!(s.messages(aid).is_empty());
+        store.save(&s).unwrap();
+        assert_claim_blocked_without_mutation(&store, &mut s, rid);
+
+        let mut reopened = store.load().unwrap();
+        if native {
+            assert_eq!(
+                reopened.native_journal.records()[0].state(),
+                NativeState::Unknown
+            );
+        } else {
+            assert_eq!(reopened.schedules[0].history[0].outcome, Outcome::Unknown);
+        }
+        assert!(room_at(&reopened, rid).unwrap().queue.is_empty());
+        assert_eq!(
+            room_at(&reopened, rid).unwrap().paused,
+            Some(PauseReason::DeliveryUnknown)
+        );
+        // Restart retires the earlier queue; a fresh explicit submission is
+        // permitted when only terminal Unknown evidence remains.
+        room_at_mut(&mut reopened, rid)
+            .unwrap()
+            .submit("fresh reviewed group turn".into(), &[aid])
+            .unwrap();
+        let queued = room_at(&reopened, rid).unwrap().queue[0].id;
+        store.save(&reopened).unwrap();
+        let claim = store
+            .claim_dot_room_turn(&mut reopened, rid, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.turn(), queued);
+        // Capability is never dispatched; no provider/credential I/O.
+    }
+}
+
 #[test]
 fn delayed_ack_after_stop_is_recorded_but_owner_change_rejected() {
     let (_dir, store, mut s, rid, aid, _) = setup();

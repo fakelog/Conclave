@@ -148,11 +148,10 @@ impl Store {
         if !credential_available {
             return Err(Error::MissingCredential);
         }
-        if state
-            .messages(account.id)
-            .iter()
-            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
-        {
+        // Match the durable member-idle fence used by ownership and queue
+        // transitions. Legacy/staged saved sessions, native claims and
+        // claimed schedules must not overlap a new group dispatch.
+        if crate::room_dispatch_fence::pending_account(state, account.id) {
             return Err(Error::Conflict);
         }
 
