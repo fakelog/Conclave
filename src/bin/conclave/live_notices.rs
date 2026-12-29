@@ -415,7 +415,8 @@ mod tests {
                 let started=now-1000;
                 v.live_bell.as_mut().unwrap().armed_ms=armed;
                 let fixture=|remote:&str,stamp:u64| {
-                    let stamp=time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(stamp)*1_000_000).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap();
+                    let t=time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(stamp)*1_000_000).unwrap();
+                    let stamp=format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",t.year(),u8::from(t.month()),t.day(),t.hour(),t.minute(),t.second(),t.millisecond());
                     conclave::dot::verified_message_for_desktop_fixture(&account,&serde_json::json!({
                         "id":remote,"room_id":account.remote_room,"account_user_id":"fixture-dot-member",
                         "created_at":stamp,"text":"synthetic body"
