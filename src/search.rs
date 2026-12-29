@@ -1044,7 +1044,7 @@ mod tests {
         a
     }
     fn scan_message(role: Role, i: usize, member: Option<Id>, remote: Option<String>) -> Message {
-        let text = if i % 100 == 0 {
+        let text = if i.is_multiple_of(100) {
             format!("needle row {i}")
         } else {
             format!("ordinary text row {i}")
