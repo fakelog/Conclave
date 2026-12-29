@@ -15,7 +15,69 @@ pub(super) const VIRTUAL_THRESHOLD: usize = 256;
 #[derive(Clone, Copy)]
 pub(super) enum ScrollRequest {
     Message(Id),
+    Position { message: Id, offset: Pixels },
     Start,
+}
+
+/// Identity of the last bounded eager transcript. The stock ScrollHandle
+/// reports indices in that old layout, not the newly prepended transcript.
+pub(super) struct EagerMap {
+    account: Account,
+    scroll_generation: Id,
+    navigation: Id,
+    settings: Id,
+    rows: Vec<Id>,
+}
+impl EagerMap {
+    pub(super) fn capture(
+        view: &View,
+        account: &Account,
+        query: &str,
+        filter: bool,
+    ) -> Option<Self> {
+        let messages = view.data.messages(account.id);
+        if messages.is_empty() || messages.len() > VIRTUAL_THRESHOLD {
+            return None;
+        }
+        let hits = filter.then(|| {
+            current_direct_message_hits(&view.data, account.id, query)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        });
+        let rows = messages
+            .iter()
+            .filter(|m| hits.as_ref().is_none_or(|hits| hits.contains(&m.id)))
+            .map(|m| m.id)
+            .collect::<Vec<_>>();
+        if rows.is_empty() || rows.iter().copied().collect::<BTreeSet<_>>().len() != rows.len() {
+            return None;
+        }
+        Some(Self {
+            account: account.clone(),
+            scroll_generation: view.direct_scroll_generation,
+            navigation: view.profile_switch_route_generation,
+            settings: view.app_settings_scope_generation,
+            rows,
+        })
+    }
+
+    pub(super) fn anchor(&self, view: &View, account: &Account) -> Option<ScrollRequest> {
+        if &self.account != account
+            || self.scroll_generation != view.direct_scroll_generation
+            || self.navigation != view.profile_switch_route_generation
+            || self.settings != view.app_settings_scope_generation
+            || view.direct_search_scroll.children_count() != self.rows.len()
+        {
+            return None;
+        }
+        let (index, distance) = view.direct_search_scroll.logical_scroll_top();
+        Some(ScrollRequest::Position {
+            message: *self.rows.get(index)?,
+            // ScrollHandle reports child top minus viewport top (negative
+            // inside an item); ListOffset reports positive pixels into it.
+            offset: (-distance).max(px(0.)),
+        })
+    }
 }
 
 /// A single coherent, borrowed model/search projection. Only the retained
@@ -129,6 +191,7 @@ impl DirectTimeline {
     pub(super) fn new(
         account: Account,
         projection: DirectProjection<'_>,
+        eager_anchor: Option<ScrollRequest>,
         cx: &mut Context<View>,
     ) -> Self {
         let DirectProjection {
@@ -173,10 +236,15 @@ impl DirectTimeline {
             #[cfg(test)]
             full_projection_builds: 1,
         };
-        // Preserve the former direct transcript's initial top position; the
-        // component provides an explicit jump to latest and then follows tail.
+        // Explicit Find wins. A same-route transition keeps the last
+        // visible eager row; fresh navigation still starts at the top.
+        let eager_anchor = eager_anchor.filter(|anchor| {
+            matches!(anchor, ScrollRequest::Position { message, .. }
+                if index_of(&result.messages, &result.indices, *message).is_some())
+        });
         result.apply_scroll(
             request
+                .or(eager_anchor)
                 .or(current.map(ScrollRequest::Message))
                 .or(Some(ScrollRequest::Start)),
             cx,
@@ -184,14 +252,25 @@ impl DirectTimeline {
         result
     }
     fn apply_scroll(&self, request: Option<ScrollRequest>, cx: &mut Context<View>) {
-        let index = match request {
-            Some(ScrollRequest::Message(id)) => index_of(&self.messages, &self.indices, id),
-            Some(ScrollRequest::Start) => Some(0),
-            None => None,
+        let (index, offset) = match request {
+            Some(ScrollRequest::Message(id)) => {
+                (index_of(&self.messages, &self.indices, id), px(0.))
+            }
+            Some(ScrollRequest::Position { message, offset }) => {
+                (index_of(&self.messages, &self.indices, message), offset)
+            }
+            Some(ScrollRequest::Start) => (Some(0), px(0.)),
+            None => return,
         };
         if let Some(index) = index.filter(|&i| i < self.indices.len()) {
             self.state.update(cx, |state, cx| {
-                state.scroll_to_item(index, cx);
+                state.scroll_to_offset(
+                    ListOffset {
+                        item_ix: index,
+                        offset_in_item: offset,
+                    },
+                    cx,
+                );
             });
         }
     }

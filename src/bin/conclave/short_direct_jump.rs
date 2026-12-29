@@ -22,6 +22,7 @@ impl View {
     pub(super) fn reset_direct_scroll(&mut self) {
         self.direct_search_scroll = ScrollHandle::new();
         self.direct_scroll_generation = Id::new_v4();
+        self.direct_eager_map = None;
     }
 
     fn short_jump_account(&self, id: Id) -> Option<&Account> {

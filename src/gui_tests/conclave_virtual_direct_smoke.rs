@@ -1423,3 +1423,247 @@ fn exercise_tombstone_projection() {
     })
     .unwrap();
 }
+
+/// Real stock eager/virtual scrollers around the exact threshold. The older
+/// page is a verified synthetic local merge, never a provider request.
+#[test]
+fn native_direct_eager_to_virtual_preserves_older_page_reading_anchor() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_direct_eager_anchor)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_direct_eager_anchor() {
+    use conclave::dot_history_older::OlderHistoryScope;
+    use serde_json::json;
+
+    fn merge_older(v: &mut View, account: &Account, cx: &mut gpui_kit::Context<View>) {
+        // Install a synthetic credential only for the pure parser/merge proof
+        // after navigation, and never start the real observer or adapter.
+        v.credentials
+            .set(account.id, "synthetic-older-local-only".into())
+            .unwrap();
+        let (scope, _) = OlderHistoryScope::capture(&v.data, &v.credentials, account.id).unwrap();
+        let rows: Vec<_> = (0..32)
+            .map(|i| {
+                json!({
+                    "id":format!("older-{i}"),
+                    "room_id":"direct-anchor-room",
+                    "account_user_id":"fixture-dot-member",
+                    "created_at":format!("2026-01-01T23:59:59.{:03}Z",i+1),
+                    "content":{"text":format!("Older local fixture {i}")}
+                })
+            })
+            .collect();
+        let page = conclave::dot::verified_older_page_for_desktop_fixture(
+            scope,
+            &json!({"items":rows,"has_more":false}),
+        )
+        .unwrap();
+        let mut next = v.data.clone();
+        let (report, progress) = page
+            .merge_direct_with_progress(&mut next, &v.credentials)
+            .unwrap();
+        assert_eq!(report.merged.added, 32);
+        assert_eq!(next.messages(account.id).len(), 282);
+        v.data = next;
+        v.older_history_progress = Some(progress);
+        cx.notify();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("anchor.json")).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut account = Account::new(
+        "Anchor fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("direct-anchor-profile".into());
+    account.remote_room = Some("direct-anchor-room".into());
+    let other = Account::new(
+        "Other fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let oid = other.id;
+    let aid = account.id;
+    data.add_account(account.clone()).unwrap();
+    data.add_account(other).unwrap();
+    for i in 0..250 {
+        let text = format!(
+            "Reading fixture row {i}\n{}",
+            "variable-height reading line\n".repeat(4 + i % 7)
+        );
+        let row = conclave::dot::verified_message_for_desktop_fixture(
+            &account,
+            &json!({
+                "id":format!("retained-{i}"),
+                "room_id":"direct-anchor-room",
+                "account_user_id":"fixture-dot-member",
+                "created_at":format!("2026-01-02T00:00:00.{:03}Z",i+1),
+                "content":{"text":if i == 200 {format!("{text} unique-threshold-find")} else {text}}
+            }),
+        )
+        .unwrap();
+        data.append(aid, row).unwrap();
+    }
+    let original_rows = data.messages(aid).to_vec();
+    let find_target = original_rows[200].id;
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button("account", aid), cx);
+        assert!(view.read(cx).virtual_direct.is_none());
+        // Exactly positioned eager row in the real rendered list.
+        view.update(cx, |v, cx| {
+            v.direct_search_scroll.scroll_to_top_of_item(120);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            let p = v.direct_search_scroll.offset();
+            v.direct_search_scroll
+                .set_offset(gpui_kit::point(p.x, p.y - px(19.)));
+            cx.notify();
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let (anchor, offset) = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.direct_search_scroll.children_count(), 250);
+            let (index, distance) = v.direct_search_scroll.logical_scroll_top();
+            assert_eq!(index, 120);
+            assert!(distance < px(0.));
+            let anchor = original_rows[index].id;
+            assert!(w.find(button("chat-message", anchor)).visible());
+            let offset = -distance;
+            view.update(cx, |v, cx| merge_older(v, &account, cx));
+            (anchor, offset)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let timeline = v.virtual_direct.as_ref().unwrap();
+        let position = timeline.state().read(cx).logical_scroll_top();
+        assert_eq!(timeline.ids()[position.item_ix], anchor);
+        assert_eq!(position.offset_in_item, offset);
+        assert!(w.find(button("chat-message", anchor)).visible());
+        assert!(
+            w.try_find(button("chat-message", v.data.messages(aid)[0].id))
+                .is_none()
+        );
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        // Fresh navigation must not reuse an old reading anchor. Remove
+        // synthetic credential before navigating to avoid any real watcher.
+        view.update(cx, |v, _| v.credentials.remove(aid));
+        w.click(button("account", oid), cx);
+        w.click(button("account", aid), cx);
+        w.render_frame(cx);
+        let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
+        let position = timeline.state().read(cx).logical_scroll_top();
+        assert_eq!(position.item_ix, 0);
+        assert_eq!(position.offset_in_item, px(0.));
+        assert!(
+            w.find(button(
+                "chat-message",
+                view.read(cx).data.messages(aid)[0].id
+            ))
+            .visible()
+        );
+    })
+    .unwrap();
+
+    // Reset only the synthetic in-memory fixture while viewing another
+    // account. A real Find action and a prepend in the same event turn
+    // must prioritize the requested target over the old reading anchor.
+    cx.update_window(handle, |_, w, cx| {
+        w.click(button("account", oid), cx);
+        view.update(cx, |v, cx| {
+            v.data.conversations.get_mut(&aid).unwrap().messages = original_rows.clone();
+            cx.notify();
+        });
+        w.click(button("account", aid), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).virtual_direct.is_none());
+        view.update(cx, |v, cx| {
+            v.direct_search_scroll.scroll_to_top_of_item(120);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("direct-search-toggle", cx);
+        view.update(cx, |v, cx| {
+            v.direct_search_query.update(cx, |input, cx| {
+                input.set_value("unique-threshold-find", w, cx)
+            });
+            v.direct_search_changed(cx);
+            assert_eq!(
+                v.direct_search.as_ref().unwrap().selected,
+                Some(find_target)
+            );
+            merge_older(v, &account, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let timeline = v.virtual_direct.as_ref().unwrap();
+        let position = timeline.state().read(cx).logical_scroll_top();
+        assert_eq!(timeline.ids()[position.item_ix], find_target);
+        assert!(w.find(button("chat-message", find_target)).visible());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        assert!(v.busy.is_empty() && v.dot_watch.is_none() && v.dot_live.is_none());
+        view.update(cx, |v, _| v.credentials.remove(aid));
+    })
+    .unwrap();
+}

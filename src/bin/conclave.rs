@@ -1839,6 +1839,7 @@ struct View {
     group_eager_map: Option<conclave::group_timeline::GroupItemMap>,
     group_scroll_request: Option<virtual_group::GroupScrollRequest>,
     virtual_direct: Option<virtual_direct::DirectTimeline>,
+    direct_eager_map: Option<virtual_direct::EagerMap>,
     virtual_direct_request: Option<virtual_direct::ScrollRequest>,
     #[cfg(test)]
     virtual_direct_disabled: bool,
@@ -2688,6 +2689,7 @@ impl View {
             group_eager_map: None,
             group_scroll_request: None,
             virtual_direct: None,
+            direct_eager_map: None,
             virtual_direct_request: None,
             #[cfg(test)]
             virtual_direct_disabled: false,
@@ -12681,16 +12683,14 @@ impl View {
                 .filter(|m| !filter || matched.contains(&m.id))
                 .position(|m| m.id == id)
             {
-                if messages.len() > virtual_direct::VIRTUAL_THRESHOLD {
-                    self.virtual_direct_request = Some(virtual_direct::ScrollRequest::Message(id));
-                } else {
+                self.virtual_direct_request = Some(virtual_direct::ScrollRequest::Message(id));
+                if messages.len() <= virtual_direct::VIRTUAL_THRESHOLD {
                     self.direct_search_scroll.scroll_to_item(index);
                 }
             }
         } else if pin.filter {
-            if messages.len() > virtual_direct::VIRTUAL_THRESHOLD {
-                self.virtual_direct_request = Some(virtual_direct::ScrollRequest::Start);
-            } else {
+            self.virtual_direct_request = Some(virtual_direct::ScrollRequest::Start);
+            if messages.len() <= virtual_direct::VIRTUAL_THRESHOLD {
                 self.direct_search_scroll.scroll_to_item(0);
             }
         }
@@ -12741,6 +12741,7 @@ impl View {
         #[cfg(test)]
         if self.virtual_direct_disabled {
             self.virtual_direct = None;
+            self.direct_eager_map = None;
             self.virtual_direct_request = None;
             return;
         }
@@ -12750,13 +12751,13 @@ impl View {
                 !self.app_settings_open
                     && !self.room_creating
                     && !(a.provider == Provider::Dot && self.dot_pane == DotPane::Native)
-                    && self.data.messages(a.id).len() > virtual_direct::VIRTUAL_THRESHOLD
             })
             .cloned();
         let Some(account) = route else {
             if self.virtual_direct.take().is_some() {
                 self.reset_direct_scroll();
             }
+            self.direct_eager_map = None;
             self.virtual_direct_request = None;
             return;
         };
@@ -12770,6 +12771,23 @@ impl View {
         });
         let current = search.and_then(|pin| pin.selected);
         let filter = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
+        if messages.len() <= virtual_direct::VIRTUAL_THRESHOLD {
+            if self.virtual_direct.take().is_some() {
+                self.reset_direct_scroll();
+            }
+            // Short Find already populated the stock eager scroll request.
+            // Keep the pending UUID only if a model change virtualizes
+            // the transcript before this eager frame is rendered.
+            self.virtual_direct_request = None;
+            self.direct_eager_map =
+                virtual_direct::EagerMap::capture(self, &account, &query, filter);
+            return;
+        }
+        let eager_anchor = self
+            .direct_eager_map
+            .as_ref()
+            .and_then(|map| map.anchor(self, &account));
+        self.direct_eager_map = None;
         let authors = messages
             .iter()
             .filter_map(|m| m.member)
@@ -12801,8 +12819,12 @@ impl View {
         } else {
             self.direct_search_scroll = ScrollHandle::new();
             self.direct_scroll_generation = Id::new_v4();
-            self.virtual_direct =
-                Some(virtual_direct::DirectTimeline::new(account, projection, cx));
+            self.virtual_direct = Some(virtual_direct::DirectTimeline::new(
+                account,
+                projection,
+                eager_anchor,
+                cx,
+            ));
         }
     }
     fn toggle_conversation_details(&mut self, w: &mut Window, cx: &mut Context<Self>) {
