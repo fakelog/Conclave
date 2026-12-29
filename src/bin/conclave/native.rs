@@ -460,6 +460,26 @@ enum PreferenceAction {
     Forget,
 }
 
+/// Local export scope, not a transport authorization. The credential
+/// generation is optional: private local journal export needs no token.
+#[derive(Clone, PartialEq, Eq)]
+struct NativeExportScope {
+    account: Account,
+    target: NativeThreadTarget,
+    view_generation: Id,
+    navigation_generation: Id,
+    settings_generation: Id,
+    credential_generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
+    export_generation: Id,
+    open: bool,
+    path: String,
+}
+struct NativeExportReview {
+    scope: NativeExportScope,
+    plan: conclave::dot_native_export::NativeExportPlan,
+}
+
 pub(super) struct NativeViewState {
     thread: Entity<InputState>,
     model: Entity<InputState>,
@@ -474,7 +494,11 @@ pub(super) struct NativeViewState {
     export_path: Entity<InputState>,
     export_open: bool,
     details_open: bool,
-    export_review: Option<conclave::dot_native_export::NativeExportPlan>,
+    export_review: Option<NativeExportReview>,
+    export_chooser: Option<NativeExportScope>,
+    export_generation: Id,
+    export_path_value: String,
+    export_thread_value: String,
     // Changes to local view identity fence read/start/resume observations;
     // durable turn journals intentionally continue across navigation.
     view_generation: Id,
@@ -497,7 +521,11 @@ impl NativeViewState {
             cx.new(|cx| InputState::new(w, cx).placeholder("Exact existing native thread ID"));
         cx.observe(&thread, |this, _, cx| {
             this.native.removal_review = None;
-            this.native.export_review = None;
+            let value = this.native.thread.read(cx).value().to_string();
+            if this.native.export_thread_value != value {
+                this.native.export_thread_value = value;
+                this.native.invalidate_export_actions();
+            }
             if this.native.selected.as_ref().is_none_or(|(_, target)| {
                 target.thread() != this.native.thread.read(cx).value().as_ref()
             }) {
@@ -511,7 +539,11 @@ impl NativeViewState {
         let export_path =
             cx.new(|cx| InputState::new(w, cx).placeholder("New absolute private .md path"));
         cx.observe(&export_path, |this, _, cx| {
-            this.native.export_review = None;
+            let value = this.native.export_path.read(cx).value().to_string();
+            if this.native.export_path_value != value {
+                this.native.export_path_value = value;
+                this.native.invalidate_export_actions();
+            }
             cx.notify();
         })
         .detach();
@@ -542,6 +574,10 @@ impl NativeViewState {
             export_open: false,
             details_open: false,
             export_review: None,
+            export_chooser: None,
+            export_generation: Id::new_v4(),
+            export_path_value: String::new(),
+            export_thread_value: String::new(),
             view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
             turn_leases: BTreeMap::new(),
@@ -567,6 +603,7 @@ impl NativeViewState {
             || self.review.is_some()
             || self.removal_review.is_some()
             || self.export_review.is_some()
+            || self.export_chooser.is_some()
             || self.completion_watch.is_some()
             || self.item_reader.is_some()
     }
@@ -614,6 +651,15 @@ impl NativeViewState {
             revision: Id::new_v4(),
         });
     }
+    fn invalidate_export_actions(&mut self) {
+        self.export_review = None;
+        self.export_chooser = None;
+        self.export_generation = Id::new_v4();
+    }
+    fn remember_export_inputs(&mut self, cx: &App) {
+        self.export_path_value = self.export_path.read(cx).value().to_string();
+        self.export_thread_value = self.thread.read(cx).value().to_string();
+    }
     pub(super) fn invalidate_all(&mut self) {
         self.clear_model_roster_observation();
         self.clear_completion_watch();
@@ -625,7 +671,7 @@ impl NativeViewState {
         self.journal_filter = JournalFilter::All;
         self.journal_page = 0;
         self.removal_review = None;
-        self.export_review = None;
+        self.invalidate_export_actions();
         self.export_open = false;
         self.view_generation = Id::new_v4();
     }
@@ -1006,7 +1052,7 @@ impl View {
             }
             self.native.review = None;
             self.native.removal_review = None;
-            self.native.export_review = None;
+            self.native.invalidate_export_actions();
         }
         true
     }
@@ -1055,7 +1101,7 @@ impl View {
             self.native.selected = Some((a, target));
             self.native.review = None;
             self.native.removal_review = None;
-            self.native.export_review = None;
+            self.native.invalidate_export_actions();
             self.native.export_open = false;
             self.native.journal_filter = JournalFilter::All;
             self.native.journal_page = 0;
@@ -1122,7 +1168,7 @@ impl View {
     }
     fn native_review(&mut self, id: Id, intent: Intent, cx: &mut Context<Self>) {
         self.native.removal_review = None;
-        self.native.export_review = None;
+        self.native.invalidate_export_actions();
         self.native.review = None;
         self.status = match self.native_build_review(id, intent, cx) {
             Ok(r) => {
@@ -1704,7 +1750,7 @@ impl View {
     }
     fn native_prepare_removal(&mut self, id: Id, record: Id, cx: &mut Context<Self>) {
         self.native.removal_review = None;
-        self.native.export_review = None;
+        self.native.invalidate_export_actions();
         self.native.review = None;
         let result = (|| {
             let account = self.native_account(id)?;
@@ -1822,7 +1868,7 @@ impl View {
             self.native.observed = None;
             self.native.review = None;
             self.native.removal_review = None;
-            self.native.export_review = None;
+            self.native.invalidate_export_actions();
             self.native.export_open = false;
             self.native.journal_filter = JournalFilter::All;
             self.native.journal_page = 0;
@@ -2755,66 +2801,209 @@ impl View {
                 .test_support()
         }))
     }
-    fn native_prepare_export(&mut self, id: Id, cx: &mut Context<Self>) {
+    fn native_export_scope(&self, id: Id, cx: &App) -> Option<NativeExportScope> {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Native
+            || self.workbench_page != WorkbenchPage::Chat
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+        {
+            return None;
+        }
+        let account = self
+            .data
+            .active_account(id, RouteUse::Direct)
+            .ok()?
+            .account();
+        let target = reviewed_target(
+            account,
+            &self.native.thread.read(cx).value(),
+            self.native.selected.as_ref(),
+        )
+        .ok()?;
+        Some(NativeExportScope {
+            account: account.clone(),
+            target,
+            view_generation: self.native.view_generation,
+            navigation_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            credential_generation: self.credentials.generation(id),
+            lifecycle_revision: self.data.account_lifecycle_revision(id).ok()?,
+            export_generation: self.native.export_generation,
+            open: self.native.export_open,
+            path: self.native.export_path.read(cx).value().to_string(),
+        })
+    }
+    fn native_export_action_current(
+        &self,
+        scope: &NativeExportScope,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && self.native_export_scope(scope.account.id, cx).as_ref() == Some(scope)
+    }
+    fn native_choose_export(
+        &mut self,
+        scope: &NativeExportScope,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.native_export_action_current(scope, w, cx)
+            || self.native.export_chooser.as_ref() == Some(scope)
+        {
+            return;
+        }
+        self.native.invalidate_export_actions();
         self.native.export_open = true;
-        self.native.export_review = None;
+        self.native.remember_export_inputs(cx);
+        let Some(dirs) = directories::BaseDirs::new() else {
+            self.status =
+                "No local home directory for the system Save chooser. Nothing saved.".into();
+            cx.notify();
+            return;
+        };
+        let Some(pin) = self.native_export_scope(scope.account.id, cx) else {
+            return;
+        };
+        self.native.export_chooser = Some(pin.clone());
+        self.status = "Choose a new local Markdown destination. Nothing saved.".into();
+        let response = cx.prompt_for_new_path(dirs.home_dir(), Some("native-transcript.md"));
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |v, w, cx| {
+                v.finish_native_export_choice(&pin, result, w, cx)
+            });
+        })
+        .detach();
+    }
+    fn finish_native_export_choice(
+        &mut self,
+        pin: &NativeExportScope,
+        result: std::result::Result<Option<std::path::PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native.export_chooser.as_ref() != Some(pin) {
+            return;
+        }
+        let current = self.native_export_action_current(pin, w, cx);
+        self.native.invalidate_export_actions();
+        if !current {
+            self.status = "Native export selection changed. Nothing saved.".into();
+            cx.notify();
+            return;
+        }
+        self.status = match result {
+            Ok(Some(path)) => {
+                use std::path::Component;
+                let value = path.to_str().filter(|s| {
+                    path.is_absolute()
+                        && s.len() <= 4096
+                        && !s.chars().any(char::is_control)
+                        && path.extension().and_then(|s| s.to_str()) == Some("md")
+                        && path.file_name().is_some()
+                        && !path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir | Component::Prefix(_)))
+                });
+                if let Some(value) = value {
+                    self.native.export_path.update(cx, |input, cx| input.set_value(value, w, cx));
+                    if self.native.export_path.read(cx).value().as_ref() == value {
+                        "Destination selected. Review before saving."
+                    } else {
+                        self.native.export_path.update(cx, |input, cx| input.set_value(&pin.path, w, cx));
+                        "Choose a path that can be represented exactly. Nothing saved."
+                    }
+                } else {
+                    "Choose a new absolute Markdown (.md) path. Nothing saved."
+                }
+            }
+            Ok(None) => "Save chooser cancelled. Nothing saved.",
+            Err(()) => {
+                #[cfg(target_os = "linux")]
+                { "System Save chooser unavailable. Check XDG desktop portal FileChooser support. Nothing saved." }
+                #[cfg(not(target_os = "linux"))]
+                { "System Save chooser unavailable. Nothing saved." }
+            }
+        }.into();
+        self.native.remember_export_inputs(cx);
+        cx.notify();
+    }
+    fn native_prepare_export(
+        &mut self,
+        scope: &NativeExportScope,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.native_export_action_current(scope, w, cx)
+            || self.native.export_chooser.as_ref() == Some(scope)
+        {
+            return;
+        }
+        self.native.invalidate_export_actions();
+        self.native.export_open = true;
+        self.native.remember_export_inputs(cx);
         self.native.removal_review = None;
         self.native.review = None;
         let result = (|| {
-            if self.selection != Selection::Account(id)
-                || self.dot_pane != DotPane::Native
-                || self.group_management
-            {
-                return Err(Error::Conflict);
-            }
-            let account = self.data.account(id)?;
-            let target = reviewed_target(
-                account,
-                &self.native.thread.read(cx).value(),
-                self.native.selected.as_ref(),
-            )?;
-            let path =
-                std::path::PathBuf::from(self.native.export_path.read(cx).value().to_string());
-            conclave::dot_native_export::NativeExportPlan::prepare(
+            let scope = self
+                .native_export_scope(scope.account.id, cx)
+                .ok_or(Error::Conflict)?;
+            let plan = conclave::dot_native_export::NativeExportPlan::prepare(
                 &self.data,
-                id,
-                target.thread(),
-                &path,
-            )
+                scope.account.id,
+                scope.target.thread(),
+                std::path::Path::new(&scope.path),
+            )?;
+            Ok::<_, Error>(NativeExportReview { scope, plan })
         })();
         self.status = match result {
-            Ok(plan) => {
-                self.native.export_review = Some(plan);
+            Ok(review) => {
+                self.native.export_review = Some(review);
                 "Review private local Native Markdown export. No provider request.".into()
             }
             Err(e) => e.to_string(),
         };
         cx.notify();
     }
-    fn native_confirm_export(&mut self, id: Id, cx: &mut Context<Self>) {
-        let Some(plan) = self.native.export_review.take() else {
+    fn native_confirm_export(
+        &mut self,
+        scope: &NativeExportScope,
+        approval: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A stale painted same-account confirm must not take a replacement
+        // review: the old handler identifies the exact reviewed plan.
+        if !self
+            .native
+            .export_review
+            .as_ref()
+            .is_some_and(|r| &r.scope == scope && r.plan.approval_sha256() == approval)
+        {
             return;
+        }
+        let current =
+            self.native_export_action_current(scope, w, cx) && self.native.export_chooser.is_none();
+        let review = self.native.export_review.take().unwrap();
+        self.native.invalidate_export_actions();
+        let result = if current {
+            review.plan.save_reviewed(&self.data, approval)
+        } else {
+            Err(Error::Conflict)
         };
-        let result = (|| -> conclave::Result<()> {
-            if self.selection != Selection::Account(id)
-                || self.dot_pane != DotPane::Native
-                || self.group_management
-                || plan.account_id() != id
-            {
-                return Err(Error::Conflict);
-            }
-            let target = reviewed_target(
-                self.data.account(id)?,
-                &self.native.thread.read(cx).value(),
-                self.native.selected.as_ref(),
-            )?;
-            let path =
-                std::path::PathBuf::from(self.native.export_path.read(cx).value().to_string());
-            if plan.thread() != target.thread() || plan.destination() != path {
-                return Err(Error::Conflict);
-            }
-            plan.save_reviewed(&self.data, plan.approval_sha256())
-        })();
         self.status = match result {
             Ok(()) => "Private native Markdown saved to new file; no remote action.".into(),
             Err(e) => format!("Native export not saved: {e}"),
@@ -2854,11 +3043,12 @@ impl View {
             .turn_leases
             .get(&id)
             .filter(|l| self.native_lease_matches(id, &l.flag));
+        let export_scope = self.native_export_scope(id, cx).map(std::rc::Rc::new);
         let export_review = self
             .native
             .export_review
             .as_ref()
-            .filter(|r| r.account_id() == id && target == Some(r.thread()));
+            .filter(|r| export_scope.as_deref() == Some(&r.scope));
         let removal_review = self
             .native
             .removal_review
@@ -2867,7 +3057,13 @@ impl View {
         let turn_review = self.native.review.as_ref().filter(|r| &r.account == a);
         let reviewing =
             export_review.is_some() || removal_review.is_some() || turn_review.is_some();
-        let show_export = supported && target.is_some();
+        let show_export = export_scope.is_some();
+        let open_export = export_scope.clone();
+        let chooser_pending = self
+            .native
+            .export_chooser
+            .as_ref()
+            .is_some_and(|pin| export_scope.as_deref() == Some(pin));
         // Keep the intrinsic text actions/focus rings outside the identity
         // capsule. The flexible left spacer yields at narrow widths.
         // Reserve the standard compact control lane, on the same rem axis.
@@ -2890,7 +3086,11 @@ impl View {
                             .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child("Native App-Server")))
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if self.native.details_open {"⌃"} else {"›"}))))
                 .child(h_flex().flex_1().min_w(native_action_min).justify_end().gap_1().items_center()
-                    .when(show_export,|bar|bar.child(Button::new("native-export-toggle").small().flex_shrink_0().min_w(rems(4.75)).label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
+                    .when_some(open_export,|bar,scope|bar.child(Button::new("native-export-toggle").small().flex_shrink_0().min_w(rems(4.75)).label("Export…").on_click(cx.listener(move|this,_,w,cx|{
+                        if this.native_export_action_current(&scope,w,cx) && !this.native.export_open {
+                            this.native.invalidate_export_actions();this.native.export_open=true;cx.notify();
+                        }
+                    }))))
                     .child(Button::new("native-back-chat").small().flex_shrink_0().min_w(rems(4.5)).label("Calpico").on_click(cx.listener(move|this,_,w,cx|{if this.allow_dot_pane(id,DotPane::Chat,w,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))
                     .child(self.inspector_toggle_button(cx)))
                 .test_support())
@@ -2928,21 +3128,32 @@ impl View {
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Pinned {} · {}. Stop only on exact journal row.",lease.target.thread(),lease.record))))
                 })
                 ))
-                    .when(supported&&target.is_some()&&(self.native.export_open||!self.native.export_path.read(cx).value().trim().is_empty()||export_review.is_some()),|v|v.child(h_flex().min_w_0().gap_1().items_center()
+                    .when_some(export_scope.filter(|scope|scope.open||!scope.path.trim().is_empty()||export_review.is_some()),|v,scope|{
+                        let choose=scope.clone();let review=scope.clone();
+                        v.child(h_flex().min_w_0().gap_1().items_center()
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().muted_foreground).child("Local export"))
                         .child(div().flex_1().min_w_0().child(Input::new(&self.native.export_path).small()))
-                         .child(Button::new("native-export-review").small().label("Review").on_click(cx.listener(move|this,_,_,cx|this.native_prepare_export(id,cx))))
-                        .child(Button::new("native-export-hide").small().label("Close").on_click(cx.listener(|this,_,w,cx|{this.native.export_open=false;this.native.export_review=None;this.native.export_path.update(cx,|i,cx|i.set_value("",w,cx));cx.notify();})))))
+                        .child(Button::new("native-export-choose").small().label(if chooser_pending {"Choosing…"} else {"Choose…"}).disabled(chooser_pending).on_click(cx.listener(move|this,_,w,cx|this.native_choose_export(&choose,w,cx))))
+                        .child(Button::new("native-export-review").small().label("Review").disabled(chooser_pending).on_click(cx.listener(move|this,_,w,cx|this.native_prepare_export(&review,w,cx))))
+                        .child(Button::new("native-export-hide").small().label("Close").on_click(cx.listener(move|this,_,w,cx|{
+                            if this.native_export_action_current(&scope,w,cx) {
+                                this.native.export_open=false;this.native.invalidate_export_actions();this.native.export_path.update(cx,|i,cx|i.set_value("",w,cx));this.native.remember_export_inputs(cx);cx.notify();
+                            }
+                        }))))
+                    })
                     .when_some(export_review,|v,r|{
-                        let summary=r.summary();
+                        let summary=r.plan.summary();
+                        let scope=r.scope.clone();let cancel=scope.clone();let approval=r.plan.approval_sha256().to_owned();
                         v.child(v_flex().min_w_0().gap_2().p_3().rounded_lg().border_1().border_color(cx.theme().primary)
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Review private Markdown export"))
                             .child(div().text_xs().child(format!("{} records · {} accepted · {} terminal · {} unknown · {} redacted tokens · {} bytes",summary.records,summary.accepted,summary.remote_terminal,summary.unknown,summary.redacted_tokens,summary.bytes)))
                             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Exact local thread only. URLs and known credential-like tokens redacted; private text may remain. No remote fetch/import. Preview may be clipped; CLI shows complete redacted Markdown."))
-                            .child(div().id("native-export-preview").max_h(px(140.)).overflow_y_scroll().p_2().rounded_md().bg(cx.theme().muted).text_color(cx.theme().foreground).child(div().text_xs().child(r.markdown().chars().take(8192).collect::<String>())).test_support())
+                            .child(div().id("native-export-preview").max_h(px(140.)).overflow_y_scroll().p_2().rounded_md().bg(cx.theme().muted).text_color(cx.theme().foreground).child(div().text_xs().child(r.plan.markdown().chars().take(8192).collect::<String>())).test_support())
                             .child(h_flex().flex_wrap().gap_2()
-                                .child(Button::new("native-export-confirm").small().primary().label("Save new private Markdown").on_click(cx.listener(move|this,_,_,cx|this.native_confirm_export(id,cx))))
-                                .child(Button::new("native-export-cancel").small().label("Cancel").on_click(cx.listener(|this,_,_,cx|{this.native.export_review=None;cx.notify();})))))
+                                .child(Button::new("native-export-confirm").small().primary().label("Save new private Markdown").on_click(cx.listener(move|this,_,w,cx|this.native_confirm_export(&scope,&approval,w,cx))))
+                                .child(Button::new("native-export-cancel").small().label("Cancel").on_click(cx.listener(move|this,_,w,cx|{
+                                    if this.native_export_action_current(&cancel,w,cx) && this.native.export_review.as_ref().is_some_and(|r|r.scope==cancel){this.native.invalidate_export_actions();cx.notify();}
+                                })))))
                     })
                     .when_some(removal_review,|v,r|{
                         v.child(v_flex().id("native-journal-removal-review").min_w_0().gap_2().p_3().rounded_lg().border_1().border_color(cx.theme().danger)
@@ -4938,6 +5149,317 @@ mod tests {
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[test]
+    fn native_export_system_save_chooser_exact_scope() {
+        std::thread::Builder::new()
+            .name("native-export-save-chooser-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let dispatcher = gpui_kit::TestDispatcher::new(0);
+                let mut cx =
+                    gpui_kit::TestAppContext::build(dispatcher, Some("native-export-save-chooser"));
+                exercise_native_export_chooser(&mut cx);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_export_chooser(cx: &mut gpui_kit::TestAppContext) {
+        use conclave::account_lifecycle::{LifecycleReview, LifecycleState};
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, path::PathBuf, rc::Rc};
+        let (mut data, one, two) = fixture();
+        let a = data.account(one).unwrap().clone();
+        record(&mut data, &a, "native-one", NativeState::Completed, 10);
+        record(&mut data, &a, "native-other", NativeState::Unknown, 20);
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace.json");
+        let store = Store::new(workspace.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&workspace).unwrap();
+        let destination = dir.path().join("native.md");
+        let stale = dir.path().join("stale.md");
+        let edited = dir.path().join("edited.md");
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        let view = slot.borrow_mut().take().unwrap();
+        drop(opening);
+        let open_native = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.navigate(Selection::Account(one), w, cx);
+                    assert!(v.allow_dot_pane(one, DotPane::Native, w, cx));
+                    v.dot_pane = DotPane::Native;
+                    v.native_select_journal_thread(one, "native-one".into(), w, cx);
+                    cx.notify();
+                });
+                w.render_frame(app);
+                if w.try_find("native-export-choose").is_none() {
+                    w.click("native-export-toggle", app);
+                    w.render_frame(app);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        open_native(cx);
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find("native-export-choose").visible());
+                w.click("native-export-choose", app);
+                assert!(view.read(app).native.export_chooser.is_some());
+                w.render_frame(app);
+                assert_eq!(w.find("native-export-review").disabled(), Some(true));
+                assert_eq!(w.find("native-export-choose").disabled(), Some(true));
+            })
+            .unwrap();
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<PathBuf>| {
+            cx.simulate_new_path_selection(|_| path);
+            cx.run_until_parked();
+        };
+        let assert_empty = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|app| {
+                let v = view.read(app);
+                assert!(v.native.export_chooser.is_none() && v.native.export_review.is_none());
+                assert!(v.native.export_path.read(app).value().is_empty());
+                assert!(!destination.exists() && !stale.exists() && !edited.exists());
+                assert!(v.busy.is_empty() && v.native.jobs.is_empty() && v.dot_live.is_none());
+                assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+            });
+        };
+        choose(cx);
+        answer(cx, None);
+        assert_empty(cx);
+        cx.update(|app| assert!(view.read(app).status.contains("chooser cancelled")));
+        // Simulated unavailable platform result; a later completion of the
+        // retired actual chooser must not replace that state or destination.
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let pin = v.native.export_chooser.clone().unwrap();
+                v.finish_native_export_choice(&pin, Err(()), w, cx);
+                assert!(v.status.contains("FileChooser support"));
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        choose(cx);
+        answer(cx, Some(PathBuf::from("relative.md")));
+        assert_empty(cx);
+        // Path edit ABA: two actual entity edit notification turns; the
+        // original chooser never regains authority over the new text.
+        choose(cx);
+        for value in [edited.to_str().unwrap(), ""] {
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.native
+                        .export_path
+                        .update(cx, |i, cx| i.set_value(value, w, cx))
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        choose(cx);
+        for thread in ["native-other", "native-one"] {
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.native
+                        .thread
+                        .update(cx, |i, cx| i.set_value(thread, w, cx))
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("native-export-hide", app);
+            w.render_frame(app);
+            w.click("native-export-toggle", app);
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.native_select_journal_thread(one, "native-other".into(), w, cx);
+                v.native_select_journal_thread(one, "native-one".into(), w, cx);
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        open_native(cx);
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.open_app_settings(w, cx);
+                v.leave_app_settings(w, cx);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.allow_dot_pane(one, DotPane::Chat, w, cx));
+                v.dot_pane = DotPane::Chat;
+                assert!(v.allow_dot_pane(one, DotPane::Native, w, cx));
+                v.dot_pane = DotPane::Native;
+                cx.notify();
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        choose(cx);
+        cx.update_window(window, |_, _, app| {
+            view.update(app, |v, _| {
+                v.credentials
+                    .set(one, "synthetic-export-only".into())
+                    .unwrap()
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        cx.update(|app| view.update(app, |v, _| v.credentials.remove(one)));
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| v.navigate(Selection::Account(two), w, cx));
+        })
+        .unwrap();
+        open_native(cx);
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+
+        // Lifecycle ABA in a separate synthetic snapshot: actual archive
+        // + restore changes the persisted revision even if the account and
+        // typed Native thread are unchanged. No mutation of the live Store.
+        choose(cx);
+        cx.update_window(window, |_, _, app| {
+            view.update(app, |v, _| {
+                let temp = tempfile::tempdir().unwrap();
+                let store = Store::new(temp.path().join("lifecycle.json"))
+                    .lock()
+                    .unwrap();
+                let mut next = v.data.clone();
+                store.save(&next).unwrap();
+                for state in [LifecycleState::Archived, LifecycleState::Active] {
+                    let protected = Default::default();
+                    let review =
+                        LifecycleReview::prepare(&next, &v.credentials, one, state, &protected)
+                            .unwrap();
+                    let approval = review.id();
+                    store
+                        .confirm_account_lifecycle(
+                            &mut next,
+                            &v.credentials,
+                            review,
+                            approval,
+                            &protected,
+                        )
+                        .unwrap();
+                }
+                assert_ne!(
+                    next.account_lifecycle_revision(one).unwrap(),
+                    v.data.account_lifecycle_revision(one).unwrap()
+                );
+                v.data = next;
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        assert_empty(cx);
+        // No credential required, even with a locally claimed journal row.
+        // The synthetic claim stays in memory; no adapter or worker starts.
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.data
+                    .native_journal
+                    .claim(
+                        &a,
+                        "native-one",
+                        NativeMode::ExistingThread,
+                        "fixture-model",
+                        "medium",
+                        "synthetic active local claim",
+                        30,
+                    )
+                    .unwrap();
+                assert!(v.data.native_journal.active_account(one));
+                cx.notify();
+            })
+        });
+        // A fresh selection only populates the path; even a reviewed source
+        // does not write until the real Save button.
+        choose(cx);
+        answer(cx, Some(destination.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let v = view.read(app);
+            assert!(v.credentials.is_empty());
+            assert_eq!(
+                v.native.export_path.read(app).value().as_ref(),
+                destination.to_str().unwrap()
+            );
+            assert!(v.native.export_review.is_none() && !destination.exists());
+            w.click("native-export-review", app);
+            w.render_frame(app);
+            let plan = &view.read(app).native.export_review.as_ref().unwrap().plan;
+            assert_eq!(plan.summary().claimed, 1);
+            let preview = plan.markdown().to_owned();
+            assert!(!destination.exists());
+            w.click("native-export-confirm", app);
+            assert_eq!(std::fs::read_to_string(&destination).unwrap(), preview);
+            assert!(view.read(app).native.export_review.is_none());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+        assert!(!edited.exists() && !stale.exists());
+    }
+
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
     fn native_export_review_offscreen_fixture() {
         std::thread::Builder::new()
             .name("native-export-review-fixture".into())
@@ -5100,7 +5622,7 @@ mod tests {
             assert!(w.try_find("native-export-confirm").is_some());
             {
                 let v = view.read(cx);
-                let plan = v.native.export_review.as_ref().unwrap();
+                let plan = &v.native.export_review.as_ref().unwrap().plan;
                 assert_eq!(plan.account_id(), one);
                 assert_eq!(plan.thread(), "native-one");
                 assert_eq!(plan.destination(), cancelled_path.as_path());
@@ -5140,7 +5662,10 @@ mod tests {
             // queued confirm handler. Neither path may be created.
             w.click("native-export-review", cx);
             w.render_frame(cx);
-            assert!(view.read(cx).native.export_review.is_some());
+            let (old_scope, old_approval) = {
+                let r = view.read(cx).native.export_review.as_ref().unwrap();
+                (r.scope.clone(), r.plan.approval_sha256().to_owned())
+            };
             view.update(cx, |v, cx| {
                 v.native.export_path.update(cx, |i, cx| {
                     i.set_value(changed_path.to_str().unwrap(), w, cx)
@@ -5153,11 +5678,26 @@ mod tests {
             if w.try_find("native-export-confirm").is_some() {
                 w.click("native-export-confirm", cx);
             } else {
-                view.update(cx, |v, cx| v.native_confirm_export(one, cx));
+                view.update(cx, |v, cx| {
+                    v.native_confirm_export(&old_scope, &old_approval, w, cx)
+                });
             }
             assert!(view.read(cx).native.export_review.is_none());
             assert!(!changed_path.exists());
             assert!(!cancelled_path.exists());
+
+            // A same-account stale painted confirm used to take whichever
+            // latest plan was present (the old handler carried only `one`).
+            // Re-review the edited path, then invoke the earlier action.
+            w.click("native-export-review", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).native.export_review.is_some());
+            view.update(cx, |v, cx| {
+                v.native_confirm_export(&old_scope, &old_approval, w, cx)
+            });
+            assert!(view.read(cx).native.export_review.is_some());
+            assert!(!changed_path.exists() && !cancelled_path.exists());
+            w.click("native-export-cancel", cx);
 
             // Source evidence changes after the exact review. Keep the old
             // approval on screen and click real confirm; digest must reject.
@@ -5175,6 +5715,7 @@ mod tests {
                     .export_review
                     .as_ref()
                     .unwrap()
+                    .plan
                     .summary()
                     .records,
                 2
@@ -5202,12 +5743,17 @@ mod tests {
             w.render_frame(cx);
             w.click("native-export-review", cx);
             w.render_frame(cx);
-            assert!(view.read(cx).native.export_review.is_some());
+            let (account_scope, account_approval) = {
+                let r = view.read(cx).native.export_review.as_ref().unwrap();
+                (r.scope.clone(), r.plan.approval_sha256().to_owned())
+            };
             w.click(SharedString::from(format!("account-{two}")), cx);
             w.render_frame(cx);
             assert!(view.read(cx).selection == Selection::Account(two));
             assert!(view.read(cx).native.export_review.is_none());
-            view.update(cx, |v, cx| v.native_confirm_export(one, cx));
+            view.update(cx, |v, cx| {
+                v.native_confirm_export(&account_scope, &account_approval, w, cx)
+            });
             assert!(!account_path.exists());
 
             // Return, select same exact source anew, explicitly confirm.
@@ -5231,7 +5777,7 @@ mod tests {
             w.render_frame(cx);
             {
                 let v = view.read(cx);
-                let plan = v.native.export_review.as_ref().unwrap();
+                let plan = &v.native.export_review.as_ref().unwrap().plan;
                 assert_eq!(plan.summary().records, 3);
                 saved_preview = plan.markdown().to_owned();
             }
