@@ -1806,6 +1806,7 @@ pub fn library_known_downloaded_for_desktop_fixture(
         return Err(Error::Conflict);
     }
     let mut downloaded = desktop_fixture_downloaded("text/plain", bytes)?;
+    downloaded.receipt.message_id = target.message_id.clone();
     downloaded.receipt.library_node_id = target.library_node_id.clone();
     downloaded.receipt.file_id = target.file_id.clone();
     Ok(downloaded)
