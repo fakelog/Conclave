@@ -2,7 +2,7 @@
 //! 1005–1057, 1349–1391). Existing group routing remains authoritative;
 //! this is an exact draft edit, never a send, relay or recipient-chip change.
 use super::*;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, WindowExt as _};
 use std::ops::Range;
 
 const LEADING: &[char] = &['(', '[', '{', '<', '"', '\''];
@@ -128,7 +128,117 @@ pub(super) struct MentionPin {
     caret: usize,
     query: MentionQuery,
 }
+/// Transient keyboard cursor for one exact painted completion list. The
+/// shared scope identity retires on a different query, roster or opening.
+#[derive(PartialEq, Eq)]
+pub(super) struct MentionSuggestions {
+    pin: MentionPin,
+    items: Vec<Choice>,
+}
+#[derive(Default)]
+pub(super) struct MentionKeyboard {
+    scope: Option<Arc<MentionSuggestions>>,
+    index: usize,
+    scroll: ScrollHandle,
+}
+impl MentionKeyboard {
+    pub(super) fn paint_scope(&self) -> Option<Arc<MentionSuggestions>> {
+        self.scope.clone()
+    }
+    pub(super) fn reset(&mut self) {
+        if self.scope.is_some() {
+            *self = Self::default();
+        }
+    }
+    fn sync(&mut self, fresh: Option<MentionSuggestions>) {
+        if self.scope.as_deref() != fresh.as_ref() {
+            *self = Self {
+                scope: fresh.map(Arc::new),
+                ..Self::default()
+            };
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) enum MentionKey {
+    Previous,
+    Next,
+    Insert,
+}
 impl View {
+    pub(super) fn reconcile_mention_keyboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let fresh = if w.has_active_dialog(cx) || w.has_active_sheet(cx) || w.has_active_prompt() {
+            None
+        } else {
+            self.visible_mention_pin(cx).and_then(|pin| {
+                let items = choices(&self.data, pin.roster.room, &pin.query.query);
+                (!items.is_empty()).then_some(MentionSuggestions { pin, items })
+            })
+        };
+        self.mention_keyboard.sync(fresh);
+    }
+    pub(super) fn invalidate_mention_keyboard_on_input(&mut self, cx: &App) {
+        if self
+            .mention_keyboard
+            .scope
+            .as_ref()
+            .is_some_and(|scope| self.visible_mention_pin(cx).as_ref() != Some(&scope.pin))
+        {
+            self.mention_keyboard.reset();
+        }
+    }
+    // GPUI dispatches bound Input actions before raw key listeners. Capture
+    // only the plain Input actions in this exact composer, not global keys.
+    pub(super) fn keyboard_mention(
+        &mut self,
+        painted: &Arc<MentionSuggestions>,
+        key: MentionKey,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if w.default_prevented()
+            || w.modifiers().modified()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+            || !self.composer.read(cx).focus_handle(cx).is_focused(w)
+            || !self
+                .mention_keyboard
+                .scope
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, painted))
+            || self.visible_mention_pin(cx).as_ref() != Some(&painted.pin)
+            || choices(
+                &self.data,
+                painted.pin.roster.room,
+                &painted.pin.query.query,
+            ) != painted.items
+        {
+            return false;
+        }
+        let len = painted.items.len();
+        let index = self.mention_keyboard.index;
+        if index >= len {
+            return false;
+        }
+        match key {
+            MentionKey::Previous | MentionKey::Next => {
+                let index = match key {
+                    MentionKey::Previous => (index + len - 1) % len,
+                    MentionKey::Next => (index + 1) % len,
+                    MentionKey::Insert => unreachable!(),
+                };
+                self.mention_keyboard.index = index;
+                self.mention_keyboard.scroll.scroll_to_item(index);
+                cx.notify();
+            }
+            MentionKey::Insert => {
+                self.select_mention(&painted.pin, &painted.items[index], w, cx);
+                self.mention_keyboard.reset();
+            }
+        }
+        true
+    }
     fn mention_route(&self, cx: &App) -> Option<Id> {
         let Selection::Room(room) = self.selection else {
             return None;
@@ -245,12 +355,9 @@ impl View {
         cx.notify();
     }
     pub(super) fn composer_mention_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pin = Arc::new(self.visible_mention_pin(cx)?);
-        let items = choices(&self.data, pin.roster.room, &pin.query.query);
-        if items.is_empty() {
-            return None;
-        }
-        let dismiss = pin.clone();
+        let scope = self.mention_keyboard.paint_scope()?;
+        let selected = self.mention_keyboard.index;
+        let dismiss = scope.clone();
         Some(
             v_flex()
                 .id("composer-mention-suggestions")
@@ -278,37 +385,47 @@ impl View {
                                 .ghost()
                                 .label("Dismiss")
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    if v.visible_mention_pin(cx).as_ref() == Some(dismiss.as_ref())
-                                    {
+                                    if v.visible_mention_pin(cx).as_ref() == Some(&dismiss.pin) {
                                         v.dismiss_mention_suggestions(cx);
                                     }
                                 })),
                         ),
                 )
                 .child(
-                    div()
+                    v_flex()
                         .id("composer-mention-list")
                         .max_h(px(132.))
                         .overflow_y_scroll()
-                        .child(v_flex().gap_1().children(items.into_iter().map(|choice| {
-                            let pin = pin.clone();
-                            Button::new(SharedString::from(format!(
-                                "composer-mention-{}",
-                                choice.member
-                            )))
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .label(format!("{}  @{}", choice.name, choice.alias))
-                            .accessibility_label(format!(
-                                "Mention {} as @{}",
-                                choice.name, choice.alias
-                            ))
-                            .tooltip("Insert only this exact alias into the current draft")
-                            .on_click(cx.listener(
-                                move |v, _, w, cx| v.select_mention(&pin, &choice, w, cx),
-                            ))
-                        })))
+                        .gap_1()
+                        .track_scroll(&self.mention_keyboard.scroll)
+                        .children(
+                            scope
+                                .items
+                                .iter()
+                                .cloned()
+                                .enumerate()
+                                .map(|(index, choice)| {
+                                    let scope = scope.clone();
+                                    Button::new(SharedString::from(format!(
+                                        "composer-mention-{}",
+                                        choice.member
+                                    )))
+                                    .small()
+                                    .ghost()
+                                    .selected(index == selected)
+                                    .aria_selected(index == selected)
+                                    .w_full()
+                                    .label(format!("{}  @{}", choice.name, choice.alias))
+                                    .accessibility_label(format!(
+                                        "Mention {} as @{}",
+                                        choice.name, choice.alias
+                                    ))
+                                    .tooltip("Insert only this exact alias into the current draft")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.select_mention(&scope.pin, &choice, w, cx)
+                                    }))
+                                }),
+                        )
                         .test_support(),
                 )
                 .test_support()
