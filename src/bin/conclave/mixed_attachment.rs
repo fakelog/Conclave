@@ -145,6 +145,7 @@ impl SendPin {
     }
 }
 pub(super) struct MixedSendLease {
+    route: conclave::active_route::WorkerRoutePin,
     account: Account,
     generation: Id,
     message: Id,
@@ -606,6 +607,17 @@ impl View {
         let Some(generation) = self.credentials.generation(account.id) else {
             return;
         };
+        let Ok(route) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            account.id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
+            return;
+        };
+        if route.account() != &account {
+            return;
+        }
         let Some(prepared) = state.prepared.take() else {
             return;
         };
@@ -659,9 +671,10 @@ impl View {
             }
         };
         let nonce = Id::new_v4();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = route.cancellation();
         self.busy.insert(id, flag.clone());
         self.mixed_send_lease = Some(MixedSendLease {
+            route,
             account,
             generation,
             message: expected.id,
@@ -725,10 +738,36 @@ impl View {
             .busy
             .get(&id)
             .is_some_and(|flag| Arc::ptr_eq(flag, &lease.flag));
+        let current = exact_busy
+            && !lease.invalidated
+            && lease.current(self)
+            && lease
+                .route
+                .require_current_callback(&self.data, &self.credentials, self.busy.get(&id))
+                .is_ok();
+        let challenge = if current {
+            self.finish_file_report_challenge(&lease.route, expected, &report)
+        } else {
+            dot_file_challenge::FileChallenge::None
+        };
+        if challenge != dot_file_challenge::FileChallenge::None {
+            let status = if challenge.pause_pending() {
+                self.mixed_send_lease = Some(lease);
+                "Mixed claim was not finalized. Do not resend.".into()
+            } else {
+                report.diagnostic().map_or_else(
+                    || "Mixed delivery Unknown. Do not resend.".into(),
+                    |d| d.label(),
+                )
+            };
+            self.status = challenge.status(status);
+            cx.notify();
+            return;
+        }
         if exact_busy {
             self.busy.remove(&id);
         }
-        if !exact_busy || lease.invalidated || !lease.current(self) {
+        if !current {
             self.settle_mixed_unknown(
                 id,
                 expected,
@@ -738,7 +777,7 @@ impl View {
             let outcome = self
                 .store
                 .finish_dot_file_report(&mut self.data, id, expected, report);
-            self.status=match outcome{
+            let status=match outcome{
                 Ok(SendOutcome::Accepted{remote_id:Some(_)})=>"Dot accepted the exact reviewed mixed message. Refresh history for replies.".into(),
                 Ok(_)=>"Mixed delivery unconfirmed. Do not retry automatically.".into(),
                 Err(e) if self.data.messages(id).iter().any(|m|m.id==expected.id&&m.delivery==Delivery::Unknown)=>
@@ -747,6 +786,7 @@ impl View {
                         .map_or_else(||format!("Mixed delivery unconfirmed: {e}. No retry; uploaded files may remain."),|d|d.label()),
                 Err(e)=>format!("Final mixed receipt could not be saved: {e}. Do not resend."),
             };
+            self.status = status;
         }
         cx.notify();
     }

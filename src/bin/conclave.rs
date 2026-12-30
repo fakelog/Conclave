@@ -145,6 +145,8 @@ mod direct_tail_badge;
 mod direct_task_inspect;
 #[path = "conclave/dot_challenge_hold.rs"]
 mod dot_challenge_hold;
+#[path = "conclave/dot_file_challenge.rs"]
+mod dot_file_challenge;
 #[path = "conclave/group_queue_removal.rs"]
 mod group_queue_removal;
 #[path = "conclave/group_queue_resume.rs"]
@@ -7164,7 +7166,18 @@ impl View {
             cx.notify();
             return;
         }
-        let Some(secret) = self.credentials.get(id) else {
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
+            return;
+        };
+        if pin.account() != &a {
+            return;
+        }
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             self.status = "Enter session credential first. Review remains local.".into();
             cx.notify();
             return;
@@ -7196,30 +7209,20 @@ impl View {
         self.restored_draft = None;
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
         let expected = msg.clone();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = pin.cancellation();
         self.busy.insert(id, flag.clone());
         self.status = "Uploading exactly reviewed raw files to pinned Dot room…".into();
         cx.notify();
         let task = cx
             .background_executor()
             .spawn(async move { approved.send_report(&a, &msg, Some(secret.as_str()), &flag) });
-        cx.spawn(async move |weak,cx|{
-            let report=task.await;
-            let _=weak.update(cx,|this,cx|{
-                this.busy.remove(&id);
-                let outcome=this.store.finish_dot_file_report(&mut this.data,id,&expected,report);
-                this.status=match outcome {
-                    Ok(SendOutcome::Accepted { remote_id: Some(_) }) => "Dot accepted the reviewed file message. Refresh history for replies.".into(),
-                    Ok(_) => "File delivery unconfirmed. Do not retry automatically.".into(),
-                    Err(e) if this.data.messages(id).iter().any(|m|m.id==expected.id&&m.delivery==Delivery::Unknown) =>
-                        this.data.messages(id).iter().find(|m|m.id==expected.id)
-                            .and_then(|m|m.dot_file_upload.as_ref()).and_then(|j|j.last_failure.as_ref())
-                            .map_or_else(||format!("File delivery unconfirmed: {e}. No retry; uploaded or registered orphans may remain."),|d|d.label()),
-                    Err(e) => format!("Final file receipt could not be saved: {e}. Do not resend."),
-                };
-                cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let report = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.finish_raw_file_claim(&pin, &expected, report, cx);
             });
-        }).detach();
+        })
+        .detach();
     }
     fn prepare_dot_image(
         &mut self,

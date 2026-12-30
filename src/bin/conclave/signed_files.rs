@@ -27,6 +27,7 @@ pub(super) struct SignedDialog {
     invalidated: bool,
 }
 pub(super) struct SignedLease {
+    route: conclave::active_route::WorkerRoutePin,
     account: Account,
     generation: Id,
     message: Id,
@@ -332,6 +333,18 @@ impl View {
         {
             return;
         }
+        let target = &self.signed_files_dialog.as_ref().unwrap().pin.account;
+        let Ok(route) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            target.id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
+            return;
+        };
+        if route.account() != target {
+            return;
+        }
         let d = self.signed_files_dialog.take().unwrap();
         let pin = d.pin;
         let blocked = self.room_caps_busy_ids();
@@ -376,9 +389,10 @@ impl View {
             }
         };
         let nonce = Id::new_v4();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = route.cancellation();
         self.busy.insert(aid, flag.clone());
         self.signed_files_lease = Some(SignedLease {
+            route,
             account,
             generation: pin.generation,
             message,
@@ -463,19 +477,38 @@ impl View {
             .busy
             .get(&aid)
             .is_some_and(|flag| Arc::ptr_eq(flag, &lease.flag));
-        if exact_busy {
-            self.busy.remove(&aid);
-        }
-        let completion = if exact_busy
+        let current = exact_busy
             && !lease.invalidated
             && !lease.flag.load(Ordering::Acquire)
             && lease.current(self)
-        {
+            && lease
+                .route
+                .require_current_callback(&self.data, &self.credentials, self.busy.get(&aid))
+                .is_ok();
+        let proved = if current {
+            completion.current_dot_challenge_account(&self.data, &self.credentials)
+        } else {
+            None
+        };
+        let challenge = self.record_typed_file_challenge(&lease.route, proved);
+        if challenge.pause_pending() {
+            self.signed_files_lease = Some(lease);
+            self.status =
+                challenge.status("Signed-file claim was not finalized. Do not resend.".into());
+            cx.notify();
+            return;
+        }
+        if exact_busy {
+            self.busy.remove(&aid);
+        }
+        let completion = if current {
             completion
         } else {
             completion.invalidate_route()
         };
         self.settle_signed_files(aid, message, completion, cx);
+        self.status = challenge.status(std::mem::take(&mut self.status));
+        cx.notify();
     }
 }
 

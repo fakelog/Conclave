@@ -48,6 +48,7 @@ pub(super) struct ReplyFilesRead {
     flag: Arc<AtomicBool>,
 }
 pub(super) struct ReplyFilesLease {
+    route: conclave::active_route::WorkerRoutePin,
     account: Account,
     generation: Id,
     message: Id,
@@ -508,6 +509,17 @@ impl View {
         let blocked = self.room_caps_busy_ids();
         let d = self.reply_files_dialog.as_mut().unwrap();
         let source = d.pin.clone();
+        let Ok(route) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            source.account.id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
+            return;
+        };
+        if route.account() != &source.account {
+            return;
+        }
         let prepared = d.prepared.take().unwrap();
         let review = ReplyFileReview {
             target: source.target,
@@ -552,9 +564,10 @@ impl View {
             }
         };
         let nonce = Id::new_v4();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = route.cancellation();
         self.busy.insert(id, flag.clone());
         self.reply_files_lease = Some(ReplyFilesLease {
+            route,
             account: source.account,
             generation: source.generation,
             message,
@@ -619,19 +632,38 @@ impl View {
             .busy
             .get(&id)
             .is_some_and(|flag| Arc::ptr_eq(flag, &lease.flag));
-        if exact_busy {
-            self.busy.remove(&id);
-        }
-        let completion = if exact_busy
+        let current = exact_busy
             && !lease.invalidated
             && !lease.flag.load(Ordering::Acquire)
             && lease.current(self)
-        {
+            && lease
+                .route
+                .require_current_callback(&self.data, &self.credentials, self.busy.get(&id))
+                .is_ok();
+        let proved = if current {
+            completion.current_dot_challenge_account(&self.data, &self.credentials)
+        } else {
+            None
+        };
+        let challenge = self.record_typed_file_challenge(&lease.route, proved);
+        if challenge.pause_pending() {
+            self.reply_files_lease = Some(lease);
+            self.status =
+                challenge.status("Reply-file claim was not finalized. Do not resend.".into());
+            cx.notify();
+            return;
+        }
+        if exact_busy {
+            self.busy.remove(&id);
+        }
+        let completion = if current {
             completion
         } else {
             completion.invalidate_route()
         };
         self.settle_reply_files(id, message, completion, cx);
+        self.status = challenge.status(std::mem::take(&mut self.status));
+        cx.notify();
     }
 }
 
