@@ -29,6 +29,21 @@ pub(super) struct DirectReader {
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
     expanded: Option<ExpandedReader>,
+    exporting: Option<ReaderExportOwnership>,
+    export_generation: Id,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReaderExportOrigin {
+    reader: Id,
+    expanded: Option<DialogId>,
+    navigation: Id,
+    generation: Id,
+}
+
+struct ReaderExportOwnership {
+    handle: DialogId,
+    navigation: Id,
 }
 
 struct ExpandedReader {
@@ -114,6 +129,8 @@ impl View {
             return_focus,
             scroll: ScrollHandle::new(),
             expanded: None,
+            exporting: None,
+            export_generation: Id::new_v4(),
         });
         let weak = cx.weak_entity();
         w.defer(cx, move |w, cx| {
@@ -132,12 +149,18 @@ impl View {
         true
     }
     pub(super) fn invalidate_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let owned_export = self.direct_reader.as_ref().is_some_and(|r| {
+            r.exporting.as_ref().is_some_and(|export| {
+                export.navigation == self.profile_switch_route_generation
+                    && self.selected_export_matches_reader(export.handle, &r.pin)
+            })
+        });
         if self.direct_reader.as_ref().is_some_and(|r| {
             self.resolve_current_direct_row(&r.pin, cx).is_none()
                 || (self.direct_reader_compact
                     && self.inspector
                     && !self.compact_reader_allowed(cx))
-                || (r.expanded.is_none() && w.has_active_dialog(cx))
+                || (r.expanded.is_none() && w.has_active_dialog(cx) && !owned_export)
                 || w.has_active_sheet(cx)
                 || r.expanded.as_ref().is_some_and(|expanded| {
                     self.profile_switch_route_generation != expanded.navigation
@@ -147,6 +170,8 @@ impl View {
                 })
         }) {
             self.discard_direct_reader(w, cx);
+        } else if !owned_export && let Some(reader) = self.direct_reader.as_mut() {
+            reader.exporting = None;
         }
     }
     pub(super) fn discard_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -216,6 +241,97 @@ impl View {
             self.copy_direct_message(&pin, w, cx);
         }
     }
+    /// Only the exact reader that painted the action may start a new
+    /// selected export. This is not approval to export, copy, or save yet.
+    pub(super) fn reader_export_source_current(
+        &self,
+        origin: ReaderExportOrigin,
+        pin: &DirectCopyPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(reader) = self.direct_reader.as_ref().filter(|r| {
+            r.id == origin.reader
+                && r.pin == *pin
+                && r.exporting.is_none()
+                && r.export_generation == origin.generation
+        }) else {
+            return false;
+        };
+        if self.profile_switch_route_generation != origin.navigation
+            || self.workbench_page != WorkbenchPage::Chat
+            || w.has_active_prompt()
+            || w.has_active_sheet(cx)
+            || self.resolve_current_direct_row(pin, cx).is_none()
+        {
+            return false;
+        }
+        match origin.expanded {
+            Some(handle) => self.expanded_reader_action_ok(origin.reader, handle, w, cx),
+            None => {
+                reader.expanded.is_none()
+                    && !w.has_active_dialog(cx)
+                    && reader.focus.contains_focused(w, cx)
+            }
+        }
+    }
+    /// The selected-export entry calls this only after all candidate IDs,
+    /// revisions and labels were prepared successfully. Retire *only* the
+    /// exact owned expanded modal; its side reader remains in place.
+    pub(super) fn retire_reader_for_export(
+        &mut self,
+        origin: ReaderExportOrigin,
+        pin: &DirectCopyPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.reader_export_source_current(origin, pin, w, cx) {
+            return false;
+        }
+        if let Some(reader) = self.direct_reader.as_mut() {
+            reader.export_generation = Id::new_v4();
+            if origin.expanded.is_some() {
+                reader.expanded = None;
+            }
+        }
+        if let Some(handle) = origin.expanded {
+            w.close_dialog_by_id(handle, cx);
+        }
+        true
+    }
+    fn open_reader_export(
+        &mut self,
+        origin: ReaderExportOrigin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pin) = self
+            .direct_reader
+            .as_ref()
+            .filter(|r| r.id == origin.reader)
+            .map(|r| r.pin.clone())
+        else {
+            return false;
+        };
+        if !self.reader_export_source_current(origin, &pin, w, cx) {
+            return false;
+        }
+        let Some(handle) = self.open_selected_export_from_reader(&pin, origin, w, cx) else {
+            return false;
+        };
+        if let Some(reader) = self
+            .direct_reader
+            .as_mut()
+            .filter(|r| r.id == origin.reader && r.pin == pin)
+        {
+            reader.exporting = Some(ReaderExportOwnership {
+                handle,
+                navigation: origin.navigation,
+            });
+        }
+        cx.notify();
+        true
+    }
     fn expanded_reader_current(&self, id: Id, handle: DialogId, cx: &App) -> bool {
         self.direct_reader.as_ref().is_some_and(|reader| {
             reader.id == id
@@ -276,6 +392,7 @@ impl View {
                             r.id == id && r.expanded.as_ref().is_some_and(|e| e.handle == handle)
                         }) {
                             reader.expanded = None;
+                            reader.export_generation = Id::new_v4();
                             cx.notify();
                         }
                     });
@@ -289,10 +406,12 @@ impl View {
             w.close_dialog_by_id(handle, cx);
             return false;
         };
-        self.direct_reader
+        let reader = self
+            .direct_reader
             .as_mut()
-            .expect("exact reader validated before opening")
-            .expanded = Some(ExpandedReader {
+            .expect("exact reader validated before opening");
+        reader.export_generation = Id::new_v4();
+        reader.expanded = Some(ExpandedReader {
             handle,
             navigation: self.profile_switch_route_generation,
             mode,
@@ -381,6 +500,12 @@ impl View {
             return div().into_any_element();
         };
         let mode = expanded.mode;
+        let export_origin = ReaderExportOrigin {
+            reader: id,
+            expanded: Some(handle),
+            navigation: expanded.navigation,
+            generation: reader.export_generation,
+        };
         let tokens = cx.theme().color_tokens();
         let body = match mode {
             ReaderMode::Layout => div()
@@ -473,6 +598,18 @@ impl View {
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.copy_expanded_reader(id, handle, w, cx);
                             })),
+                    )
+                    .child(
+                        Button::new("expanded-reader-export")
+                            .small()
+                            .ghost()
+                            .icon(gpui_kit::assets::IconName::Download)
+                            .label("Export…")
+                            .tooltip("Review local export of this message")
+                            .accessibility_label("Export message")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_reader_export(export_origin, w, cx);
+                            })),
                     ),
             )
             .child(
@@ -496,6 +633,12 @@ impl View {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = reader.id;
+        let export_origin = ReaderExportOrigin {
+            reader: id,
+            expanded: None,
+            navigation: self.profile_switch_route_generation,
+            generation: reader.export_generation,
+        };
         let message = self.resolve_current_direct_row(&reader.pin, cx);
         let name = message.map_or_else(|| "Article / Markdown".into(), |m| title(&m.text));
         let source = message.map(|m| m.text.as_str());
@@ -623,6 +766,22 @@ impl View {
                                     .disabled(message.is_none())
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         v.copy_direct_reader(id, w, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("direct-reader-export")
+                                    .small()
+                                    .ghost()
+                                    .icon(gpui_kit::assets::IconName::Download)
+                                    .tooltip("Export message…")
+                                    .accessibility_label("Export message")
+                                    .disabled(
+                                        message.is_none()
+                                            || reader.expanded.is_some()
+                                            || reader.exporting.is_some(),
+                                    )
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_reader_export(export_origin, w, cx);
                                     })),
                             )
                             .child(

@@ -2,6 +2,7 @@
 //! review. No automatic preceding prompt, no remote sharing or HTML engine.
 use super::{
     direct_copy::{self, DirectCopyPin},
+    direct_reader::ReaderExportOrigin,
     *,
 };
 use conclave::direct_export::{
@@ -288,23 +289,53 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_selected_export_inner(pin, None, w, cx);
+    }
+    pub(super) fn selected_export_matches_reader(
+        &self,
+        handle: DialogId,
+        pin: &DirectCopyPin,
+    ) -> bool {
+        self.selected_export_dialog
+            .as_ref()
+            .is_some_and(|d| d.handle == handle && d.pin == *pin)
+    }
+    pub(super) fn open_selected_export_from_reader(
+        &mut self,
+        pin: &DirectCopyPin,
+        origin: ReaderExportOrigin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DialogId> {
+        self.open_selected_export_inner(pin, Some(origin), w, cx)
+    }
+    fn open_selected_export_inner(
+        &mut self,
+        pin: &DirectCopyPin,
+        reader_origin: Option<ReaderExportOrigin>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DialogId> {
         if self.selected_export_dialog.is_some()
             || self.mixed_attachment_active()
-            || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || self.resolve_current_direct_row(pin, cx).is_none()
+            || match reader_origin {
+                Some(origin) => !self.reader_export_source_current(origin, pin, w, cx),
+                None => w.has_active_dialog(cx),
+            }
         {
-            return;
+            return None;
         }
         let filter = self.selected_export_filter(cx);
         let range_allowed = !filter.as_ref().is_some_and(|f| f.matches_only);
         let id = pin.account_id();
         let origin = pin.message_id();
         let Ok(account) = self.data.account(id) else {
-            return;
+            return None;
         };
         let Ok(eligible) = direct_export::eligible_rows(&self.data, id) else {
-            return;
+            return None;
         };
         let ordinal: BTreeMap<_, _> = self
             .data
@@ -320,10 +351,10 @@ impl View {
             .filter(|m| range_allowed || m.id == origin)
         {
             let Some(revision) = direct_copy::revision(row) else {
-                return;
+                return None;
             };
             let Some(ordinal) = ordinal.get(&row.id) else {
-                return;
+                return None;
             };
             revisions.insert(row.id, revision);
             choices.push(BoundaryChoice {
@@ -340,8 +371,16 @@ impl View {
         let Some(initial) = choices.iter().position(|row| row.id == origin) else {
             self.status = "This message is not eligible for selected export.".into();
             cx.notify();
-            return;
+            return None;
         };
+        // Eligibility, exact revisions, and all choices are complete. A
+        // failed preflight leaves the reader and its exact expanded modal
+        // untouched. Only now may the caller retire that owned modal.
+        if let Some(origin) = reader_origin
+            && !self.retire_reader_for_export(origin, pin, w, cx)
+        {
+            return None;
+        }
         let single = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(choices.clone()),
@@ -466,6 +505,7 @@ impl View {
             error: None,
         });
         cx.notify();
+        Some(handle)
     }
     fn selected_export_bounds_changed(
         &mut self,
