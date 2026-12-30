@@ -524,3 +524,569 @@ impl Store {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Delivery, Role};
+    use serde_json::{Value, json};
+
+    fn row(account: &Account, remote: &str, date: &str, options: &[&str]) -> Message {
+        let proof = crate::dot_room_proof::live_fixture(account);
+        crate::dot::verified_live_message(
+            &proof,
+            &json!({
+                "id": remote, "room_id":account.remote_room,
+                "account_id":account.dot_account_id, "account_user_id":"fixture-dot-member",
+                "created_at":date, "updated_at":"2026-01-01T00:00:09Z",
+                "content":{"text":"Literal private question"},
+                "message_metadata":{"option_picker":{"options":options,"selected":null}}
+            }),
+        )
+        .unwrap()
+    }
+    fn fixture() -> (Snapshot, Credentials, Account, Id) {
+        let mut account =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some("fixture-private-profile".into());
+        account.remote_room = Some("fixture-private-room".into());
+        account.dot_account_id = Some("fixture-private-workspace".into());
+        let mut state = Snapshot::default();
+        state.add_account(account.clone()).unwrap();
+        let message = row(
+            &account,
+            "fixture-private-question",
+            "2026-01-01T00:00:00Z",
+            &["Alpha", "Literal option beta"],
+        );
+        let id = state.append(account.id, message).unwrap();
+        let mut credentials = Credentials::default();
+        credentials
+            .set(account.id, "synthetic-private-choice-token".into())
+            .unwrap();
+        state.validate().unwrap();
+        (state, credentials, account, id)
+    }
+    fn review(state: &Snapshot, creds: &Credentials, account: Id, row: Id) -> OptionSendReview {
+        OptionSendReview::prepare(state, creds, account, row, 1).unwrap()
+    }
+    fn claim(
+        store: &Store,
+        state: &mut Snapshot,
+        creds: &Credentials,
+        account: Id,
+        row: Id,
+    ) -> OptionSendClaim {
+        let r = review(state, creds, account, row);
+        let nonce = r.id();
+        store
+            .claim_option_selection(state, creds, r, nonce, true, &BTreeSet::new())
+            .unwrap()
+    }
+    fn bytes(state: &Snapshot) -> Vec<u8> {
+        serde_json::to_vec(state).unwrap()
+    }
+
+    #[test]
+    fn explicit_literal_review_local_claim_restart_and_no_fake_message() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&state).unwrap();
+        let original = bytes(&state);
+        assert!(!String::from_utf8_lossy(&original).contains("option_send_journal"));
+        assert!(OptionSendReview::prepare(&state, &creds, account.id, id, 2).is_err());
+        for (explicit, wrong_nonce, blocked) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let r = review(&state, &creds, account.id, id);
+            assert_eq!(r.literal(), "Literal option beta");
+            assert_eq!(r.selected(), 1);
+            let nonce = if wrong_nonce { Id::new_v4() } else { r.id() };
+            let leases = if blocked {
+                BTreeSet::from([account.id])
+            } else {
+                BTreeSet::new()
+            };
+            assert!(
+                store
+                    .claim_option_selection(&mut state, &creds, r, nonce, explicit, &leases)
+                    .is_err()
+            );
+            assert_eq!(bytes(&state), original);
+        }
+        let r = review(&state, &creds, account.id, id);
+        let nonce = r.id();
+        assert!(
+            Store::new(path.clone())
+                .claim_option_selection(&mut state, &creds, r, nonce, true, &BTreeSet::new())
+                .is_err()
+        );
+        assert_eq!(bytes(&state), original);
+        let old_messages = state.messages(account.id).to_vec();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        assert!(c.matches_current(&state, &creds));
+        assert_eq!(state.messages(account.id), old_messages);
+        assert!(state.option_send_journal.active_account(account.id));
+        assert!(
+            crate::account_lifecycle::LifecycleReview::prepare(
+                &state,
+                &creds,
+                account.id,
+                crate::account_lifecycle::LifecycleState::Archived,
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let journal = serde_json::to_string(&disk["option_send_journal"]).unwrap();
+        for secret in [
+            "Literal private question",
+            "Literal option beta",
+            "fixture-private-room",
+            "fixture-private-profile",
+            "fixture-private-workspace",
+            "fixture-private-question",
+            "synthetic-private-choice-token",
+        ] {
+            assert!(!journal.contains(secret));
+        }
+        assert!(journal.contains("claimed"));
+        assert!(OptionSendReview::prepare(&state, &creds, account.id, id, 0).is_err());
+        drop(c);
+        drop(store);
+        let store = Store::new(path).lock().unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.messages(account.id), old_messages);
+        assert!(!loaded.option_send_journal.active_account(account.id));
+        assert_eq!(
+            loaded
+                .option_send_journal
+                .recorded_state(&account, &old_messages[0]),
+            Some(OptionSendState::Unknown)
+        );
+        store.save(&loaded).unwrap();
+        assert!(OptionSendReview::prepare(&loaded, &creds, account.id, id, 1).is_err());
+    }
+
+    #[test]
+    fn monotonic_store_rejects_stale_save_claim_and_terminal_regression() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut forged = state.clone();
+        let record =
+            Record::capture(&state, &account, id, 0, Id::new_v4(), crate::now_ms()).unwrap();
+        forged.option_send_journal.reserve(record).unwrap();
+        forged.validate().unwrap();
+        assert!(store.save(&forged).is_err()); // ordinary save cannot mint a claim
+        let mut stale = state.clone();
+        let old_review = review(&stale, &creds, account.id, id);
+        let nonce = old_review.id();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let durable = std::fs::read(store.path()).unwrap();
+        assert!(store.save(&stale).is_err());
+        assert!(
+            store
+                .claim_option_selection(
+                    &mut stale,
+                    &creds,
+                    old_review,
+                    nonce,
+                    true,
+                    &BTreeSet::new()
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), durable);
+        let claimed = state.clone();
+        let completion = store
+            .finish_option_selection_unknown(&mut state, &creds, c)
+            .unwrap();
+        assert!(completion.current_scope);
+        assert_eq!(completion.state, OptionSendState::Unknown);
+        assert!(store.save(&claimed).is_err());
+        let mut rewritten = state.clone();
+        rewritten.option_send_journal.records[0].definition_sha256 = "f".repeat(64);
+        assert!(store.save(&rewritten).is_err());
+        let mut erased = state.clone();
+        erased.option_send_journal = OptionSendJournal::default();
+        assert!(store.save(&erased).is_err());
+        store.save(&state).unwrap();
+    }
+
+    #[test]
+    fn stale_workspace_claim_and_completion_compare_actual_prior_and_exact_store() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut stale = state.clone();
+        let r = review(&stale, &creds, account.id, id);
+        let nonce = r.id();
+        let unrelated =
+            Account::new("Unrelated", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        state.add_account(unrelated).unwrap();
+        store.save(&state).unwrap();
+        assert!(
+            store
+                .claim_option_selection(&mut stale, &creds, r, nonce, true, &BTreeSet::new())
+                .is_err()
+        );
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let mut stale = state.clone();
+        state
+            .add_account(
+                Account::new("Another", Provider::Dot, Provider::Dot.default_url(), "").unwrap(),
+            )
+            .unwrap();
+        store.save(&state).unwrap();
+        let durable = std::fs::read(store.path()).unwrap();
+        assert!(
+            store
+                .finish_option_selection_unknown(&mut stale, &creds, c)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), durable);
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.accounts.len(), state.accounts.len());
+        assert_eq!(
+            recovered.option_send_journal.records[0].state,
+            OptionSendState::Unknown
+        );
+        store.save(&recovered).unwrap();
+
+        // A different workspace/Store cannot retire this claim.
+        let (mut state, creds, account, id) = fixture();
+        let other = Store::new(dir.path().join("other.json")).lock().unwrap();
+        let third = Store::new(dir.path().join("third.json")).lock().unwrap();
+        let c = claim(&other, &mut state, &creds, account.id, id);
+        assert!(
+            third
+                .finish_option_selection_unknown(&mut state, &creds, c)
+                .is_err()
+        );
+        assert!(state.option_send_journal.active_account(account.id));
+        assert!(!third.path().exists());
+    }
+
+    #[test]
+    fn same_store_recovery_does_not_revive_live_in_memory_claim() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let recovered = store.load().unwrap();
+        store.save(&recovered).unwrap();
+        let durable = std::fs::read(store.path()).unwrap();
+        // This old memory clone still has its own Claimed record, but the
+        // exact disk CAS vetoes its completion and any resurrection.
+        assert!(c.matches_current(&state, &creds));
+        assert!(
+            store
+                .finish_option_selection_unknown(&mut state, &creds, c)
+                .is_err()
+        );
+        assert!(store.save(&state).is_err());
+        assert!(OptionSendReview::prepare(&recovered, &creds, account.id, id, 0).is_err());
+        assert_eq!(std::fs::read(store.path()).unwrap(), durable);
+    }
+
+    #[test]
+    fn same_store_concurrent_stale_claims_are_serialized() {
+        let (state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let outcomes = std::thread::scope(|scope| {
+            let run = || {
+                let mut clone = state.clone();
+                let r = review(&clone, &creds, account.id, id);
+                let nonce = r.id();
+                barrier.wait();
+                store
+                    .claim_option_selection(&mut clone, &creds, r, nonce, true, &BTreeSet::new())
+                    .is_ok()
+            };
+            let a = scope.spawn(run);
+            let b = scope.spawn(run);
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(outcomes.into_iter().filter(|x| *x).count(), 1);
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.option_send_journal.len(), 1);
+        assert_eq!(
+            loaded.option_send_journal.records[0].state,
+            OptionSendState::Unknown
+        );
+    }
+
+    #[test]
+    fn active_fences_and_stale_credential_completion() {
+        let (mut state, mut creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let schedule = crate::schedule::Schedule::new(
+            account.clone(),
+            "Fixture schedule",
+            "Literal",
+            1000,
+            1,
+            None,
+        )
+        .unwrap();
+        let sid = schedule.id;
+        state.schedules.push(schedule);
+        store.save(&state).unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        assert!(crate::room_dispatch_fence::active_wire_claim(
+            &state, account.id
+        ));
+        assert!(crate::room_dispatch_fence::require_direct_write_idle(&state, account.id).is_err());
+        assert!(state.account_mut(account.id).is_err());
+        assert!(
+            state
+                .switch_remote(account.id, account.remote_room.as_deref(), "other-room")
+                .is_err()
+        );
+        assert!(
+            state
+                .append(
+                    account.id,
+                    Message::new(Role::User, "other".into(), None, Delivery::Sending).unwrap()
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .create_owned_room("Group", vec![account.id], crate::RoomMode::Manual)
+                .is_err()
+        );
+        let mut alias = account.clone();
+        alias.id = Id::new_v4();
+        assert!(state.add_account(alias).is_err());
+        assert!(
+            crate::account_rename::AccountRenameReview::prepare(
+                &state,
+                account.id,
+                "Changed",
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
+        assert!(
+            crate::account_lifecycle::LifecycleReview::prepare(
+                &state,
+                &creds,
+                account.id,
+                crate::account_lifecycle::LifecycleState::Archived,
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
+        assert!(
+            crate::dot_profile_switch::ProfileSwitchPlan::new(
+                &state,
+                account.id,
+                "new-profile",
+                None,
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
+        assert!(
+            store
+                .claim_native_turn(
+                    &mut state,
+                    crate::dot_native_commit::NativeClaimSpec {
+                        account: &account,
+                        thread: "fixture-thread",
+                        mode: crate::dot_native_journal::NativeMode::ExistingThread,
+                        model: "fixture-model",
+                        effort: "high",
+                        prompt: "Literal"
+                    },
+                    2000
+                )
+                .is_err()
+        );
+        let mut replacement = creds.clone();
+        replacement
+            .set(account.id, "other-fixture-token".into())
+            .unwrap();
+        assert!(
+            store
+                .replace_credentials_fenced(
+                    &mut state,
+                    &mut creds,
+                    replacement,
+                    std::slice::from_ref(&account),
+                    &BTreeSet::new()
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .claim_due(&mut state, sid, 61_000, false, true)
+                .unwrap()
+                .is_none()
+        );
+        // A bypassed session-local change cannot make the receipt current.
+        creds
+            .set(account.id, "different-fixture-token".into())
+            .unwrap();
+        assert!(!c.matches_current(&state, &creds));
+        let completion = store
+            .finish_option_selection_unknown(&mut state, &creds, c)
+            .unwrap();
+        assert!(!completion.current_scope);
+        assert_eq!(completion.state, OptionSendState::Unknown);
+        assert!(!crate::room_dispatch_fence::active_wire_claim(
+            &state, account.id
+        ));
+    }
+
+    #[test]
+    fn identity_reservation_survives_new_definition_date_uuid_workspace_profile_room_and_archive() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        store
+            .finish_option_selection_unknown(&mut state, &creds, c)
+            .unwrap();
+        use crate::account_lifecycle::{LifecycleReview, LifecycleState};
+        for target in [LifecycleState::Archived, LifecycleState::Active] {
+            let r = LifecycleReview::prepare(&state, &creds, account.id, target, &BTreeSet::new())
+                .unwrap();
+            let nonce = r.id();
+            store
+                .confirm_account_lifecycle(&mut state, &creds, r, nonce, &BTreeSet::new())
+                .unwrap();
+            assert!(OptionSendReview::prepare(&state, &creds, account.id, id, 0).is_err());
+        }
+        for (profile, room) in [
+            ("new-profile", "fixture-private-room"),
+            ("fixture-private-profile", "new-room"),
+        ] {
+            let current = state.account_mut(account.id).unwrap();
+            current.remote_profile = Some(profile.into());
+            current.remote_room = Some(room.into());
+            current.dot_account_id = Some("new-workspace".into());
+            let current = current.clone();
+            let revised = row(
+                &current,
+                "fixture-private-question",
+                "2026-01-01T00:00:04Z",
+                &["New alpha", "New beta"],
+            );
+            let new_id = revised.id;
+            state.conversations.get_mut(&account.id).unwrap().messages = vec![revised];
+            store.save(&state).unwrap();
+            assert!(OptionSendReview::prepare(&state, &creds, account.id, new_id, 0).is_err());
+        }
+        // A genuinely distinct question on the same current route can be reviewed.
+        let current = state.account(account.id).unwrap().clone();
+        let distinct = row(
+            &current,
+            "different-question",
+            "2026-01-01T00:00:05Z",
+            &["Alpha", "Beta"],
+        );
+        let new_id = state.append(account.id, distinct).unwrap();
+        assert!(OptionSendReview::prepare(&state, &creds, account.id, new_id, 1).is_ok());
+        assert_eq!(state.option_send_journal.len(), 1);
+    }
+
+    #[test]
+    fn shape_bounds_corruption_and_generic_history_never_reconcile_option() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let request = c.request_id();
+        let proof = crate::dot_room_proof::live_fixture(&account);
+        let mut raw = json!({"id":"fixture-human-reply","room_id":account.remote_room,
+            "account_user_id":"fixture-human","created_at":"2026-01-01T00:00:10Z",
+            "request_id":request.to_string(),"reply_to":{"message_id":"fixture-private-question"},
+            "content":{"text":"Literal option beta","attachments":[]}});
+        let message = crate::dot::verified_live_message(&proof, &raw).unwrap();
+        assert!(
+            crate::dot_reply_send::ReplyHistoryEvidence::from_verified_row(
+                &raw,
+                "fixture-private-room",
+                &message
+            )
+            .is_some()
+        );
+        raw["message_metadata"] = json!({"option_picker":{"selection":1}});
+        let message = crate::dot::verified_live_message(&proof, &raw).unwrap();
+        assert!(
+            crate::dot_reply_send::ReplyHistoryEvidence::from_verified_row(
+                &raw,
+                "fixture-private-room",
+                &message
+            )
+            .is_none()
+        );
+        store
+            .finish_option_selection_unknown(&mut state, &creds, c)
+            .unwrap();
+        let mut duplicate = state.clone();
+        duplicate
+            .option_send_journal
+            .records
+            .push(duplicate.option_send_journal.records[0].clone());
+        assert!(duplicate.validate().is_err());
+        let mut collision = state.clone();
+        let mut m = Message::new(Role::User, "Unrelated".into(), None, Delivery::Accepted).unwrap();
+        m.id = request;
+        collision.append(account.id, m).unwrap();
+        assert!(collision.validate().is_err());
+        let mut malformed = state.clone();
+        malformed.option_send_journal.records[0].room_question = "invalid".into();
+        assert!(malformed.validate().is_err());
+        let record = state.option_send_journal.records[0].clone();
+        let too_many = OptionSendJournal {
+            records: vec![record.clone(); MAX_OPTION_ATTEMPTS + 1],
+        };
+        assert!(matches!(too_many.validate_shape(), Err(Error::Limit)));
+        let too_large = OptionSendJournal {
+            records: (0..MAX_OPTION_ATTEMPTS)
+                .map(|i| {
+                    let mut r = record.clone();
+                    r.request = Id::new_v4();
+                    r.room_question = format!("{i:064x}");
+                    r.profile_question = format!("{i:064x}");
+                    r
+                })
+                .collect(),
+        };
+        assert!(serde_json::to_vec_pretty(&too_large).unwrap().len() > MAX_OPTION_JOURNAL_BYTES);
+        assert!(matches!(too_large.validate_shape(), Err(Error::Limit)));
+        let malformed_raw =
+            b"{\"option_send_journal\":{\"records\":[]},\"option_send_journal\":{\"records\":[]}}";
+        std::fs::write(store.path(), malformed_raw).unwrap();
+        assert!(store.save(&state).is_err());
+        assert_eq!(std::fs::read(store.path()).unwrap(), malformed_raw);
+    }
+}
