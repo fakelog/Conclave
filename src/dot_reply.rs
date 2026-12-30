@@ -473,6 +473,451 @@ mod tests {
         s.append(a.id, m).unwrap();
         local
     }
+    // Exercise the same exact fixture DM proof and normalizer as a verified
+    // remote observation, not a locally constructed role or synthetic stamp.
+    fn verified_row(
+        state: &mut Snapshot,
+        account: &Account,
+        remote: &str,
+        role: Role,
+        text: &str,
+        reply: Value,
+    ) -> Id {
+        // Identical native times intentionally do not establish order.
+        verified_row_at(
+            state,
+            account,
+            remote,
+            role,
+            text,
+            reply,
+            "2026-01-01T00:00:03.000000001Z",
+        )
+    }
+
+    fn verified_row_at(
+        state: &mut Snapshot,
+        account: &Account,
+        remote: &str,
+        role: Role,
+        text: &str,
+        reply: Value,
+        created_at: &str,
+    ) -> Id {
+        let proof = crate::dot_room_proof::live_fixture(account);
+        let member = match role {
+            Role::User => "fixture-human",
+            Role::Assistant => "fixture-dot-member",
+            Role::System => unreachable!(),
+        };
+        let mut wire = json!({
+            "id":remote,
+            "room_id":account.remote_room,
+            "account_user_id":member,
+            "text":text,
+            "created_at":created_at,
+        });
+        for (key, value) in reply.as_object().unwrap() {
+            wire[key] = value.clone();
+        }
+        let message = crate::dot::verified_live_message(&proof, &wire).unwrap();
+        assert_eq!(message.role, role);
+        assert!(crate::dot_observation::verified_created_at_ns(&message, proof.room()).is_some());
+        state.append(account.id, message).unwrap()
+    }
+
+    fn pair_fixture() -> (Snapshot, Account, Id, Id, Id) {
+        let (mut state, account) = state();
+        let user = verified_row(
+            &mut state,
+            &account,
+            "target-user",
+            Role::User,
+            "Exact referenced local User text Ω",
+            json!({}),
+        );
+        let sentinel = verified_row(
+            &mut state,
+            &account,
+            "intervening-user",
+            Role::User,
+            "PRIVATE ADJACENT SENTINEL",
+            json!({}),
+        );
+        let assistant = verified_row(
+            &mut state,
+            &account,
+            "source-assistant",
+            Role::Assistant,
+            "Exact referencing Assistant result",
+            json!({"reply_to":{"message_id":"target-user"}}),
+        );
+        state.validate().unwrap();
+        (state, account, user, sentinel, assistant)
+    }
+
+    fn pair_message_mut(state: &mut Snapshot, account: Id, id: Id) -> &mut Message {
+        state
+            .conversations
+            .get_mut(&account)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|row| row.id == id)
+            .unwrap()
+    }
+
+    fn pair_reply_mut(state: &mut Snapshot, account: Id, id: Id, reply: Option<ReplyObservation>) {
+        pair_message_mut(state, account, id)
+            .dot_observation
+            .as_mut()
+            .unwrap()
+            .reply = reply;
+    }
+
+    #[test]
+    fn direct_user_reference_nonadjacent_exact_selection_and_no_causal_time_inference() {
+        use crate::direct_export::{self, Format, SelectedExportReview, Selection};
+        let (state, account, user, sentinel, assistant) = pair_fixture();
+        let before = serde_json::to_vec(&state).unwrap();
+        assert_eq!(
+            direct_user_reference(&state, account.id, assistant),
+            Some(user)
+        );
+        assert_eq!(direct_user_reference(&state, account.id, user), None);
+        assert_eq!(direct_user_reference(&state, account.id, sentinel), None);
+        let eligible = direct_export::eligible_rows(&state, account.id).unwrap();
+        assert!(
+            eligible.iter().any(|row| row.id == user)
+                && eligible.iter().any(|row| row.id == assistant)
+        );
+        for format in [Format::Html, Format::Markdown, Format::Json] {
+            let review = SelectedExportReview::prepare(
+                &state,
+                account.id,
+                Selection::Messages {
+                    ids: vec![user, assistant],
+                },
+                format,
+            )
+            .unwrap();
+            assert_eq!(review.summary().message_ids(), &[user, assistant]);
+            assert!(review.body().contains("Exact referenced local User text Ω"));
+            assert!(review.body().contains("Exact referencing Assistant result"));
+            assert!(!review.body().contains("PRIVATE ADJACENT SENTINEL"));
+            assert!(!review.body().contains("target-user"));
+            assert!(!review.body().contains("source-assistant"));
+            let mut changed = state.clone();
+            pair_message_mut(&mut changed, account.id, assistant)
+                .text
+                .push_str(" edited");
+            // Relation may remain exact, but the prior review of the two
+            // literal rows is stale and cannot be reused.
+            assert_eq!(
+                direct_user_reference(&changed, account.id, assistant),
+                Some(user)
+            );
+            assert!(!review.matches_current(&changed));
+        }
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        let mut reordered = state.clone();
+        reordered
+            .conversations
+            .get_mut(&account.id)
+            .unwrap()
+            .messages
+            .swap(0, 2);
+        assert!(matches!(
+            direct_labels(&reordered, account.id).get(&assistant),
+            Some(ReplyDisplay::Resolved { .. })
+        ));
+        assert_eq!(
+            direct_user_reference(&reordered, account.id, assistant),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_user_reference_reverse_native_times_and_singleton_deletion_path() {
+        let (mut state, account) = state();
+        let user = verified_row_at(
+            &mut state,
+            &account,
+            "user",
+            Role::User,
+            "Earlier local row",
+            json!({}),
+            "2026-01-01T00:00:05Z",
+        );
+        let assistant = verified_row_at(
+            &mut state,
+            &account,
+            "assistant",
+            Role::Assistant,
+            "Later local row",
+            json!({"reply_to":{"message_id":"user"}}),
+            "2026-01-01T00:00:03Z",
+        );
+        assert!(
+            state.messages(account.id)[0].created_at_ms
+                > state.messages(account.id)[1].created_at_ms
+        );
+        // The exact wire relation, not either timestamp, establishes the
+        // reference. Local transcript order governs selection ordering only.
+        assert_eq!(
+            direct_user_reference(&state, account.id, assistant),
+            Some(user)
+        );
+        for remote in ["user", "assistant"] {
+            let mut changed = state.clone();
+            changed.dot_tombstones =
+                serde_json::from_value(json!({"rows":[tombstone(&account,"room",remote)]}))
+                    .unwrap();
+            assert_eq!(direct_user_reference(&changed, account.id, assistant), None);
+        }
+    }
+
+    #[test]
+    fn direct_user_reference_sanctioned_profile_switch_never_reads_saved_session() {
+        let (mut state, account, user, _, assistant) = pair_fixture();
+        let alternate = crate::dot::parse_profile(&json!({
+            "id":"new-profile","display_name":"New profile","messaging_room_id":"new-room","status":"active"
+        })).unwrap();
+        let original = crate::dot::parse_profile(&json!({
+            "id":"profile","display_name":"Original profile","messaging_room_id":"room","status":"active"
+        })).unwrap();
+        state.choose_dot(account.id, &alternate).unwrap();
+        assert!(state.messages(account.id).is_empty());
+        assert!(!state.saved_sessions.is_empty());
+        assert!(
+            state
+                .active_account_for(&account, crate::active_route::RouteUse::Direct)
+                .is_err()
+        );
+        assert_eq!(direct_user_reference(&state, account.id, assistant), None);
+        state.choose_dot(account.id, &original).unwrap();
+        assert_eq!(state.account(account.id).unwrap(), &account);
+        assert_eq!(
+            direct_user_reference(&state, account.id, assistant),
+            Some(user)
+        );
+    }
+
+    #[test]
+    fn direct_user_reference_absent_cleared_root_only_wrong_source_and_graph_cycle() {
+        let (state, account, user, _, assistant) = pair_fixture();
+        for relation in [
+            None,
+            Some(ReplyObservation::Cleared),
+            Some(ReplyObservation::Unresolved),
+            parse(
+                &json!({"reply_root_message_id":"target-user"}),
+                "room",
+                "source-assistant",
+            ),
+            parse(
+                &json!({"reply_to":{"message_id":"target-user","room_id":"foreign"}}),
+                "room",
+                "source-assistant",
+            ),
+            parse(
+                &json!({"reply_to":{"message_id":"target-user"}}),
+                "foreign-room",
+                "source-assistant",
+            ),
+            parse(
+                &json!({"reply_to":{"message_id":"missing"}}),
+                "room",
+                "source-assistant",
+            ),
+            parse(
+                &json!({"reply_to":{"message_id":"target-user"},"reply_root_message_id":"missing"}),
+                "room",
+                "source-assistant",
+            ),
+            parse(
+                &json!({"reply_to":{"message_id":"target-user"}}),
+                "room",
+                "different-source",
+            ),
+        ] {
+            let mut changed = state.clone();
+            pair_reply_mut(&mut changed, account.id, assistant, relation);
+            assert_eq!(direct_user_reference(&changed, account.id, assistant), None);
+        }
+        let mut cycle = state.clone();
+        pair_reply_mut(
+            &mut cycle,
+            account.id,
+            user,
+            parse(
+                &json!({"reply_to":{"message_id":"source-assistant"}}),
+                "room",
+                "target-user",
+            ),
+        );
+        assert_eq!(
+            direct_labels(&cycle, account.id).get(&assistant),
+            Some(&ReplyDisplay::Unresolved)
+        );
+        assert_eq!(direct_user_reference(&cycle, account.id, assistant), None);
+        let mut root = state.clone();
+        pair_reply_mut(
+            &mut root,
+            account.id,
+            assistant,
+            parse(
+                &json!({"reply_to":{"message_id":"target-user"},"reply_root_message_id":"target-user"}),
+                "room",
+                "source-assistant",
+            ),
+        );
+        assert_eq!(
+            direct_user_reference(&root, account.id, assistant),
+            Some(user)
+        );
+    }
+
+    #[test]
+    fn direct_user_reference_duplicate_identity_and_tombstone_fail_closed() {
+        let (state, account, user, sentinel, assistant) = pair_fixture();
+        for duplicate in state
+            .messages(account.id)
+            .iter()
+            .filter(|row| [user, sentinel, assistant].contains(&row.id))
+        {
+            let mut changed = state.clone();
+            changed
+                .conversations
+                .get_mut(&account.id)
+                .unwrap()
+                .messages
+                .push(duplicate.clone());
+            assert_eq!(direct_user_reference(&changed, account.id, assistant), None);
+            let mut duplicate = duplicate.clone();
+            duplicate.id = Id::new_v4();
+            duplicate.delivery = Delivery::Unknown; // not an eligible display target
+            let mut changed = state.clone();
+            changed
+                .conversations
+                .get_mut(&account.id)
+                .unwrap()
+                .messages
+                .push(duplicate);
+            assert_eq!(direct_user_reference(&changed, account.id, assistant), None);
+        }
+        let mut duplicate_local_only = state.clone();
+        let row = pair_message_mut(&mut duplicate_local_only, account.id, sentinel);
+        row.id = user;
+        assert_eq!(
+            direct_user_reference(&duplicate_local_only, account.id, assistant),
+            None
+        );
+        for remote in ["target-user", "source-assistant"] {
+            let mut changed = state.clone();
+            changed.dot_tombstones =
+                serde_json::from_value(json!({"rows":[tombstone(&account,"room",remote)]}))
+                    .unwrap();
+            assert_eq!(direct_user_reference(&changed, account.id, assistant), None);
+        }
+        let mut unrelated = state.clone();
+        unrelated.dot_tombstones = serde_json::from_value(json!({"rows":[tombstone(&account,"room","intervening-user"),tombstone(&account,"other-room","target-user")]})).unwrap();
+        assert_eq!(
+            direct_user_reference(&unrelated, account.id, assistant),
+            Some(user)
+        );
+    }
+
+    #[test]
+    fn direct_user_reference_wrong_owner_route_legacy_or_changed_row_rejected() {
+        let (state, account, user, _, assistant) = pair_fixture();
+        for row in [user, assistant] {
+            for mutation in 0..7 {
+                let mut changed = state.clone();
+                let message = pair_message_mut(&mut changed, account.id, row);
+                match mutation {
+                    0 => {
+                        message
+                            .dot_observation
+                            .as_mut()
+                            .unwrap()
+                            .verified_created_at = None
+                    }
+                    1 => {
+                        message.role = if row == user {
+                            Role::Assistant
+                        } else {
+                            Role::User
+                        }
+                    }
+                    2 => message.member = Some(account.id),
+                    3 => message.delivery = Delivery::Unknown,
+                    4 => message.remote_id = Some("different-remote".into()),
+                    5 => message.created_at_ms += 1,
+                    6 => message.text = crate::export::REMOTE_DELETED_NOTICE.into(),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    direct_user_reference(&changed, account.id, assistant),
+                    None,
+                    "row {row} mutation {mutation}"
+                );
+            }
+        }
+        let mut legacy = state.clone();
+        pair_message_mut(&mut legacy, account.id, user).dot_observation = None;
+        // Ordinary display can show the previously observed quote, but an
+        // export candidate cannot infer authority from a legacy target role.
+        assert!(matches!(
+            direct_labels(&legacy, account.id).get(&assistant),
+            Some(ReplyDisplay::Resolved { .. })
+        ));
+        assert_eq!(direct_user_reference(&legacy, account.id, assistant), None);
+        let mut foreign_room = state.clone();
+        foreign_room.account_mut(account.id).unwrap().remote_room = Some("foreign-room".into());
+        assert_eq!(
+            direct_user_reference(&foreign_room, account.id, assistant),
+            None
+        );
+        let mut missing_profile = state.clone();
+        missing_profile
+            .account_mut(account.id)
+            .unwrap()
+            .remote_profile = None;
+        assert_eq!(
+            direct_user_reference(&missing_profile, account.id, assistant),
+            None
+        );
+        let mut grouped = state.clone();
+        grouped
+            .create_owned_room("Group owner", vec![account.id], crate::RoomMode::Manual)
+            .unwrap();
+        assert_eq!(direct_user_reference(&grouped, account.id, assistant), None);
+        let mut foreign_conversation = state.clone();
+        foreign_conversation
+            .conversations
+            .get_mut(&account.id)
+            .unwrap()
+            .account = Id::new_v4();
+        assert_eq!(
+            direct_user_reference(&foreign_conversation, account.id, assistant),
+            None
+        );
+        let mut other =
+            Account::new("Other", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        other.remote_profile = Some("other-profile".into());
+        other.remote_room = Some("other-room".into());
+        let mut transplanted = state.clone();
+        transplanted.add_account(other.clone()).unwrap();
+        for row in state.messages(account.id) {
+            transplanted.append(other.id, row.clone()).unwrap();
+        }
+        assert_eq!(
+            direct_user_reference(&transplanted, other.id, assistant),
+            None
+        );
+    }
+
     fn old_predicate_labels(state: &Snapshot, account: &Account) -> BTreeMap<Id, ReplyDisplay> {
         labels_for_current_room(
             state.messages(account.id),
