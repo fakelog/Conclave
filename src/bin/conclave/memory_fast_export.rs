@@ -923,3 +923,7 @@ mod tests {
         .unwrap();
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "memory_challenge_tests.rs"]
+mod challenge_tests;

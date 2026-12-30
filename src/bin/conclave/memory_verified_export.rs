@@ -210,6 +210,20 @@ impl View {
         self.finish_verified_memory_read(id, operation, plan, result, w, cx);
     }
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn fail_verified_memory_challenge_fixture(
+        &mut self,
+        error: Error,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, operation, plan) = self
+            .verified_memory_fixture_plan
+            .take()
+            .expect("held original synthetic plan");
+        // Actual original plan, no Adapter or network. Only test-typed error.
+        self.finish_verified_memory_read(id, operation, plan, Err(error), w, cx);
+    }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     pub(super) fn verified_memory_fixture_review(&self) -> Option<(Id, &str)> {
         self.verified_memory_review
             .as_ref()
