@@ -1724,3 +1724,189 @@ fn prepare_dot_files(
     let journal = conclave::DotFileJournal::new(account, prompt, prepared.receipts())?;
     Ok((prepared, journal))
 }
+
+#[cfg(test)]
+mod direct_dot_cli_tests {
+    use super::*;
+    use conclave::{Error, Snapshot, schedule::Schedule};
+
+    fn fixture() -> (tempfile::TempDir, Store, Snapshot, Uuid, Uuid, Uuid) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut account =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some("fixture-cli-profile".into());
+        account.remote_room = Some("fixture-cli-room".into());
+        account.dot_account_id = Some("fixture-cli-workspace".into());
+        let mut other = account.clone();
+        other.id = Uuid::new_v4();
+        other.remote_room = Some("fixture-cli-other-room".into());
+        let id = account.id;
+        let mut state = Snapshot::default();
+        state.add_account(account.clone()).unwrap();
+        state.add_account(other.clone()).unwrap();
+        let first = state
+            .add_schedule(
+                Schedule::new(account, "fixture-first", "prompt", 0, 1, Some(10)).unwrap(),
+            )
+            .unwrap();
+        let second = state
+            .add_schedule(Schedule::new(other, "fixture-other", "prompt", 0, 1, Some(10)).unwrap())
+            .unwrap();
+        store.save(&state).unwrap();
+        (dir, store, state, id, first, second)
+    }
+
+    #[test]
+    fn cli_dot_text_exact_one_claim_and_current_challenge_pauses_only_its_local_account() {
+        for mode in [
+            "challenge",
+            "403",
+            "transport",
+            "accepted",
+            "invalid-receipt",
+            "reply",
+        ] {
+            let (dir, store, mut state, id, first, other) = fixture();
+            let mut calls = 0;
+            let result = send_cli_dot_text(
+                &store,
+                &mut state,
+                id,
+                Some("synthetic-cli-token"),
+                "literal",
+                |pin, secret, message, cancel| {
+                    calls += 1;
+                    assert_eq!(pin.account().id, id);
+                    assert_eq!(secret, "synthetic-cli-token");
+                    assert_eq!(message.text, "literal");
+                    assert_eq!(message.delivery, Delivery::Sending);
+                    assert!(!cancel.load(std::sync::atomic::Ordering::Acquire));
+                    let raw = std::fs::read(dir.path().join("workspace.json")).unwrap();
+                    let disk: Snapshot = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(disk.messages(id), std::slice::from_ref(message));
+                    assert!(
+                        !String::from_utf8(raw)
+                            .unwrap()
+                            .contains("synthetic-cli-token")
+                    );
+                    match mode {
+                        "challenge" => Err(Error::DotChallenge),
+                        "403" => Err(Error::Http(403)),
+                        "transport" => Err(Error::Transport),
+                        "accepted" => Ok(SendOutcome::Accepted {
+                            remote_id: Some("fixture-remote".into()),
+                        }),
+                        "invalid-receipt" => Ok(SendOutcome::Accepted { remote_id: None }),
+                        "reply" => Ok(SendOutcome::Reply("untrusted reply".into())),
+                        _ => unreachable!(),
+                    }
+                },
+            );
+            assert_eq!(calls, 1);
+            match mode {
+                "challenge" => assert!(matches!(result, Err(Error::DotChallenge))),
+                "403" => assert!(matches!(result, Err(Error::Http(403)))),
+                "transport" => assert!(matches!(result, Err(Error::Transport))),
+                "accepted" => assert_eq!(result.unwrap(), "fixture-remote"),
+                _ => assert!(matches!(result, Err(Error::Protocol))),
+            }
+            let current = store.load().unwrap();
+            assert_eq!(current.messages(id).len(), 1);
+            assert_eq!(
+                current.messages(id)[0].delivery,
+                if mode == "accepted" {
+                    Delivery::Accepted
+                } else {
+                    Delivery::Unknown
+                }
+            );
+            assert_eq!(
+                current.messages(id)[0].remote_id.as_deref(),
+                (mode == "accepted").then_some("fixture-remote")
+            );
+            assert_eq!(
+                current
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some(),
+                mode != "challenge"
+            );
+            assert!(
+                current
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == other)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn cli_dot_text_invalid_or_missing_credential_never_claims_or_dispatches() {
+        let (dir, store, mut state, id, _, _) = fixture();
+        let bytes = std::fs::read(dir.path().join("workspace.json")).unwrap();
+        for secret in [None, Some(""), Some(" "), Some(" extra"), Some("token\n")] {
+            let result =
+                send_cli_dot_text(&store, &mut state, id, secret, "literal", |_, _, _, _| {
+                    panic!("must not dispatch")
+                });
+            assert!(matches!(
+                result,
+                Err(Error::MissingCredential | Error::Invalid(_))
+            ));
+            assert_eq!(
+                std::fs::read(dir.path().join("workspace.json")).unwrap(),
+                bytes
+            );
+            assert!(state.messages(id).is_empty());
+        }
+    }
+
+    #[test]
+    fn cli_dot_challenge_stale_prior_cannot_claim_durable_pause() {
+        let (dir, store, mut state, id, first, _) = fixture();
+        let path = dir.path().join("workspace.json");
+        let mut changed_bytes = Vec::new();
+        let result = send_cli_dot_text(
+            &store,
+            &mut state,
+            id,
+            Some("synthetic-cli-token"),
+            "literal",
+            |_, _, message, _| {
+                // Simulate a conflicting external write despite the CLI's lock.
+                let mut disk: Snapshot =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(disk.messages(id), std::slice::from_ref(message));
+                disk.schedules
+                    .iter_mut()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .name = "changed fixture".into();
+                changed_bytes = serde_json::to_vec(&disk).unwrap();
+                std::fs::write(&path, &changed_bytes).unwrap();
+                Err(Error::DotChallenge)
+            },
+        );
+        assert!(matches!(result, Err(Error::Conflict)));
+        assert_eq!(std::fs::read(&path).unwrap(), changed_bytes);
+        let disk: Snapshot = serde_json::from_slice(&changed_bytes).unwrap();
+        assert_eq!(disk.messages(id)[0].delivery, Delivery::Sending);
+        assert!(
+            disk.schedules
+                .iter()
+                .find(|s| s.id == first)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+}
