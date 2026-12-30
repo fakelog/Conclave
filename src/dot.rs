@@ -4889,6 +4889,40 @@ pub(crate) fn read_option_question(
 ) -> Result<crate::dot_option_inspect::QuestionObservation> {
     DotHttp::new(adapter, account, Some(secret))?.inspect_option_question(row, cancel, guard)
 }
+#[cfg(test)]
+pub(crate) fn read_option_question_fixture(
+    adapter: &Adapter,
+    account: &Account,
+    secret: &str,
+    row: &Message,
+    cancel: &AtomicBool,
+    guard: &impl Fn() -> Result<()>,
+    root: url::Url,
+) -> Result<crate::dot_option_inspect::QuestionObservation> {
+    if root.scheme() != "http"
+        || root.host_str() != Some("127.0.0.1")
+        || root.port().is_none()
+        || root.path() != "/backend-api"
+        || !root.username().is_empty()
+        || root.password().is_some()
+        || root.query().is_some()
+        || root.fragment().is_some()
+        || secret != "synthetic-option-inspect-token"
+        || account.proxy.is_some()
+        || account.remote_profile.as_deref() != Some("fixture-profile")
+        || account.remote_room.as_deref() != Some("fixture-room")
+        || account.dot_account_id.as_deref() != Some("fixture-option-workspace")
+    {
+        return Err(Error::Invalid("local option inspection fixture endpoint"));
+    }
+    DotHttp {
+        adapter,
+        account,
+        secret: Some(secret),
+        root,
+    }
+    .inspect_option_question(row, cancel, guard)
+}
 /// Called only by a consumed, still-current attached-task review worker.
 pub(crate) fn read_attached_task(
     adapter: &Adapter,

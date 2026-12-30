@@ -537,3 +537,452 @@ impl ReplyScan {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const WORKSPACE: &str = "fixture-option-workspace";
+    const TOKEN: &str = "synthetic-option-inspect-token";
+    const PROFILE: &str = "/backend-api/tbo/fixture-profile";
+    const ROOM: &str = "/backend-api/messaging/rooms/fixture-room";
+    const AROUND: &str =
+        "/backend-api/messaging/rooms/fixture-room/messages?limit=32&around=question";
+    const REPLIES: &str = "/backend-api/messaging/rooms/fixture-room/messages?limit=32&reply_root_message_id=thread-root";
+    const BEFORE: &str = "/backend-api/messaging/rooms/fixture-room/messages?limit=32&reply_root_message_id=thread-root&before=opaque%2Fnext";
+    fn profile() -> Value {
+        json!({"id":"fixture-profile","display_name":"Fixture","messaging_room_id":"fixture-room","status":"active"})
+    }
+    fn room() -> Value {
+        json!({"id":"fixture-room","type":"DM","app_source":"chatgpt:messaging","aeon_id":"fixture-profile","members":[{"account_user_id":"fixture-dot-member","aeon_id":"fixture-profile"},{"account_user_id":"fixture-human"}]})
+    }
+    fn card() -> Value {
+        json!({"id":"question","room_id":"fixture-room","account_id":WORKSPACE,"account_user_id":"fixture-dot-member","created_at":"2026-01-01T00:00:03.000000001Z","updated_at":"2026-01-01T00:00:04Z","reply_root_message_id":"thread-root","content":{"text":"Choose a shade"},"message_metadata":{"option_picker":{"options":["Blue","Green"],"selected":null}}})
+    }
+    fn reply(id: &str, index: u64, text: &str) -> Value {
+        json!({"id":id,"room_id":"fixture-room","account_id":WORKSPACE,"account_user_id":"fixture-human","created_at":"2026-01-01T00:00:05Z","reply_root_message_id":"thread-root","reply_to":{"message_id":"question"},"content":{"text":text},"message_metadata":{"option_picker":{"selection":index}}})
+    }
+    fn fixture() -> (Snapshot, Credentials, Account, Id) {
+        let mut a =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        a.dot_account_id = Some(WORKSPACE.into());
+        let proof = crate::dot_room_proof::live_fixture(&a);
+        let row = crate::dot::verified_live_message(&proof, &card()).unwrap();
+        let id = row.id;
+        let mut s = Snapshot::default();
+        s.add_account(a.clone()).unwrap();
+        s.append(a.id, row).unwrap();
+        s.validate().unwrap();
+        let mut c = Credentials::default();
+        c.set(a.id, TOKEN.into()).unwrap();
+        (s, c, a, id)
+    }
+    fn prepare(s: &Snapshot, c: &Credentials, a: Id, m: Id) -> OptionInspectWorker {
+        let r = OptionInspectReview::prepare(s, c, a, m).unwrap();
+        let nonce = r.id();
+        r.confirm(s, c, nonce, true)
+            .unwrap()
+            .into_worker(s, c)
+            .unwrap()
+    }
+    fn exact(
+        s: &Snapshot,
+        a: &Account,
+        proof: &DotRoomProof,
+        raw: &Value,
+    ) -> Result<FreshQuestion> {
+        let local = &s.messages(a.id)[0];
+        let fresh = crate::dot::verified_live_message(proof, raw)?;
+        fresh_question(raw, &fresh, local, proof, WORKSPACE)
+    }
+    #[test]
+    fn explicit_review_no_credentials_or_row_aba() {
+        let (mut s, mut c, a, id) = fixture();
+        let baseline = serde_json::to_vec(&s).unwrap();
+        assert!(option_inspect_candidate(&a, &s.messages(a.id)[0]));
+        let r = OptionInspectReview::prepare(&s, &c, a.id, id).unwrap();
+        let nonce = r.id();
+        assert!(r.confirm(&s, &c, nonce, false).is_err());
+        let r = OptionInspectReview::prepare(&s, &c, a.id, id).unwrap();
+        assert!(r.confirm(&s, &c, Id::new_v4(), true).is_err());
+        let r = OptionInspectReview::prepare(&s, &c, a.id, id).unwrap();
+        let nonce = r.id();
+        let approved = r.confirm(&s, &c, nonce, true).unwrap();
+        c.set(a.id, "different-synthetic-token".into()).unwrap();
+        c.set(a.id, TOKEN.into()).unwrap();
+        assert!(approved.into_worker(&s, &c).is_err());
+        assert_eq!(serde_json::to_vec(&s).unwrap(), baseline);
+        let r = OptionInspectReview::prepare(&s, &c, a.id, id).unwrap();
+        s.conversations.get_mut(&a.id).unwrap().messages[0].text = "Changed".into();
+        assert!(!r.matches_current(&s, &c));
+    }
+    #[test]
+    fn exact_card_rechecks_scope_root_actor_definition_revision_and_terminal() {
+        let (s, _, a, _) = fixture();
+        let proof = crate::dot_room_proof::live_fixture(&a);
+        assert!(exact(&s, &a, &proof, &card()).unwrap().terminal().is_none());
+        for n in [json!(0), json!(-1)] {
+            let mut raw = card();
+            raw["message_metadata"]["option_picker"]["selected"] = n.clone();
+            assert_eq!(
+                exact(&s, &a, &proof, &raw).unwrap().terminal(),
+                Some(if n == json!(-1) {
+                    QuestionObservation::Closed
+                } else {
+                    QuestionObservation::SelectionObserved
+                })
+            );
+        }
+        for (k, v) in [
+            ("account_user_id", json!("fixture-human")),
+            ("account_id", json!("foreign")),
+            ("accountId", json!("foreign")),
+            ("roomId", json!("foreign")),
+            ("replyRootMessageId", json!("foreign")),
+            ("room_id", json!("foreign")),
+            ("reply_root_message_id", json!("changed-root")),
+            ("reply_root_message_id", json!(false)),
+            ("reply_root_message_id", json!("question")),
+            ("created_at", json!("2026-01-01T00:00:01Z")),
+            ("updated_at", json!("2026-01-01T00:00:01Z")),
+            ("deleted_at", json!("2026-01-01T00:00:07Z")),
+            ("content", json!({"text":"Changed question"})),
+            (
+                "content",
+                json!({"text":"Choose a shade","elicitation":{"type":"tool"}}),
+            ),
+            (
+                "content",
+                json!({"text":"Choose a shade","elicitation":null}),
+            ),
+            (
+                "message_metadata",
+                json!({"option_picker":{"options":["Green","Blue"],"selected":null}}),
+            ),
+        ] {
+            let mut raw = card();
+            raw[k] = v;
+            assert!(exact(&s, &a, &proof, &raw).is_err(), "accepted altered {k}");
+        }
+    }
+    #[test]
+    fn complete_reply_scan_rejects_conflict_scope_duplicates_and_incomplete() {
+        let (s, _, a, _) = fixture();
+        let proof = crate::dot_room_proof::live_fixture(&a);
+        let q = exact(&s, &a, &proof, &card()).unwrap();
+        let mut scan = ReplyScan::default();
+        assert_eq!(
+            scan.page(
+                &json!({"items":[reply("answer",1,"Green")],"prev_cursor":"next"}),
+                &proof,
+                WORKSPACE,
+                "question",
+                &q
+            )
+            .unwrap()
+            .as_deref(),
+            Some("next")
+        );
+        assert!(
+            scan.page(
+                &json!({"items":[],"prev_cursor":null}),
+                &proof,
+                WORKSPACE,
+                "question",
+                &q
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            scan.finish().unwrap(),
+            QuestionObservation::SelectionObserved
+        );
+        let mut scan = ReplyScan::default();
+        let mut unrelated = reply("unrelated", 1, "Green");
+        unrelated["reply_to"]["message_id"] = json!("different-question");
+        assert!(
+            scan.page(
+                &json!({"items":[unrelated],"prev_cursor":null}),
+                &proof,
+                WORKSPACE,
+                "question",
+                &q
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            scan.finish().unwrap(),
+            QuestionObservation::NoSelectionObservedInCheckedReplies
+        );
+        for (k, v) in [
+            ("room_id", json!("alien")),
+            ("account_id", json!("alien")),
+            ("accountId", json!("alien")),
+            ("roomId", json!("alien")),
+            ("replyRootMessageId", json!("alien")),
+            ("account_user_id", json!("fixture-dot-member")),
+            ("created_at", json!("2026-01-01T00:00:01Z")),
+            ("reply_root_message_id", json!("other-root")),
+            ("reply_to", Value::Null),
+            ("content", json!({"text":"Blue"})),
+            ("deleted_at", json!("2026-01-01T00:00:07Z")),
+            ("message_metadata", json!(false)),
+            (
+                "message_metadata",
+                json!({"option_picker":{"selection":-1}}),
+            ),
+            ("message_metadata", json!({"option_picker":{"selection":8}})),
+        ] {
+            let mut raw = reply("answer", 1, "Green");
+            raw[k] = v;
+            assert!(
+                ReplyScan::default()
+                    .page(
+                        &json!({"items":[raw],"prev_cursor":null}),
+                        &proof,
+                        WORKSPACE,
+                        "question",
+                        &q
+                    )
+                    .is_err(),
+                "accepted altered {k}"
+            );
+        }
+        for items in [
+            vec![reply("a", 0, "Blue"), reply("b", 1, "Green")],
+            vec![reply("a", 0, "Blue"), reply("b", 0, "Blue")],
+            vec![reply("a", 0, "Blue"), reply("a", 0, "Blue")],
+        ] {
+            assert!(
+                ReplyScan::default()
+                    .page(
+                        &json!({"items":items,"prev_cursor":null}),
+                        &proof,
+                        WORKSPACE,
+                        "question",
+                        &q
+                    )
+                    .is_err()
+            );
+        }
+        let mut missing = ReplyScan::default();
+        assert!(
+            missing
+                .page(&json!({"items":[]}), &proof, WORKSPACE, "question", &q)
+                .is_err()
+        );
+        let mut scan = ReplyScan::default();
+        assert!(
+            scan.page(
+                &json!({"items":[],"has_more":true}),
+                &proof,
+                WORKSPACE,
+                "question",
+                &q
+            )
+            .is_err()
+        );
+        let mut scan = ReplyScan::default();
+        for i in 0..MAX_REPLY_PAGES {
+            let mut ordinary = reply(&format!("row{i}"), 1, "Green");
+            ordinary["reply_to"]["message_id"] = json!("not-target");
+            let result = scan.page(
+                &json!({"items":[ordinary],"prev_cursor":format!("cursor{i}")}),
+                &proof,
+                WORKSPACE,
+                "question",
+                &q,
+            );
+            assert_eq!(result.is_err(), i + 1 == MAX_REPLY_PAGES);
+        }
+        assert!(scan.finish().is_err());
+    }
+    fn server(
+        steps: Vec<(&'static str, Value)>,
+        cancel_at: Option<usize>,
+        cancel: Arc<AtomicBool>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            for (i, (expected, doc)) in steps.into_iter().enumerate() {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("fixture request absent: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), format!("GET {expected} HTTP/1.1"));
+                let mut bearer = false;
+                let mut workspace = false;
+                let mut expected_workspace = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (header, value) = line.split_once(':').unwrap();
+                    match header.to_ascii_lowercase().as_str() {
+                        "authorization" => {
+                            assert_eq!(value.trim(), format!("Bearer {TOKEN}"));
+                            bearer = true;
+                        }
+                        "chatgpt-account-id" => {
+                            assert_eq!(value.trim(), WORKSPACE);
+                            workspace = true;
+                        }
+                        "x-openai-expected-account-id" => {
+                            assert_eq!(value.trim(), WORKSPACE);
+                            expected_workspace = true;
+                        }
+                        "content-length" => assert_eq!(value.trim(), "0"),
+                        "cookie" => panic!("cookie sent"),
+                        _ => {}
+                    }
+                }
+                assert!(bearer && workspace && expected_workspace);
+                if cancel_at == Some(i) {
+                    cancel.store(true, Ordering::Release);
+                }
+                let body = serde_json::to_vec(&doc).unwrap();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            thread::sleep(Duration::from_millis(60));
+            assert!(listener.accept().is_err(), "unexpected follow-up request");
+        });
+        (url, worker)
+    }
+    fn run(
+        s: &Snapshot,
+        c: &Credentials,
+        a: Id,
+        id: Id,
+        steps: Vec<(&'static str, Value)>,
+        cancel_at: Option<usize>,
+    ) -> Result<OptionInspectObservation> {
+        let worker = prepare(s, c, a, id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (root, server) = server(steps, cancel_at, cancel.clone());
+        let guard = || {
+            if cancel.load(Ordering::Acquire) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let adapter = Adapter::for_account(&worker.pin.account).unwrap();
+        let status = crate::dot::read_option_question_fixture(
+            &adapter,
+            &worker.pin.account,
+            &worker.secret,
+            &worker.pin.row,
+            &cancel,
+            &guard,
+            root,
+        );
+        server.join().unwrap();
+        status.map(|status| OptionInspectObservation {
+            pin: worker.pin,
+            status,
+        })
+    }
+    fn prefix() -> Vec<(&'static str, Value)> {
+        vec![
+            (PROFILE, profile()),
+            (ROOM, room()),
+            (AROUND, json!({"items":[card()]})),
+        ]
+    }
+    #[test]
+    fn option_inspect_loopback_exact_gets_bounded_pages_no_persistence() {
+        let (s, c, a, id) = fixture();
+        let before = serde_json::to_vec(&s).unwrap();
+        let mut steps = prefix();
+        steps.extend([
+            (
+                REPLIES,
+                json!({"items":[reply("answer",1,"Green")],"prev_cursor":"opaque/next"}),
+            ),
+            (BEFORE, json!({"items":[],"prev_cursor":null})),
+            (AROUND, json!({"items":[card()]})),
+        ]);
+        let result = run(&s, &c, a.id, id, steps, None).unwrap();
+        assert_eq!(result.status(), QuestionObservation::SelectionObserved);
+        assert!(result.matches_current(&s, &c));
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+        let mut steps = prefix();
+        steps.extend([
+            (REPLIES, json!({"items":[],"prev_cursor":""})),
+            (AROUND, json!({"items":[card()]})),
+        ]);
+        assert_eq!(
+            run(&s, &c, a.id, id, steps, None).unwrap().status(),
+            QuestionObservation::NoSelectionObservedInCheckedReplies
+        );
+        let mut terminal = card();
+        terminal["message_metadata"]["option_picker"]["selected"] = json!(-1);
+        let steps = vec![
+            (PROFILE, profile()),
+            (ROOM, room()),
+            (AROUND, json!({"items":[terminal]})),
+        ];
+        assert_eq!(
+            run(&s, &c, a.id, id, steps, None).unwrap().status(),
+            QuestionObservation::Closed
+        );
+    }
+    #[test]
+    fn option_inspect_loopback_cancel_and_stale_card_no_extra_get() {
+        let (s, c, a, id) = fixture();
+        let mut steps = prefix();
+        steps.push((
+            REPLIES,
+            json!({"items":[reply("answer",1,"Green")],"prev_cursor":"next"}),
+        ));
+        assert!(matches!(
+            run(&s, &c, a.id, id, steps, Some(3)),
+            Err(Error::Cancelled)
+        ));
+        let mut changed = card();
+        changed["content"]["text"] = json!("Other question");
+        let mut steps = prefix();
+        steps.extend([
+            (
+                REPLIES,
+                json!({"items":[reply("answer",1,"Green")],"prev_cursor":null}),
+            ),
+            (AROUND, json!({"items":[changed]})),
+        ]);
+        assert!(run(&s, &c, a.id, id, steps, None).is_err());
+    }
+}
