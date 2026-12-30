@@ -82,6 +82,8 @@ mod group_brief;
 mod group_find;
 #[path = "conclave/group_goal_ui.rs"]
 mod group_goal_ui;
+#[path = "conclave/group_links.rs"]
+mod group_links;
 #[path = "conclave/group_mention.rs"]
 mod group_mention;
 #[path = "conclave/group_reference_display.rs"]
@@ -2003,6 +2005,8 @@ struct View {
     artifact_author: artifact_author::AuthorFilter,
     artifact_open: Option<conclave::artifact_gallery::Key>,
     group_final_dialog: Option<group_reply::GroupFinalDialog>,
+    group_links_dialog: Option<group_links::GroupLinksDialog>,
+    group_links_open_generation: Id,
     metadata_dialog: Option<workspace_metadata_dialog::MetadataDialog>,
     dot_batch_dialog: Option<dot_batch_dialog::DotBatchDialog>,
     room_caps_dialog: Option<room_caps::RoomCapsDialog>,
@@ -3053,6 +3057,8 @@ impl View {
             artifact_author: artifact_author::AuthorFilter::new(),
             artifact_open: None,
             group_final_dialog: None,
+            group_links_dialog: None,
+            group_links_open_generation: Id::new_v4(),
             metadata_dialog: None,
             dot_batch_dialog: None,
             room_caps_dialog: None,
@@ -10642,6 +10648,7 @@ impl View {
         }
         self.close_workbench_tool(w, cx);
         self.close_group_final_dialog(w, cx);
+        self.close_group_links(w, cx);
         self.close_selected_export(w, cx);
         self.close_metadata_dialog(w, cx);
         self.close_mcp_import_dialog(w, cx);
@@ -15961,6 +15968,7 @@ impl View {
             || self.metadata_dialog.is_some()
             || self.dot_batch_dialog.is_some()
             || self.group_final_dialog.is_some()
+            || self.group_links_dialog.is_some()
             || self.room_caps_dialog.is_some()
             || self.room_rename_dialog.is_some()
             || self.room_move_dialog.is_some()
@@ -18326,6 +18334,7 @@ impl Render for View {
         // and Find panel composed immediately below.
         let group_find_paint = self.sync_group_find(cx);
         self.sync_virtual_group();
+        self.invalidate_group_links(window, cx);
         self.reconcile_mention_keyboard(window, cx);
         self.reconcile_slash_keyboard(window, cx);
         let center = if self.app_settings_open {

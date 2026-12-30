@@ -72,6 +72,7 @@ struct GroupFrame {
     shapes: Vec<ItemShape>,
     avatar_visuals: Vec<Option<Id>>,
     environment: [u8; 32],
+    link_actions: Id,
     scope: GroupReplyScope,
     navigation: Id,
     settings: Id,
@@ -222,6 +223,7 @@ impl GroupFrame {
             shapes,
             avatar_visuals,
             environment,
+            link_actions: view.group_links_open_generation,
             scope,
             navigation: view.profile_switch_route_generation,
             settings: view.app_settings_scope_generation,
@@ -291,6 +293,7 @@ impl GroupTimeline {
         };
         let same_shape = |old_i: usize, new_i: usize| {
             same_geometry(old_i, new_i)
+                && old.link_actions == next.link_actions
                 && old.avatar_visuals.get(old_i) == next.avatar_visuals.get(new_i)
         };
         if old.map.keys() != next.map.keys() {
@@ -541,6 +544,48 @@ fn virtual_near_tail(state: &ListState) -> bool {
 }
 
 impl View {
+    /// Exactly one currently mapped public row must intersect the existing
+    /// viewport before its local Links affordance can open. Retained sections
+    /// have a different typed key and cannot be addressed by this lookup.
+    pub(super) fn group_public_row_in_viewport(&self, group: Id, row: Id) -> bool {
+        let visible = |bounds: Bounds<Pixels>, viewport: Bounds<Pixels>| {
+            bounds.size.height > px(0.)
+                && bounds.size.width > px(0.)
+                && viewport.size.height > px(0.)
+                && viewport.size.width > px(0.)
+                && bounds.bottom() > viewport.top()
+                && bounds.top() < viewport.bottom()
+                && bounds.right() > viewport.left()
+                && bounds.left() < viewport.right()
+        };
+        if let Some(timeline) = self.virtual_group.as_ref() {
+            if timeline.group() != group {
+                return false;
+            }
+            // ListState bounds already include the current scroll offset.
+            return timeline
+                .frame
+                .map
+                .public_position(row)
+                .and_then(|index| timeline.state.bounds_for_item(index))
+                .is_some_and(|bounds| visible(bounds, timeline.state.viewport_bounds()));
+        }
+        let Some(map) = self
+            .group_eager_map
+            .as_ref()
+            .filter(|map| map.group() == group)
+        else {
+            return false;
+        };
+        let scroll = &self.group_find_scroll;
+        // ScrollHandle child bounds are prior to the live scroll translation.
+        map.public_position(row)
+            .and_then(|index| scroll.bounds_for_item(index))
+            .is_some_and(|mut bounds| {
+                bounds.origin += scroll.offset();
+                visible(bounds, scroll.bounds())
+            })
+    }
     /// An explicit retained-history expansion is a local reading intent,
     /// even when the short viewport was within the near-tail threshold.
     /// Do not let the increased height snap back to the public tail.

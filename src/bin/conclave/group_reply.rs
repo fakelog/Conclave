@@ -452,7 +452,7 @@ impl View {
         cx.notify();
         true
     }
-    fn group_reply_route_ok(&self, group: Id) -> bool {
+    pub(super) fn group_reply_route_ok(&self, group: Id) -> bool {
         self.selection == Selection::Room(group)
             && !self.group_management
             && !self.app_settings_open
@@ -648,6 +648,7 @@ impl View {
                     })
                     .on_click(actions.listener(move |v, _, _, cx| v.copy_group_reply(&copy_pin, cx))),
             )
+            .when_some(self.group_web_link_button(&pin, row, actions), |p,button| p.child(button))
             .when(!final_deliverable, |p| {
                 p.child(
                     Button::new(SharedString::from(format!("group-follow-up-{id}")))
