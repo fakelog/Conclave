@@ -707,6 +707,234 @@ mod native_tests {
             .join()
             .unwrap();
     }
+    #[::core::prelude::v1::test]
+    fn native_management_read_challenge_exact_hold_and_visible_status() {
+        for mode in 0..9u8 {
+            std::thread::Builder::new()
+                .name(format!("management-read-challenge-{mode}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_management_read(mode))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_management_read(mode: u8) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let make = |name: &str| {
+            let mut account =
+                Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            account.remote_profile = Some(format!("{name}-profile"));
+            account.remote_room = Some(format!("{name}-room"));
+            account.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
+            account
+        };
+        let a = make("management-fixture");
+        let b = make("other-fixture");
+        let (aid, bid) = (a.id, b.id);
+        let mut data = Snapshot::default();
+        data.add_account(a.clone()).unwrap();
+        data.add_account(b.clone()).unwrap();
+        let now = conclave::now_ms();
+        let sid = data
+            .add_schedule(Schedule::new(a, "future", "literal", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let other = data
+            .add_schedule(Schedule::new(b, "other", "literal", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let schedules_before = data.schedules.clone();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: if mode == 0 {
+                            size(px(1440.), px(900.))
+                        } else {
+                            size(px(1024.), px(768.))
+                        },
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = if mode == 0 {
+                    DotPane::Profiles
+                } else {
+                    DotPane::Usage
+                };
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                v.credentials
+                    .set(aid, "synthetic-management-token".into())
+                    .unwrap();
+                let pin =
+                    WorkerRoutePin::capture(&v.data, &v.credentials, aid, RouteUse::Management)
+                        .unwrap();
+                let view_pin = ManagementReadViewPin::capture(v);
+                let flag = pin.cancellation();
+                v.busy.insert(aid, flag.clone());
+                let replacement = Arc::new(AtomicBool::new(false));
+                match mode {
+                    3 => {
+                        v.navigate_inner_with_mode(
+                            Selection::Account(bid),
+                            false,
+                            NavigationMode::LocalHistory,
+                            w,
+                            cx,
+                        );
+                        assert!(v.selection == Selection::Account(bid));
+                    }
+                    4 => {
+                        v.profile_switch_route_generation = Id::new_v4();
+                    }
+                    5 => {
+                        v.busy.insert(aid, replacement.clone());
+                    }
+                    6 => {
+                        v.credentials.set(aid, "synthetic-rekeyed".into()).unwrap();
+                    }
+                    7 => {
+                        flag.store(true, Ordering::Release);
+                    }
+                    8 => {
+                        let mut newer = v.data.clone();
+                        newer
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.id == bid)
+                            .unwrap()
+                            .name = "newer fixture".into();
+                        v.store.save(&newer).unwrap();
+                    }
+                    _ => {}
+                }
+                v.status = "unchanged fixture status".into();
+                let raw = std::fs::read(&path).unwrap();
+                // Same actual callback boundary used by all five read
+                // operations. No Adapter or network in this fixture; REST
+                // and WS exact marker classification tested in core.
+                let result: conclave::Result<usize> = Err(if mode == 2 {
+                    Error::Http(403)
+                } else {
+                    Error::DotChallenge
+                });
+                assert_eq!(
+                    v.handle_management_read_challenge(&pin, &view_pin, &result, cx),
+                    mode != 2
+                );
+                assert!(v.data.messages(aid).is_empty() && v.data.messages(bid).is_empty());
+                assert!(
+                    v.dots.is_empty()
+                        && v.dot_library_observed.is_none()
+                        && v.dot_threads_observed.is_none()
+                );
+                assert!(v.dot_usage_limits.is_none() && v.dot_usage_models.is_none());
+                assert_eq!(
+                    v.data.schedules.iter().find(|s| s.id == other),
+                    schedules_before.iter().find(|s| s.id == other)
+                );
+                assert!(!v.dot_challenge_holds.blocks_automatic(bid));
+                if matches!(mode, 0 | 1 | 3 | 4) {
+                    assert!(v.dot_challenge_holds.blocks_automatic(aid));
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .unwrap()
+                            .next_at_ms
+                            .is_none()
+                    );
+                    let disk: Snapshot =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(disk.schedules, v.data.schedules);
+                    if mode <= 1 {
+                        assert!(v.status.contains("No retry"));
+                    } else {
+                        assert_eq!(v.status, "unchanged fixture status");
+                    }
+                } else if mode == 8 {
+                    assert!(
+                        v.dot_challenge_holds.blocks_automatic(aid)
+                            && v.dot_challenge_holds.schedule_pause_pending(aid)
+                    );
+                    assert_eq!(v.data.schedules, schedules_before);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                    assert!(v.status.contains("before closing or restarting Conclave"));
+                } else {
+                    assert!(!v.dot_challenge_holds.blocks_schedule(aid));
+                    assert_eq!(v.data.schedules, schedules_before);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                    assert_eq!(v.status, "unchanged fixture status");
+                }
+                if mode == 2 {
+                    // Ordinary callback is untouched: helper neither
+                    // consumes nor retires a nonchallenge result.
+                    assert!(pin.owns_lease(v.busy.get(&aid)));
+                    assert!(
+                        pin.retire_callback(&v.data, &v.credentials, &mut v.busy)
+                            .unwrap()
+                            .is_ok()
+                    );
+                } else if mode == 5 {
+                    assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &replacement));
+                    assert!(!replacement.load(Ordering::Acquire));
+                } else {
+                    assert!(v.busy.is_empty());
+                }
+                v.credentials.remove(aid);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update(|cx| cx.quit());
+        app.run_until_parked();
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
     fn exercise() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
