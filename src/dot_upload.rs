@@ -577,6 +577,16 @@ impl MixedFileWorker {
             cancel,
         )
     }
+    /// Fixed synthetic challenge for a genuinely admitted desktop worker.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn challenge_before_transport_fixture(self) -> Result<FileSendReport> {
+        self.approved.challenge_before_transport_fixture(
+            &self.account,
+            &self.message,
+            self.secret.as_str(),
+        )
+    }
     /// Desktop synthetic fixture only. Deterministically generates the
     /// exact claimed worker's preflight cancellation report without calling
     /// any transport or creating a client. Cannot produce successful ACK.
@@ -834,6 +844,34 @@ impl ReplyFileWorker {
             credential_sha,
             report,
         }
+    }
+    /// Fixed synthetic challenge for a genuinely admitted desktop worker.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn challenge_before_transport_fixture(self) -> Result<ReplyFileCompletion> {
+        let Self { claim, secret } = self;
+        let ReplyFileClaim {
+            draft,
+            aliases,
+            approved,
+        } = claim;
+        let expected = approved.message.clone();
+        let credential_sha = Some(ring::digest::digest(
+            &ring::digest::SHA256,
+            secret.as_bytes(),
+        ));
+        let report = approved.challenge_before_transport_fixture(
+            draft.account(),
+            &expected,
+            secret.as_str(),
+        )?;
+        Ok(ReplyFileCompletion {
+            draft,
+            aliases,
+            expected,
+            credential_sha,
+            report,
+        })
     }
     /// Native fixture only: same durable claim, deterministic preflight
     /// cancellation, no Adapter creation or provider traffic.
@@ -1201,7 +1239,52 @@ impl FileProgress {
         }
     }
 }
+/// Only the exact designated synthetic desktop identity may receive this
+/// fixed preflight result. Never create an adapter, consult a provider, or
+/// accept a caller-supplied result/endpoint.
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+fn desktop_file_challenge_report(
+    account: &Account,
+    expected: &Message,
+    receipts: &[FileReceipt],
+    secret: &str,
+) -> Result<FileSendReport> {
+    if account.provider != Provider::Dot
+        || account.name != "fixture-file-challenge"
+        || account.base_url != Provider::Dot.default_url()
+        || account.remote_profile.as_deref() != Some("fixture-file-challenge-profile")
+        || account.remote_room.as_deref() != Some("fixture-file-challenge-room")
+        || account.dot_account_id.as_deref() != Some("fixture-file-challenge-workspace")
+        || account.proxy.is_some()
+        || secret != "synthetic-file-challenge-token"
+        || expected.delivery != Delivery::Sending
+        || expected.role != Role::User
+        || expected.dot_file_upload.as_ref().is_none_or(|journal| {
+            journal.files.as_slice() != receipts
+                || !journal.matches_outbound(account, expected).unwrap_or(false)
+        })
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(FileProgress::new(receipts.len(), expected).finish(Err(Error::DotChallenge)))
+}
+
 impl ApprovedFiles {
+    /// Consumes the exact immutable approved row; fixed synthetic result
+    /// only, no adapter or provider traffic.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn challenge_before_transport_fixture(
+        self,
+        account: &Account,
+        expected: &Message,
+        secret: &str,
+    ) -> Result<FileSendReport> {
+        if account != &self.prepared.account || expected != &self.message {
+            return Err(Error::Conflict);
+        }
+        desktop_file_challenge_report(account, expected, &self.prepared.receipts, secret)
+    }
     pub fn send(
         self,
         account: &Account,

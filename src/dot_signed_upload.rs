@@ -249,6 +249,36 @@ impl SignedFileWorker {
             report: progress.finish(result),
         }
     }
+    /// Fixed synthetic challenge for a genuinely admitted desktop worker.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn challenge_before_transport_fixture(self) -> Result<SignedFileCompletion> {
+        let Self { claim, secret } = self;
+        let SignedFileClaim {
+            prepared,
+            scope,
+            message,
+        } = claim;
+        if prepared.account != scope.account {
+            return Err(Error::Conflict);
+        }
+        let credential_sha = Some(ring::digest::digest(
+            &ring::digest::SHA256,
+            secret.as_bytes(),
+        ));
+        let report = desktop_file_challenge_report(
+            &scope.account,
+            &message,
+            &prepared.receipts,
+            secret.as_str(),
+        )?;
+        Ok(SignedFileCompletion {
+            scope,
+            expected: message,
+            credential_sha,
+            report,
+        })
+    }
     /// Deterministic synthetic GUI cancellation before any transport.
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[doc(hidden)]
