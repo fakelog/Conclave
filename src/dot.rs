@@ -3623,6 +3623,37 @@ impl<'a> DotHttp<'a> {
             return Err(Error::Conflict);
         }
         let remote = target.remote_id.as_deref().ok_or(Error::Conflict)?;
+        let (_, fresh, reported_scope) =
+            self.verified_around(proof, remote, MAX_PAGE, cancel, |_, _| Ok(()))?;
+        if fresh.remote_id != target.remote_id
+            || fresh.role != target.role
+            || fresh.text != target.text
+            || fresh.dot_attachments != target.dot_attachments
+            || !crate::dot_reply_send::text_target(&fresh)
+            || crate::dot_observation::older_revision(
+                crate::dot_observation::message_revision(&fresh),
+                crate::dot_observation::message_revision(target),
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(reported_scope)
+    }
+
+    /// Exact fresh message witness: shared by existing reviewed reply files
+    /// and explicit read-only task inspection. The matched raw row stays
+    /// transient; existing callers discard it without cloning.
+    fn verified_around<T>(
+        &self,
+        proof: &crate::dot_room_proof::DotRoomProof,
+        remote: &str,
+        max_items: usize,
+        cancel: &AtomicBool,
+        inspect: impl FnOnce(&Value, &Message) -> Result<T>,
+    ) -> Result<(T, Message, Option<String>)> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
@@ -3655,7 +3686,7 @@ impl<'a> DotHttp<'a> {
             .get("items")
             .and_then(Value::as_array)
             .ok_or(Error::Protocol)?;
-        if items.len() > MAX_PAGE {
+        if items.len() > max_items {
             return Err(Error::Limit);
         }
         // A contradictory secondary alias or tombstone in any matching row
@@ -3702,22 +3733,68 @@ impl<'a> DotHttp<'a> {
             }
         }
         let fresh = verified_live_message(proof, raw)?;
-        if fresh.remote_id != target.remote_id
-            || fresh.role != target.role
-            || fresh.text != target.text
-            || fresh.dot_attachments != target.dot_attachments
-            || !crate::dot_reply_send::text_target(&fresh)
-            || crate::dot_observation::older_revision(
-                crate::dot_observation::message_revision(&fresh),
-                crate::dot_observation::message_revision(target),
-            )
+        let extra = inspect(raw, &fresh)?;
+        Ok((extra, fresh, reported_scope.map(str::to_owned)))
+    }
+    fn inspect_attached_task(
+        &self,
+        target_row: &Message,
+        task_origin: &crate::dot_attached_task::TaskOrigin,
+        cancel: &AtomicBool,
+        guard: &impl Fn() -> Result<()>,
+    ) -> Result<crate::dot_attached_task::TaskDetails> {
+        // Same exact profile/member proof as verify_room, with the review
+        // guard between each GET as well as before/after the task reads.
+        guard()?;
+        let (profile_id, _) = target(self.account)?;
+        let secret = Adapter::cred(self.account, self.secret)?;
+        crate::dot_room_proof::check_account_hint(self.account, secret)?;
+        let profile = self.profile(profile_id)?;
+        guard()?;
+        let proof = self.prove_observed_profile(self.account, profile, secret, cancel)?;
+        if !proof.matches(self.account, secret) {
+            return Err(Error::Conflict);
+        }
+        guard()?;
+        let remote = target_row.remote_id.as_deref().ok_or(Error::Conflict)?;
+        let (task_id, fresh, reported_scope) = self.verified_around(
+            &proof,
+            remote,
+            32,
+            cancel,
+            crate::dot_attached_task::exact_thread_attachment,
+        )?;
+        guard()?;
+        let configured = self
+            .account
+            .dot_account_id
+            .as_deref()
+            .ok_or(Error::Conflict)?;
+        if reported_scope.as_deref() != Some(configured)
+            || fresh.remote_id != target_row.remote_id
+            || fresh.role != target_row.role
+            || fresh.text != target_row.text
+            || fresh.dot_attachments != target_row.dot_attachments
+            || crate::dot_observation::verified_created_at_ns(&fresh, proof.room())
+                != crate::dot_observation::verified_created_at_ns(target_row, proof.room())
+            || crate::dot_observation::message_revision(&fresh)
+                != crate::dot_observation::message_revision(target_row)
         {
             return Err(Error::Conflict);
         }
-        if cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
-        Ok(reported_scope.map(str::to_owned))
+        // The task ID comes only from the fresh exact member/room message,
+        // never from local count metadata, a guessed ID or a provider URL.
+        task_origin.read_status(
+            self.adapter,
+            crate::dot_attached_task::TaskStatusSource {
+                account: self.account,
+                secret,
+                proof: &proof,
+                row: target_row,
+                thread_id: &task_id,
+            },
+            guard,
+        )
     }
     fn send_reply(
         &self,
@@ -4684,6 +4761,23 @@ impl<'a> DotHttp<'a> {
         }
     }
 }
+/// Called only by a consumed, still-current attached-task review worker.
+pub(crate) fn read_attached_task(
+    adapter: &Adapter,
+    account: &Account,
+    secret: &str,
+    target_row: &Message,
+    cancel: &AtomicBool,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<crate::dot_attached_task::TaskDetails> {
+    DotHttp::new(adapter, account, Some(secret))?.inspect_attached_task(
+        target_row,
+        &crate::dot_attached_task::TaskOrigin::production()?,
+        cancel,
+        guard,
+    )
+}
+
 impl Adapter {
     pub(crate) fn dot_send_image(
         &self,

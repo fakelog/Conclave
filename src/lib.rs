@@ -22,6 +22,7 @@ pub mod direct_export;
 pub mod dot;
 pub mod dot_account_batch;
 pub mod dot_account_create;
+pub mod dot_attached_task;
 pub mod dot_auth_status;
 pub mod dot_celsius;
 pub mod dot_credentials;
