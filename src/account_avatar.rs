@@ -482,3 +482,431 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Credentials, account_remove_unused::UnusedDotRemovalReview};
+
+    fn png(image: &image::RgbaImage) -> Vec<u8> {
+        let mut result = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut result)
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        result
+    }
+    fn photo(color: [u8; 4]) -> AvatarPhoto {
+        AvatarPhoto::decode(&png(&image::RgbaImage::from_pixel(
+            160,
+            160,
+            image::Rgba(color),
+        )))
+        .unwrap()
+    }
+    fn fixture() -> (Snapshot, Id) {
+        let mut state = Snapshot::default();
+        let account = Account::new(
+            "Synthetic avatar bot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let id = account.id;
+        state.add_account(account).unwrap();
+        (state, id)
+    }
+    fn set(store: &Store, state: &mut Snapshot, id: Id, photo: AvatarPhoto) {
+        let review = AccountAvatarReview::prepare_set(
+            AccountAvatarScope::capture(state, id).unwrap(),
+            state,
+            photo,
+        )
+        .unwrap();
+        let nonce = review.id();
+        store
+            .confirm_account_avatar(state, review, nonce, true)
+            .unwrap();
+    }
+    fn reset(store: &Store, state: &mut Snapshot, id: Id) {
+        let review = AccountAvatarReview::prepare_reset(
+            AccountAvatarScope::capture(state, id).unwrap(),
+            state,
+        )
+        .unwrap();
+        let nonce = review.id();
+        store
+            .confirm_account_avatar(state, review, nonce, true)
+            .unwrap();
+    }
+    #[test]
+    fn square_crop_alpha_and_jpeg_canonical_pixels() {
+        let wide = image::RgbaImage::from_fn(320, 160, |x, _| {
+            image::Rgba(if x < 80 {
+                [255, 0, 0, 255]
+            } else if x < 240 {
+                [0, 255, 0, 140]
+            } else {
+                [0, 0, 255, 255]
+            })
+        });
+        let original = png(&wide);
+        let result = AvatarPhoto::decode(&original).unwrap();
+        let pixels = image::load_from_memory(result.png()).unwrap().into_rgba8();
+        assert_eq!(pixels.dimensions(), (160, 160));
+        assert!(pixels.pixels().all(|p| p.0 == [0, 255, 0, 140]));
+        assert_ne!(result.png(), original);
+        validate_png(result.png()).unwrap();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode(&[70; 24 * 16 * 3], 24, 16, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let converted = AvatarPhoto::decode(&jpeg).unwrap();
+        validate_png(converted.png()).unwrap();
+        assert_eq!(
+            image::load_from_memory(converted.png())
+                .unwrap()
+                .into_rgba8()
+                .get_pixel(80, 80)
+                .0,
+            [70, 70, 70, 255]
+        );
+        assert!(AvatarPhoto::decode(b"not image").is_err());
+        assert!(AvatarPhoto::decode(&vec![0; 8 * 1024 * 1024 + 1]).is_err());
+        assert!(AvatarPhoto::decode(&png(&image::RgbaImage::new(4097, 1))).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_picker_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("Synthetic photo.png");
+        std::fs::write(&chosen, png(&image::RgbaImage::new(160, 160))).unwrap();
+        let result = AvatarPhoto::open_picker_selection(&chosen, &chosen, true).unwrap();
+        assert!(AvatarPhoto::open_picker_selection(&chosen, &chosen, false).is_err());
+        assert!(AvatarPhoto::open_picker_selection(&chosen, dir.path(), true).is_err());
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&chosen, &link).unwrap();
+        assert!(AvatarPhoto::open_picker_selection(&link, &link, true).is_err());
+        let wire = serde_json::to_string(&result).unwrap();
+        assert!(!wire.contains("Synthetic photo"));
+        assert!(!format!("{result:?}").contains(result.sha256()));
+    }
+    #[test]
+    fn strict_wire_digest_profile_and_no_trailing_payload() {
+        let original = photo([20, 40, 60, 128]);
+        let value = serde_json::to_value(&original).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AvatarPhoto>(value.clone()).unwrap(),
+            original
+        );
+        let mut changed = value.clone();
+        changed["sha256"] = serde_json::Value::String("0".repeat(64));
+        assert!(serde_json::from_value::<AvatarPhoto>(changed).is_err());
+        let mut changed = value.clone();
+        changed["png_base64"] = serde_json::Value::String("A".repeat(MAX_ENCODED + 4));
+        assert!(serde_json::from_value::<AvatarPhoto>(changed).is_err());
+        let decode_wire = |bytes: Vec<u8>| {
+            serde_json::from_value::<AvatarPhoto>(
+                serde_json::json!({"sha256":digest(&bytes),"png_base64":STANDARD.encode(bytes)}),
+            )
+        };
+        let mut trailing = original.png().to_vec();
+        trailing.extend(b"local-source-metadata");
+        assert!(decode_wire(trailing).is_err());
+        assert!(decode_wire(png(&image::RgbaImage::new(159, 160))).is_err());
+        let mut bad_idat = original.png().to_vec();
+        bad_idat[45] ^= 128;
+        assert!(decode_wire(bad_idat).is_err());
+        let mut duplicated = value;
+        duplicated["source_path"] = serde_json::json!("/synthetic/private/path");
+        assert!(serde_json::from_value::<AvatarPhoto>(duplicated).is_err());
+    }
+    #[test]
+    fn sparse_revisions_and_stale_ordinary_save_never_revert() {
+        let (mut state, id) = fixture();
+        let account = state.account(id).unwrap().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("account_avatars")
+        );
+        let stale = state.clone();
+        let old_scope = AccountAvatarScope::capture(&state, id).unwrap();
+        let original = photo([255, 0, 0, 255]);
+        set(&store, &mut state, id, original.clone());
+        let (revision, actual) = state.account_avatar(id).unwrap();
+        assert_eq!(actual, &original);
+        assert_eq!(state.account(id).unwrap(), &account);
+        let persisted = std::fs::read(store.path()).unwrap();
+        assert!(store.save(&stale).is_err());
+        assert_eq!(std::fs::read(store.path()).unwrap(), persisted);
+        assert!(!old_scope.matches_current(&state));
+        assert!(
+            AccountAvatarReview::prepare_set(
+                AccountAvatarScope::capture(&state, id).unwrap(),
+                &state,
+                original.clone()
+            )
+            .is_err()
+        );
+        let old = state.clone();
+        reset(&store, &mut state, id);
+        let tombstone = state.account_avatars[&id].revision;
+        assert_ne!(revision, tombstone);
+        assert!(state.account_avatar(id).is_none());
+        assert!(store.save(&old).is_err());
+        assert!(!old_scope.matches_current(&state));
+        assert_eq!(store.load().unwrap().account_avatars, state.account_avatars);
+        set(&store, &mut state, id, original);
+        assert_ne!(state.account_avatar(id).unwrap().0, revision);
+        assert_ne!(state.account_avatar(id).unwrap().0, tombstone);
+        assert!(!old_scope.matches_current(&state));
+        state.set_account_pinned(id, true).unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(store.load().unwrap().account_avatars, state.account_avatars);
+    }
+    #[test]
+    fn explicit_exact_confirmation_stale_concurrent_cas_and_wrong_store() {
+        let (mut state, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let review = |state: &Snapshot| {
+            AccountAvatarReview::prepare_set(
+                AccountAvatarScope::capture(state, id).unwrap(),
+                state,
+                photo([0, 255, 0, 255]),
+            )
+            .unwrap()
+        };
+        let pending = review(&state);
+        let nonce = pending.id();
+        assert!(
+            store
+                .confirm_account_avatar(&mut state, pending, nonce, false)
+                .is_err()
+        );
+        let pending = review(&state);
+        assert!(
+            store
+                .confirm_account_avatar(&mut state, pending, Id::new_v4(), true)
+                .is_err()
+        );
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = Store::new(other_dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let pending = review(&state);
+        let nonce = pending.id();
+        assert!(
+            other
+                .confirm_account_avatar(&mut state, pending, nonce, true)
+                .is_err()
+        );
+        assert!(!other.path().exists());
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let worker = || {
+                let mut stale = state.clone();
+                let pending = review(&stale);
+                let nonce = pending.id();
+                barrier.wait();
+                store
+                    .confirm_account_avatar(&mut stale, pending, nonce, true)
+                    .is_ok()
+            };
+            let a = threads.spawn(worker);
+            let b = threads.spawn(worker);
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
+        assert!(store.load().unwrap().account_avatar(id).is_some());
+        assert!(state.account_avatar(id).is_none());
+        assert!(store.save(&state).is_err());
+    }
+    #[test]
+    fn unused_removal_clears_avatar_atomically_and_no_stale_resurrection() {
+        let (mut state, id) = fixture();
+        let mut keys = Credentials::default();
+        let protected = BTreeSet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let stale = state.clone();
+        let stale_review = UnusedDotRemovalReview::prepare(&stale, &keys, id, &protected).unwrap();
+        set(&store, &mut state, id, photo([0, 0, 255, 255]));
+        assert!(!stale_review.current(&state, &keys, &protected));
+        assert!(
+            stale_review
+                .confirm(&store, &mut state, &mut keys, &protected, true)
+                .is_err()
+        );
+        let review = UnusedDotRemovalReview::prepare(&stale, &keys, id, &protected).unwrap();
+        let mut stale = stale;
+        assert!(
+            review
+                .confirm(&store, &mut stale, &mut keys, &protected, true)
+                .is_err()
+        );
+        let before = state.clone();
+        let review = UnusedDotRemovalReview::prepare(&state, &keys, id, &protected).unwrap();
+        assert_eq!(
+            review
+                .confirm(&store, &mut state, &mut keys, &protected, true)
+                .unwrap(),
+            id
+        );
+        assert!(state.account_avatars.is_empty());
+        assert!(store.load().unwrap().account_avatars.is_empty());
+        assert!(store.save(&before).is_err());
+    }
+    #[test]
+    fn malformed_prior_duplicate_or_oversize_cannot_be_overwritten() {
+        let (mut state, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        set(&store, &mut state, id, photo([2, 4, 6, 255]));
+        let valid = serde_json::to_value(&state).unwrap();
+        let record = serde_json::to_string(&valid["account_avatars"][id.to_string()]).unwrap();
+        let duplicate = format!("{{\"account_avatars\":{{\"{id}\":{record},\"{id}\":{record}}}}}");
+        std::fs::write(store.path(), &duplicate).unwrap();
+        assert!(store.save(&state).is_err());
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), duplicate);
+        let mut oversized = valid.clone();
+        oversized["account_avatars"][id.to_string()]["photo"]["png_base64"] =
+            serde_json::Value::String("A".repeat(MAX_ENCODED + 4));
+        let raw = serde_json::to_vec(&oversized).unwrap();
+        std::fs::write(store.path(), &raw).unwrap();
+        assert!(store.save(&state).is_err());
+        assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+    }
+    #[test]
+    fn exact_png_stream_and_crc_checks() {
+        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend((data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend(kind);
+            out.extend(data);
+            out.extend(crc32fast::hash(&out[start..]).to_be_bytes());
+        }
+        fn compressed(raw: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(raw).unwrap();
+            encoder.finish().unwrap()
+        }
+        fn assembled(stream: &[u8]) -> Vec<u8> {
+            let mut result = b"\x89PNG\r\n\x1a\n".to_vec();
+            let mut header = Vec::new();
+            header.extend(160u32.to_be_bytes());
+            header.extend(160u32.to_be_bytes());
+            header.extend([8, 6, 0, 0, 0]);
+            chunk(b"IHDR", &header, &mut result);
+            // Multiple contiguous IDAT chunks are a valid equivalent profile.
+            let middle = stream.len() / 2;
+            chunk(b"IDAT", &stream[..middle], &mut result);
+            chunk(b"IDAT", &stream[middle..], &mut result);
+            chunk(b"IEND", &[], &mut result);
+            result
+        }
+        let raw = vec![0; (160 * 4 + 1) * 160];
+        let good = compressed(&raw);
+        let valid = assembled(&good);
+        assert!(validate_png(&valid).is_ok());
+        let mut tail = good.clone();
+        tail.extend(b"source-content-hidden-tail");
+        assert!(validate_png(&assembled(&tail)).is_err());
+        let mut second = good.clone();
+        second.extend(compressed(b"second"));
+        assert!(validate_png(&assembled(&second)).is_err());
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(validate_png(&assembled(&compressed(&extra))).is_err());
+        let mut invalid_filter = raw.clone();
+        invalid_filter[641] = 5;
+        assert!(validate_png(&assembled(&compressed(&invalid_filter))).is_err());
+        let mut corrupt = valid;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(validate_png(&corrupt).is_err());
+    }
+    #[test]
+    fn record_caps_and_known_dot_identity() {
+        let mut state = Snapshot::default();
+        let mut rng = 1u64;
+        let noisy = image::RgbaImage::from_fn(160, 160, |_, _| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            image::Rgba((rng >> 32).to_le_bytes()[..4].try_into().unwrap())
+        });
+        let photo = AvatarPhoto::decode(&png(&noisy)).unwrap();
+        let count = MAX_AVATAR_BYTES / photo.png().len();
+        assert!(count < MAX_AVATAR_RECORDS);
+        for i in 0..=count {
+            let account = Account::new(
+                &format!("Synthetic {i}"),
+                Provider::Dot,
+                Provider::Dot.default_url(),
+                "",
+            )
+            .unwrap();
+            let id = account.id;
+            state.add_account(account).unwrap();
+            state.account_avatars.insert(
+                id,
+                AccountAvatarRecord {
+                    revision: Id::new_v4(),
+                    photo: Some(photo.clone()),
+                },
+            );
+        }
+        assert!(validate_records(&state.account_avatars, &state.accounts).is_err());
+        let last = state.accounts.last().unwrap().id;
+        state.account_avatars.get_mut(&last).unwrap().photo = None;
+        assert!(validate_records(&state.account_avatars, &state.accounts).is_ok());
+        state.account_avatars.get_mut(&last).unwrap().revision = Id::nil();
+        assert!(validate_records(&state.account_avatars, &state.accounts).is_err());
+        state.account_avatars.get_mut(&last).unwrap().revision = Id::new_v4();
+        state.accounts.retain(|a| a.id != last);
+        assert!(validate_records(&state.account_avatars, &state.accounts).is_err());
+    }
+    #[test]
+    fn archive_restore_retains_photo_and_invalidates_scope() {
+        use crate::account_lifecycle::{LifecycleReview, LifecycleState};
+        let (mut state, id) = fixture();
+        let keys = Credentials::default();
+        let protected = BTreeSet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let original = photo([10, 20, 30, 255]);
+        set(&store, &mut state, id, original.clone());
+        let old = AccountAvatarScope::capture(&state, id).unwrap();
+        for target in [LifecycleState::Archived, LifecycleState::Active] {
+            let review = LifecycleReview::prepare(&state, &keys, id, target, &protected).unwrap();
+            let nonce = review.id();
+            store
+                .confirm_account_lifecycle(&mut state, &keys, review, nonce, &protected)
+                .unwrap();
+            assert_eq!(state.account_avatar(id).unwrap().1, &original);
+            assert!(!old.matches_current(&state));
+        }
+    }
+}
