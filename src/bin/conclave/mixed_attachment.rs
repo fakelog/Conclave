@@ -888,3 +888,35 @@ impl View {
             .unwrap_or_default()
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+impl View {
+    pub(super) fn finish_mixed_challenge_fixture(
+        &mut self,
+        route: conclave::active_route::WorkerRoutePin,
+        expected: &Message,
+        report: FileSendReport,
+        replacement: Option<Arc<AtomicBool>>,
+        cx: &mut Context<Self>,
+    ) {
+        let account = route.account().clone();
+        let id = account.id;
+        let nonce = Id::new_v4();
+        let flag = route.cancellation();
+        assert!(self.mixed_send_lease.is_none());
+        assert!(self.busy.insert(id, flag.clone()).is_none());
+        self.mixed_send_lease = Some(MixedSendLease {
+            route,
+            account,
+            generation: self.credentials.generation(id).unwrap(),
+            message: expected.id,
+            nonce,
+            flag,
+            invalidated: false,
+        });
+        if let Some(replacement) = replacement {
+            self.busy.insert(id, replacement);
+        }
+        self.finish_mixed_send(id, nonce, expected, report, cx);
+    }
+}
