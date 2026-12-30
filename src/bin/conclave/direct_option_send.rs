@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 
 enum Phase {
-    Choosing(Option<OptionSendReview>),
+    Choosing(Option<Box<OptionSendReview>>),
     Sending,
     Recorded { receipt: bool },
     Unavailable,
@@ -198,7 +198,7 @@ impl View {
         match &state.phase {
             Phase::Choosing(review) => {
                 let selected = review.as_ref().map(|r|usize::from(r.selected()));
-                review_id=review.as_ref().map(OptionSendReview::id);
+                review_id=review.as_ref().map(|r|r.id());
                 let labels = self.send_option_labels(&state.pin,cx).unwrap_or(&[]);
                 let radio=RadioGroup::vertical("option-send-choices")
                     .selected_index(selected)
@@ -288,7 +288,7 @@ impl View {
         self.direct_option_send
             .as_mut()
             .expect("current dialog")
-            .phase = Phase::Choosing(review.ok());
+            .phase = Phase::Choosing(review.ok().map(Box::new));
         cx.notify();
         ok
     }
@@ -333,7 +333,7 @@ impl View {
         let claim = match self.store.claim_option_selection(
             &mut self.data,
             &self.credentials,
-            review,
+            *review,
             review_id,
             true,
             &blocked,
