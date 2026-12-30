@@ -1096,18 +1096,14 @@ fn run() -> conclave::Result<()> {
                         &AtomicBool::new(false),
                     )
                 });
-            let challenge = matches!(&result, Err(conclave::Error::DotChallenge));
-            let outcome = store.complete_cli_schedule_dispatch(
+            let outcome = complete_cli_scheduled_attempt(
+                &store,
                 &mut data,
                 dispatch,
                 result,
                 conclave::now_ms(),
+                report_cli_challenge_pause,
             )?;
-            if challenge {
-                eprintln!(
-                    "Dot challenge reported; future enabled schedules for this account were paused. No retry."
-                );
-            }
             println!("{sid} {outcome:?}");
         }
         ["schedule-tick", id] => {
@@ -1158,18 +1154,14 @@ fn run() -> conclave::Result<()> {
                             &AtomicBool::new(false),
                         )
                     });
-                let challenge = matches!(&result, Err(conclave::Error::DotChallenge));
-                let outcome = store.complete_cli_schedule_dispatch(
+                let outcome = complete_cli_scheduled_attempt(
+                    &store,
                     &mut data,
                     dispatch,
                     result,
                     conclave::now_ms(),
+                    report_cli_challenge_pause,
                 )?;
-                if challenge {
-                    eprintln!(
-                        "Dot challenge reported; future enabled schedules for this account were paused. No retry."
-                    );
-                }
                 println!("{sid} {outcome:?}");
             }
         }
@@ -1909,6 +1901,42 @@ fn report_cli_passive_pause(completion: conclave::Result<usize>) {
         ),
         completion => report_cli_challenge_pause(completion.is_ok()),
     }
+}
+
+/// The synchronous schedule still owns its exact original claimed route.
+/// Report a real marker even if local persistence fails before stdout or
+/// another frozen due-row decision; never announce a stale pause as saved.
+fn complete_cli_scheduled_attempt(
+    store: &Store,
+    state: &mut conclave::Snapshot,
+    dispatch: conclave::schedule::Dispatch,
+    result: conclave::Result<SendOutcome>,
+    now: u64,
+    report: impl FnOnce(bool),
+) -> conclave::Result<conclave::schedule::Outcome> {
+    let marker = dispatch.account.provider == Provider::Dot
+        && matches!(&result, Err(conclave::Error::DotChallenge));
+    let account = dispatch.account.id;
+    let current = marker
+        && state
+            .schedules
+            .iter()
+            .any(|schedule| schedule.id == dispatch.schedule && schedule.calendar_available())
+        && state
+            .active_account_for(&dispatch.account, RouteUse::Direct)
+            .is_ok();
+    let completion = store.complete_cli_schedule_dispatch(state, dispatch, result, now);
+    if marker {
+        let paused = current
+            && completion.is_ok()
+            && !state.schedules.iter().any(|schedule| {
+                schedule.target.id == account
+                    && schedule.target.provider == Provider::Dot
+                    && schedule.next_at_ms.is_some()
+            });
+        report(paused);
+    }
+    completion
 }
 
 fn report_cli_challenge_pause(committed: bool) {
