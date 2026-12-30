@@ -1081,6 +1081,331 @@ mod tests {
         assert_eq!(state.dot_unsent.items()[0].text(), "private unsent");
     }
     #[test]
+    fn edit_preserves_exact_identity_order_and_credential_pin_expires_send_review() {
+        let (mut state, mut credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let first = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "first".into())
+            .unwrap();
+        let other = store
+            .enqueue_dot_unsent(&mut state, b, &credentials, "other".into())
+            .unwrap();
+        let second = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "second".into())
+            .unwrap();
+        let queued = state.dot_unsent.items.clone();
+        let mut stale = state.clone();
+        let approved = state.preview_dot_unsent(a, &credentials).unwrap();
+        let old_credentials = credentials.clone();
+        let review = store.prepare_dot_unsent_edit(&state, a, second).unwrap();
+        assert_eq!(review.item(), &queued[2]);
+        assert!(review.matches_current(&state));
+        assert!(store.prepare_dot_unsent_edit(&state, b, second).is_err());
+
+        // Editing after credential rotation does not authorize the new key.
+        credentials.set(a, "SYNTHETIC_ROTATED".into()).unwrap();
+        let text = "  exact UTF-8 Ω\nline two  ";
+        store
+            .confirm_dot_unsent_edit(&mut state, review, text.into())
+            .unwrap();
+        assert_eq!(items(&state, a), vec![first, second]);
+        assert_eq!(items(&state, b), vec![other]);
+        assert_eq!(state.dot_unsent.items[1], queued[1]);
+        let mut expected_first = queued[0].clone();
+        expected_first.revision = state.dot_unsent.items[0].revision;
+        assert_ne!(expected_first.revision, queued[0].revision);
+        assert_eq!(state.dot_unsent.items[0], expected_first);
+        let mut expected_second = queued[2].clone();
+        expected_second.revision = state.dot_unsent.items[2].revision;
+        expected_second.text = text.into();
+        assert_ne!(expected_second.revision, queued[2].revision);
+        assert_eq!(state.dot_unsent.items[2], expected_second);
+        assert!(state.messages(a).is_empty());
+        assert!(
+            state
+                .preview_dot_unsent(a, &credentials)
+                .unwrap()
+                .requires_credential_reauthorization()
+        );
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.save(&stale).is_err());
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut stale,
+                    &old_credentials,
+                    &approved,
+                    approved.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let exact = store.prepare_dot_unsent_edit(&state, a, second).unwrap();
+        store
+            .confirm_dot_unsent_edit(&mut state, exact, text.into())
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(store);
+        let store = Store::new(path).lock().unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.dot_unsent, state.dot_unsent);
+    }
+
+    #[test]
+    fn edited_head_never_admits_pre_edit_literal_even_from_stale_snapshot() {
+        let (mut state, credentials, a, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let id = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "old literal".into())
+            .unwrap();
+        let old = state.preview_dot_unsent(a, &credentials).unwrap();
+        let mut stale = state.clone();
+        let edit = store.prepare_dot_unsent_edit(&state, a, id).unwrap();
+        store
+            .confirm_dot_unsent_edit(&mut state, edit, "new literal".into())
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for current in [&mut stale, &mut state] {
+            assert!(
+                store
+                    .claim_dot_unsent(current, &credentials, &old, old.approval_sha256(), false)
+                    .is_err()
+            );
+            assert!(current.messages(a).is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let fresh = state.preview_dot_unsent(a, &credentials).unwrap();
+        let claim = store
+            .claim_dot_unsent(
+                &mut state,
+                &credentials,
+                &fresh,
+                fresh.approval_sha256(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(claim.message_id(), id);
+        assert_eq!(state.messages(a)[0].text, "new literal");
+        assert_eq!(state.messages(a)[0].delivery, Delivery::Sending);
+        // A claim is local persistence, not actual transport.
+        assert!(state.dot_unsent.is_empty());
+    }
+
+    #[test]
+    fn edits_fail_closed_after_queue_change_claim_route_owner_or_store_reopen() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let first = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "first".into())
+            .unwrap();
+        let second = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "second".into())
+            .unwrap();
+        let reviewed = store.prepare_dot_unsent_edit(&state, a, first).unwrap();
+        store
+            .move_dot_unsent(&mut state, a, second, QueueMove::Up)
+            .unwrap();
+        store
+            .move_dot_unsent(&mut state, a, second, QueueMove::Down)
+            .unwrap();
+        assert!(!reviewed.matches_current(&state));
+        assert!(
+            store
+                .confirm_dot_unsent_edit(&mut state, reviewed, "stale order".into())
+                .is_err()
+        );
+        let reviewed = store.prepare_dot_unsent_edit(&state, a, first).unwrap();
+        let mut old = state.clone();
+        let send = state.preview_dot_unsent(a, &credentials).unwrap();
+        let claim = store
+            .claim_dot_unsent(
+                &mut state,
+                &credentials,
+                &send,
+                send.approval_sha256(),
+                false,
+            )
+            .unwrap();
+        assert!(store.prepare_dot_unsent_edit(&state, a, first).is_err());
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .confirm_dot_unsent_edit(&mut old, reviewed, "stale claimed".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Use another account for ownership ABA while a's claim is active.
+        // A group requires two eligible direct members, so finish the claim
+        // conservatively before joining; no transport occurs.
+        store
+            .finish_dot_unsent_claim(&mut state, &credentials, claim, Err(Error::Local))
+            .unwrap();
+        let review = store.prepare_dot_unsent_edit(&state, a, second).unwrap();
+        let room = state
+            .create_owned_room("Group", vec![a, b], crate::RoomMode::Manual)
+            .unwrap();
+        store.save(&state).unwrap();
+        assert!(!review.matches_current(&state));
+        state.remove_owned_member(room, a).unwrap();
+        store.save(&state).unwrap();
+        assert!(store.prepare_dot_unsent_edit(&state, a, second).is_err());
+        assert!(
+            store
+                .confirm_dot_unsent_edit(&mut state, review, "cannot rearm".into())
+                .is_err()
+        );
+        store
+            .cancel_dot_unsent(&mut state, a, second, true)
+            .unwrap();
+        let newer = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "new route".into())
+            .unwrap();
+        let review = store.prepare_dot_unsent_edit(&state, a, newer).unwrap();
+        state.account_mut(a).unwrap().remote_room = Some("changed-room".into());
+        state.reconcile_unsent_routes();
+        store.save(&state).unwrap();
+        state.account_mut(a).unwrap().remote_room = Some("room-one".into());
+        state.reconcile_unsent_routes();
+        store.save(&state).unwrap();
+        assert!(
+            store
+                .confirm_dot_unsent_edit(&mut state, review, "route ABA".into())
+                .is_err()
+        );
+        store.cancel_dot_unsent(&mut state, a, newer, true).unwrap();
+        let last = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "restart".into())
+            .unwrap();
+        let review = store.prepare_dot_unsent_edit(&state, a, last).unwrap();
+        drop(store);
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut loaded = store.load().unwrap();
+        assert!(review.matches_current(&loaded));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .confirm_dot_unsent_edit(&mut loaded, review, "stale opened Store".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let review = store.prepare_dot_unsent_edit(&loaded, a, last).unwrap();
+        store
+            .confirm_dot_unsent_edit(&mut loaded, review, "fresh edit".into())
+            .unwrap();
+        assert_eq!(loaded.dot_unsent.items[0].text(), "fresh edit");
+    }
+
+    #[test]
+    fn edit_text_limits_and_concurrent_stale_review_never_modify_disk_on_failure() {
+        let (mut state, credentials, a, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let id = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "one".into())
+            .unwrap();
+        for text in [
+            "".into(),
+            " \n ".into(),
+            "bad\0text".into(),
+            "Ω".repeat(MAX_TEXT_BYTES / 2 + 1),
+        ] {
+            let before = std::fs::read(&path).unwrap();
+            let original = state.dot_unsent.clone();
+            let review = store.prepare_dot_unsent_edit(&state, a, id).unwrap();
+            assert!(
+                store
+                    .confirm_dot_unsent_edit(&mut state, review, text)
+                    .is_err()
+            );
+            assert_eq!(state.dot_unsent, original);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let (x, y) = std::thread::scope(|scope| {
+            let race = |literal: &str| {
+                let mut state = state.clone();
+                let review = store.prepare_dot_unsent_edit(&state, a, id).unwrap();
+                barrier.wait();
+                store
+                    .confirm_dot_unsent_edit(&mut state, review, literal.into())
+                    .is_ok()
+            };
+            let x = scope.spawn(move || race("left"));
+            let y = scope.spawn(move || race("right"));
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert_ne!(x, y);
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted.dot_unsent.items[0].id(), id);
+        assert_eq!(
+            persisted.dot_unsent.items[0].text(),
+            if x { "left" } else { "right" }
+        );
+        assert!(persisted.messages(a).is_empty());
+    }
+
+    #[test]
+    fn edit_aggregate_byte_cap_exact_boundary() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let id = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "x".into())
+            .unwrap();
+        // Construct only local synthetic fixture rows, then load the valid
+        // pre-existing workspace. No production mutation bypass is exercised.
+        let template = state.dot_unsent.items[0].clone();
+        let btarget = state.account(b).unwrap().clone();
+        for n in 0..65 {
+            let mut item = template.clone();
+            item.id = Id::new_v4();
+            item.revision = Id::new_v4();
+            item.text = "x".repeat(MAX_TEXT_BYTES);
+            if n >= 32 {
+                item.target = btarget.clone();
+            }
+            state.dot_unsent.items.push(item);
+        }
+        state.validate().unwrap();
+        drop(store);
+        std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut loaded = store.load().unwrap();
+        let max = MAX_TOTAL_BYTES - 65 * MAX_TEXT_BYTES;
+        let before = std::fs::read(&path).unwrap();
+        let review = store.prepare_dot_unsent_edit(&loaded, a, id).unwrap();
+        assert!(
+            store
+                .confirm_dot_unsent_edit(&mut loaded, review, "z".repeat(max + 1))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let review = store.prepare_dot_unsent_edit(&loaded, a, id).unwrap();
+        store
+            .confirm_dot_unsent_edit(&mut loaded, review, "z".repeat(max))
+            .unwrap();
+        assert_eq!(
+            loaded
+                .dot_unsent
+                .items
+                .iter()
+                .map(|i| i.text.len())
+                .sum::<usize>(),
+            MAX_TOTAL_BYTES
+        );
+        assert!(loaded.messages(a).is_empty());
+    }
+
+    #[test]
     fn exact_queue_mutations_and_ordinary_save_reject_stale_clones() {
         let (mut state, credentials, a, b) = fixture();
         let dir = tempfile::tempdir().unwrap();
