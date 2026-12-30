@@ -17,6 +17,8 @@ enum Phase {
     Choosing(Option<Box<OptionSendReview>>),
     Sending,
     Recorded { receipt: bool },
+    ChallengeRecorded,
+    ChallengePauseUnconfirmed,
     Unavailable,
     Failed,
 }
@@ -221,6 +223,14 @@ impl View {
                 let text=if *receipt {"Submission receipt observed; delivery not verified. No retry."}else{"Attempt recorded; delivery not verified. No retry."};
                 body=body.child(div().id("option-send-status").text_sm().child(text.test_text(text)).test_support());
             }
+            Phase::ChallengeRecorded => {
+                let text = "Option delivery Unknown. Dot challenge reported; future schedules for this account are paused. Complete verification in the official ChatGPT site if requested. No retry.";
+                body=body.child(div().id("option-send-status").text_sm().child(text.test_text(text)).test_support());
+            }
+            Phase::ChallengePauseUnconfirmed => {
+                let text = "Dot challenge reported; option delivery unconfirmed. Complete verification in the official ChatGPT site if requested. Schedule pause not saved or verified. Automatic schedules are blocked this session; explicitly pause enabled schedules before closing or restarting. No retry.";
+                body=body.child(div().id("option-send-status").text_sm().child(text.test_text(text)).test_support());
+            }
             Phase::Unavailable => body=body.child(div().id("option-send-status").text_sm().child("Option unavailable for a new reservation. Nothing sent.".test_text("Option unavailable for a new reservation. Nothing sent.")).test_support()),
             Phase::Failed => body=body.child(div().id("option-send-status").text_sm().child("Local reservation could not be retired. Restart Conclave to recover it as unconfirmed. No retry.".test_text("Local reservation could not be retired. Restart Conclave to recover it as unconfirmed. No retry.")).test_support()),
         }
@@ -418,19 +428,40 @@ impl View {
                 )
                 .is_ok()
             && self.send_option_action_current(id, w, cx);
+        // Clone only the actual currently registered Arc, never a new
+        // cancellation pointer. Install a session gate before the consumed
+        // Store completion, so a failed durable pause remains fail-closed.
         let live_cancel = if current {
-            self.busy.get(&route.account().id)
+            self.busy.get(&route.account().id).cloned()
         } else {
             None
         };
+        let challenge = completion.current_dot_challenge_account(
+            &self.data,
+            &self.credentials,
+            live_cancel.as_ref(),
+        );
+        if let Some(account) = challenge
+            && let Some(scope) =
+                dot_challenge_hold::HoldScope::capture(&self.data, &self.credentials, account)
+        {
+            self.record_current_schedule_challenge(scope);
+        }
         // Even a stale UI callback must retire its own durable attempt. Never
         // allow this callback to retire a replacement in-memory lease.
         let result = self.store.finish_option_transport(
             &mut self.data,
             &self.credentials,
             completion,
-            live_cancel,
+            live_cancel.as_ref(),
         );
+        let challenge_committed = result
+            .as_ref()
+            .ok()
+            .and_then(|report| report.challenge_account());
+        if let Some(account) = challenge_committed {
+            self.dot_challenge_holds.schedule_pause_committed(account);
+        }
         if same {
             let _ = route.retire_callback(&self.data, &self.credentials, &mut self.busy);
             self.direct_option_send_worker = None;
@@ -445,11 +476,17 @@ impl View {
             .as_mut()
             .filter(|d| d.id == id && matches!(d.phase, Phase::Sending))
         {
-            d.phase = match result {
-                Ok(result) => Phase::Recorded {
-                    receipt: result.receipt_observed(),
-                },
-                Err(_) => Phase::Failed,
+            d.phase = if challenge_committed.is_some() {
+                Phase::ChallengeRecorded
+            } else if challenge.is_some() {
+                Phase::ChallengePauseUnconfirmed
+            } else {
+                match result {
+                    Ok(result) => Phase::Recorded {
+                        receipt: result.receipt_observed(),
+                    },
+                    Err(_) => Phase::Failed,
+                }
             };
         }
         cx.notify();
