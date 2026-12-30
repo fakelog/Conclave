@@ -454,7 +454,7 @@ impl ReferencePresentation {
             references.push((label, content));
             previous_end = content_end;
         }
-        if previous_end != text.len() || self.body_sha256 != sha(text.as_bytes()) {
+        if previous_end != text.len() || !matches_sha(text.as_bytes(), &self.body_sha256) {
             return None;
         }
         Some(ReferencePresentationView {
@@ -816,6 +816,21 @@ fn valid_mime(mime: &str) -> bool {
             "application/json" | "application/xml" | "application/yaml" | "application/x-yaml"
         ))
 }
+// Compare the exact canonical lowercase digest without formatting or
+// allocating a fresh hex String for every retained presentation during save.
+fn matches_sha(bytes: &[u8], expected: &str) -> bool {
+    let expected = expected.as_bytes();
+    if expected.len() != 64 {
+        return false;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let (pairs, _) = expected.as_chunks::<2>();
+    digest.as_ref().iter().zip(pairs).all(|(&byte, pair)| {
+        pair[0] == HEX[usize::from(byte >> 4)] && pair[1] == HEX[usize::from(byte & 15)]
+    })
+}
+
 fn sha(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
         .as_ref()
@@ -1719,6 +1734,44 @@ mod tests {
             room_json.replacen(&exact_entry, &format!("{exact_entry},{exact_entry}"), 1);
         assert_ne!(duplicated, room_json);
         assert!(serde_json::from_str::<Room>(&duplicated).is_err());
+    }
+
+    #[test]
+    fn group_reference_presentation_digest_exact_lowercase_equivalence() {
+        for len in [0, 1, 31, 32, 63, 64, 65, 257, 4096, crate::MAX_TEXT] {
+            let bytes = (0..len)
+                .map(|index| ((index * 19 + len) % 256) as u8)
+                .collect::<Vec<_>>();
+            let canonical = sha(&bytes);
+            assert!(matches_sha(&bytes, &canonical));
+            for index in 0..canonical.len() {
+                let mut altered = canonical.as_bytes().to_vec();
+                altered[index] = if altered[index] == b'0' { b'1' } else { b'0' };
+                let altered = String::from_utf8(altered).unwrap();
+                assert_eq!(matches_sha(&bytes, &altered), altered == canonical);
+            }
+            for malformed in [
+                String::new(),
+                canonical[..63].to_owned(),
+                format!("{canonical}0"),
+                canonical.to_uppercase(),
+                format!("g{}", &canonical[1..]),
+                "é".repeat(32),
+                "🐈".repeat(16),
+                format!(" {}", &canonical[1..]),
+            ] {
+                assert_eq!(matches_sha(&bytes, &malformed), malformed == canonical);
+            }
+            let mut changed = bytes;
+            changed.push(0);
+            assert_eq!(
+                matches_sha(&changed, &canonical),
+                sha(&changed) == canonical
+            );
+        }
+        let unicode = "caption 🐈\n\n[Reference: one]α.txt]\nбуквы";
+        let digest = sha(unicode.as_bytes());
+        assert!(matches_sha(unicode.as_bytes(), &digest));
     }
 
     #[test]
