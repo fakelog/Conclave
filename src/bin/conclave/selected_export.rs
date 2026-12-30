@@ -375,12 +375,8 @@ impl View {
             .into_iter()
             .filter(|m| range_allowed || m.id == origin)
         {
-            let Some(revision) = direct_copy::revision(row) else {
-                return None;
-            };
-            let Some(ordinal) = ordinal.get(&row.id) else {
-                return None;
-            };
+            let revision = direct_copy::revision(row)?;
+            let ordinal = ordinal.get(&row.id)?;
             revisions.insert(row.id, revision);
             choices.push(BoundaryChoice {
                 id: row.id,
