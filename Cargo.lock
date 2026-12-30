@@ -1242,13 +1242,16 @@ name = "conclave"
 version = "0.1.2"
 dependencies = [
  "argon2",
+ "ashpd 0.14.3",
  "async-channel",
+ "async-io",
  "base64 0.22.1",
  "chacha20poly1305",
  "conclave-pdf-sandbox",
  "crc32fast",
  "directories",
  "flate2",
+ "futures-lite",
  "getrandom 0.4.4",
  "gpui-kit",
  "hayro",

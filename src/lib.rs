@@ -87,6 +87,8 @@ pub mod observed_unread;
 pub mod orca;
 #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
 pub mod pdf_worker;
+#[cfg(all(target_os = "linux", feature = "portal-open"))]
+pub mod portal_web_link;
 pub mod prompts;
 pub mod provider;
 pub mod regional;
