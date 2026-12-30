@@ -82,9 +82,11 @@ impl View {
     }
     pub(super) fn reset_group_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.group_find = None;
+        self.group_reference_reveal = None;
         self.group_find_query
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.group_find_scroll = ScrollHandle::new();
+        self.group_viewport_owner_generation = Id::new_v4();
         self.group_eager_follow = true;
         self.group_scroll_intent = Id::new_v4();
         self.virtual_group = None;
@@ -107,6 +109,7 @@ impl View {
         }
         if expected.is_some() {
             self.group_find = None;
+            self.group_reference_reveal = None;
             self.group_find_query
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.composer.read(cx).focus_handle(cx).focus(w, cx);
@@ -209,6 +212,7 @@ impl View {
             return;
         }
         self.group_find = None;
+        self.group_reference_reveal = None;
         self.group_find_query
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.composer.read(cx).focus_handle(cx).focus(w, cx);
@@ -223,6 +227,7 @@ impl View {
         let room = find.scope.room;
         if !self.group_find_route_ok(room) || !find.scope.current(&self.data) {
             self.group_find = None;
+            self.group_reference_reveal = None;
             return None;
         }
         let session = find.session;
@@ -234,7 +239,8 @@ impl View {
             None
         }
         .or_else(|| hits.first().copied());
-        let reveal = find.reveal || query != find.query || selected != find.selected;
+        let explicit = find.reveal || query != find.query;
+        let reveal = explicit || selected != find.selected;
         if reveal && let Some(id) = selected {
             self.request_group_reveal(room, id, virtual_group::GroupReveal::Find(find.session));
         }
@@ -242,6 +248,15 @@ impl View {
         find.query = query.clone();
         find.selected = selected;
         find.reveal = false;
+        if explicit {
+            self.begin_reference_find_reveal(room, selected, session, &query);
+        } else if reveal {
+            // Passive history/deletion updates retain existing row Find
+            // behavior, but never schedule a new specific reference scroll.
+            self.group_reference_reveal = None;
+        } else {
+            self.prune_stale_reference_reveal(cx);
+        }
         #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
         GROUP_FIND_PAINT_COUNTS.with(|counts| {
             let (calls, syncs) = counts.get();

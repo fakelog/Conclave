@@ -3,6 +3,8 @@
 use super::*;
 use conclave::group_text_reference::{ReferencePresentation, ReferencePresentationView};
 use gpui_kit::component::{Icon, IconName, collapsible::Collapsible};
+use gpui_kit::{ListState, canvas};
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Eq, PartialEq)]
 struct ReferencePin {
@@ -25,6 +27,92 @@ pub(super) struct ReferenceControl {
     index: usize,
     manual_open: bool,
     nonce: Option<Id>,
+}
+
+/// A single explicit Find intent owns one exact nested scroll handle. Once
+/// measured, keep its handle attached while Find remains on that reference,
+/// but never issue another outer scroll for this intent.
+#[derive(Clone)]
+pub(super) struct ReferenceFindReveal {
+    pin: ReferencePin,
+    session: Id,
+    intent: Id,
+    query: String,
+    index: usize,
+    body_scroll: ScrollHandle,
+    painted: Rc<Cell<bool>>,
+    pending: bool,
+}
+
+#[derive(Clone)]
+enum ReferenceOuter {
+    Eager(ScrollHandle),
+    Virtual(ListState),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum ReferenceOuterOffset {
+    Eager(Point<Pixels>),
+    Virtual(gpui_kit::ListOffset),
+}
+#[derive(Clone, Copy, PartialEq)]
+struct ReferenceMeasurement {
+    viewport: Bounds<Pixels>,
+    body: Bounds<Pixels>,
+    offset: ReferenceOuterOffset,
+}
+impl ReferenceOuter {
+    fn measure(&self, body_scroll: &ScrollHandle) -> ReferenceMeasurement {
+        let (viewport, offset) = match self {
+            Self::Eager(scroll) => (
+                scroll.bounds(),
+                ReferenceOuterOffset::Eager(scroll.offset()),
+            ),
+            Self::Virtual(state) => (
+                state.viewport_bounds(),
+                ReferenceOuterOffset::Virtual(state.logical_scroll_top()),
+            ),
+        };
+        ReferenceMeasurement {
+            viewport,
+            body: body_scroll.bounds(),
+            offset,
+        }
+    }
+
+    fn scroll_by(&self, distance: Pixels) {
+        match self {
+            Self::Eager(scroll) => {
+                let offset = scroll.offset();
+                scroll.set_offset(point(
+                    offset.x,
+                    (offset.y - distance).clamp(-scroll.max_offset().y, px(0.)),
+                ));
+            }
+            Self::Virtual(state) => state.scroll_by(distance),
+        }
+    }
+}
+
+impl ReferenceMeasurement {
+    fn valid(self) -> bool {
+        self.viewport.size.width > px(0.)
+            && self.viewport.size.height > px(0.)
+            && self.body.size.width > px(0.)
+            && self.body.size.height > px(0.)
+    }
+
+    /// Expose the beginning of the selected reference's body, not just the
+    /// human caption. Never pretend an arbitrary deeper match is highlighted.
+    fn reveal_delta(self, two_lines: Pixels) -> Pixels {
+        let extent = two_lines
+            .min(self.body.size.height)
+            .min(self.viewport.size.height);
+        if self.body.top() < self.viewport.top() {
+            self.body.top() - self.viewport.top()
+        } else {
+            (self.body.top() + extent - self.viewport.bottom()).max(px(0.))
+        }
+    }
 }
 
 impl View {
@@ -54,6 +142,205 @@ impl View {
             navigation: self.profile_switch_route_generation,
             settings: self.app_settings_scope_generation,
         })
+    }
+
+    pub(super) fn begin_reference_find_reveal(
+        &mut self,
+        room: Id,
+        selected: Option<Id>,
+        session: Id,
+        query: &str,
+    ) {
+        self.group_reference_reveal = None;
+        let Some(row_id) = selected else {
+            return;
+        };
+        let wanted = query.trim().to_lowercase();
+        if wanted.is_empty() || !self.reference_route_ok(room) {
+            return;
+        }
+        let mut rooms = self.data.rooms.iter().filter(|r| r.id == room);
+        let Some(room) = rooms.next().filter(|_| rooms.next().is_none()) else {
+            return;
+        };
+        let mut rows = room.messages.iter().filter(|r| r.id == row_id);
+        let Some(row) = rows.next().filter(|_| rows.next().is_none()) else {
+            return;
+        };
+        let Some(presentation) = room.reference_presentation(row) else {
+            return;
+        };
+        // A marker-boundary/caption/label hit need not be in any reference
+        // body. Only a real body hit gets this more specific scroll target.
+        let Some(index) = presentation
+            .references
+            .iter()
+            .position(|(_, text)| text.to_lowercase().contains(&wanted))
+        else {
+            return;
+        };
+        let Some(pin) = direct_copy::revision(row).and_then(|r| self.reference_pin(room, row, r))
+        else {
+            return;
+        };
+        self.group_reference_reveal = Some(ReferenceFindReveal {
+            pin,
+            session,
+            intent: self.group_scroll_intent,
+            query: query.to_owned(),
+            index,
+            body_scroll: ScrollHandle::new(),
+            painted: Rc::new(Cell::new(false)),
+            pending: true,
+        });
+    }
+
+    pub(super) fn cancel_reference_reveal_pending(&mut self) -> bool {
+        self.group_reference_reveal
+            .as_mut()
+            .is_some_and(|reveal| std::mem::replace(&mut reveal.pending, false))
+    }
+
+    fn reference_reveal_current(&self, reveal: &ReferenceFindReveal, cx: &App) -> bool {
+        if !self.reference_route_ok(reveal.pin.room)
+            || self.group_scroll_intent != reveal.intent
+            || self.group_find_query.read(cx).value().as_str() != reveal.query
+            || !self.group_find_current_session(reveal.pin.room, reveal.session)
+            || self.group_find_reference_query(reveal.pin.room, reveal.pin.row)
+                != Some(reveal.query.as_str())
+            || !self.group_reference_reveal.as_ref().is_some_and(|current| {
+                current.intent == reveal.intent
+                    && current.pin == reveal.pin
+                    && current.session == reveal.session
+                    && current.index == reveal.index
+            })
+        {
+            return false;
+        }
+        let mut rooms = self.data.rooms.iter().filter(|r| r.id == reveal.pin.room);
+        let Some(room) = rooms.next().filter(|_| rooms.next().is_none()) else {
+            return false;
+        };
+        let mut rows = room.messages.iter().filter(|r| r.id == reveal.pin.row);
+        let Some(row) = rows.next().filter(|_| rows.next().is_none()) else {
+            return false;
+        };
+        direct_copy::revision(row)
+            .and_then(|revision| self.reference_pin(room, row, revision))
+            .as_ref()
+            == Some(&reveal.pin)
+            && room
+                .reference_presentation(row)
+                .is_some_and(|p| reveal.index < p.references.len())
+    }
+
+    /// The selected UUID can stay the same across a canonical row edit.
+    /// Discard a pending invalid pin even if no row/viewport paint occurs
+    /// (for example, because an overlay covers the current chat).
+    pub(super) fn prune_stale_reference_reveal(&mut self, cx: &App) {
+        if self
+            .group_reference_reveal
+            .as_ref()
+            .is_some_and(|r| r.pending && !self.reference_reveal_current(r, cx))
+        {
+            self.group_reference_reveal = None;
+        }
+    }
+
+    fn reference_outer(&self, room: Id) -> ReferenceOuter {
+        self.virtual_group
+            .as_ref()
+            .filter(|t| t.group() == room)
+            .map_or_else(
+                || ReferenceOuter::Eager(self.group_find_scroll.clone()),
+                |timeline| ReferenceOuter::Virtual(timeline.state().clone()),
+            )
+    }
+
+    fn finish_reference_reveal(
+        &mut self,
+        reveal: &ReferenceFindReveal,
+        measured: ReferenceMeasurement,
+        viewport_owner: Id,
+        painted: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .group_reference_reveal
+            .as_ref()
+            .is_some_and(|pending| pending.intent == reveal.intent && pending.pending)
+        {
+            return;
+        }
+        // Every measured intent is consumed once, including a covered or
+        // stale frame. Never snap after subsequent user scrolling.
+        self.cancel_reference_reveal_pending();
+        if painted
+            && self.group_viewport_owner_generation == viewport_owner
+            && self.reference_reveal_current(reveal, cx)
+            && self.group_forward_action_visible(reveal.pin.room, w, cx)
+            && !w.has_active_prompt()
+        {
+            let outer = self.reference_outer(reveal.pin.room);
+            if measured.valid() && outer.measure(&reveal.body_scroll) == measured {
+                let distance = measured.reveal_delta(w.rem_size() * 2.);
+                if distance.abs() > px(1.) {
+                    outer.scroll_by(distance);
+                }
+            }
+        }
+        // Remove this one-shot measurement probe from the next frame.
+        cx.notify();
+    }
+
+    /// Existing group_follow_view owns the real viewport. The inert canvas
+    /// follows its list prepaint, reads the stock scroll handles, and defers
+    /// a guarded update; no application state mutation during prepaint.
+    pub(super) fn reference_reveal_measure(
+        &self,
+        room: Id,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let reveal = self
+            .group_reference_reveal
+            .as_ref()
+            .filter(|r| r.pin.room == room && r.pending)?
+            .clone();
+        let outer = self.reference_outer(room);
+        let viewport_owner = self.group_viewport_owner_generation;
+        let weak = cx.weak_entity();
+        Some(
+            canvas(
+                move |_, w, app| {
+                    let measured = outer.measure(&reveal.body_scroll);
+                    // Consume the exact body's paint witness every probe.
+                    // An unpainted/invalid body is a terminal no-op, not a
+                    // delayed scroll on a future, possibly user-moved frame.
+                    let painted = reveal.painted.replace(false);
+                    let weak = weak.clone();
+                    let reveal = reveal.clone();
+                    w.defer(app, move |w, app| {
+                        let _ = weak.update(app, |v, cx| {
+                            v.finish_reference_reveal(
+                                &reveal,
+                                measured,
+                                viewport_owner,
+                                painted,
+                                w,
+                                cx,
+                            )
+                        });
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(1.))
+            .into_any_element(),
+        )
     }
 
     fn reference_manual_state(
@@ -191,6 +478,7 @@ impl View {
         });
         // Keep a nonce for even the closed state to reject a held callback
         // after an open/close ABA round trip. Scoped to this room visit.
+        self.cancel_reference_reveal_pending();
         self.group_reference_expanded.insert(
             pin.row,
             ReferenceExpansion {
@@ -228,6 +516,12 @@ impl View {
                         let manually_open = manual & bit != 0;
                         let find_open = forced & bit != 0;
                         let expanded = manually_open || find_open;
+                        let find_reveal = self.group_reference_reveal.as_ref().filter(|r| {
+                            find_open
+                                && r.index == index
+                                && r.pin == pin
+                                && self.reference_reveal_current(r, cx)
+                        });
                         let control = ReferenceControl {
                             pin: pin.clone(),
                             index,
@@ -312,6 +606,24 @@ impl View {
                                             .min_w_0()
                                             .max_h(rems(12.))
                                             .overflow_y_scroll()
+                                            .when_some(find_reveal, |p, reveal| {
+                                                let painted = reveal.painted.clone();
+                                                p.track_scroll(&reveal.body_scroll).relative().when(
+                                                    reveal.pending,
+                                                    |p| {
+                                                        p.child(
+                                                            canvas(
+                                                                move |_, _, _| painted.set(true),
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .top_0()
+                                                            .left_0()
+                                                            .size(px(1.)),
+                                                        )
+                                                    },
+                                                )
+                                            })
                                             .px_2()
                                             .pb_2()
                                             .border_t_1()

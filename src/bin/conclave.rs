@@ -2031,10 +2031,12 @@ struct View {
     group_find_query: Entity<InputState>,
     group_find: Option<group_find::GroupFind>,
     group_reference_expanded: BTreeMap<Id, group_reference_display::ReferenceExpansion>,
+    group_reference_reveal: Option<group_reference_display::ReferenceFindReveal>,
     group_goal_expanded: Option<Id>,
     group_find_scroll: ScrollHandle,
     group_eager_follow: bool,
     group_scroll_intent: Id,
+    group_viewport_owner_generation: Id,
     virtual_group: Option<virtual_group::GroupTimeline>,
     group_eager_map: Option<conclave::group_timeline::GroupItemMap>,
     group_scroll_request: Option<virtual_group::GroupScrollRequest>,
@@ -3042,10 +3044,12 @@ impl View {
             group_find_query,
             group_find: None,
             group_reference_expanded: BTreeMap::new(),
+            group_reference_reveal: None,
             group_goal_expanded: None,
             group_find_scroll: ScrollHandle::new(),
             group_eager_follow: true,
             group_scroll_intent: Id::new_v4(),
+            group_viewport_owner_generation: Id::new_v4(),
             virtual_group: None,
             group_eager_map: None,
             group_scroll_request: None,
@@ -4311,6 +4315,7 @@ impl View {
     fn invalidate_profile_switch_route(&mut self) {
         self.profile_switch_route_generation = Id::new_v4();
         self.group_reference_expanded.clear();
+        self.group_reference_reveal = None;
         self.direct_initial_tail = None;
         self.live_activity = None;
         self.clear_live_bell();

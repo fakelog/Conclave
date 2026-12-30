@@ -452,7 +452,6 @@ impl GroupTimeline {
     pub(super) fn clear_painted(&self) {
         self.painted.borrow_mut().clear();
     }
-    #[cfg(test)]
     pub(super) fn state(&self) -> &ListState {
         &self.state
     }
@@ -563,6 +562,7 @@ impl View {
             return false;
         }
         self.group_scroll_request = None;
+        self.group_reference_reveal = None;
         self.group_scroll_intent = Id::new_v4();
         if let Some(timeline) = self
             .virtual_group
@@ -588,6 +588,7 @@ impl View {
         if !pin.current(self) {
             return;
         }
+        let canceled_reference_reveal = self.cancel_reference_reveal_pending();
         if virtual_list {
             let Some(timeline) = self
                 .virtual_group
@@ -602,7 +603,7 @@ impl View {
             cx.notify();
         } else if self.virtual_group.is_none() {
             let follow = eager_near_tail(&self.group_find_scroll);
-            if follow != self.group_eager_follow {
+            if follow != self.group_eager_follow || canceled_reference_reveal {
                 self.group_eager_follow = follow;
                 cx.notify();
             }
@@ -674,6 +675,10 @@ impl View {
             .min_h_0()
             .min_w_0()
             .child(list)
+            .when_some(
+                self.reference_reveal_measure(room, cx),
+                |viewport, probe| viewport.child(probe),
+            )
             .when(following && virtual_list.is_none(), |viewport| {
                 let scroll = self.group_find_scroll.clone();
                 // As with the direct short-list affordance, the measurement
@@ -750,6 +755,7 @@ impl View {
         }
     }
     pub(super) fn request_group_reveal(&mut self, room: Id, message: Id, cause: GroupReveal) {
+        self.group_reference_reveal = None;
         self.group_scroll_intent = Id::new_v4();
         self.group_scroll_request = Some(GroupScrollRequest {
             room,
@@ -780,13 +786,17 @@ impl View {
                 id
             }
             _ => {
-                self.virtual_group = None;
+                if self.virtual_group.take().is_some() {
+                    self.group_viewport_owner_generation = Id::new_v4();
+                }
                 self.group_eager_map = None;
                 return;
             }
         };
         let Some(room) = self.data.rooms.iter().find(|r| r.id == group) else {
-            self.virtual_group = None;
+            if self.virtual_group.take().is_some() {
+                self.group_viewport_owner_generation = Id::new_v4();
+            }
             self.group_eager_map = None;
             return;
         };
@@ -811,6 +821,7 @@ impl View {
                         // virtual expects positive pixels into the item.
                         offset_in_item: (-old_offset).max(px(0.)),
                     });
+                self.group_viewport_owner_generation = Id::new_v4();
                 self.virtual_group = Some(GroupTimeline::new(
                     frame,
                     anchor,
@@ -826,6 +837,7 @@ impl View {
             // Small or invalid/ambiguous groups keep the exact eager layout.
             // Do not hide existing history when a conflicting owner needs repair.
             if let Some(old) = self.virtual_group.take() {
+                self.group_viewport_owner_generation = Id::new_v4();
                 self.group_eager_follow = old.state.is_following_tail();
             }
             let next_map = self.eager_group_map(room);
