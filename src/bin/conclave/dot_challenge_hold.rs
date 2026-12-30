@@ -246,6 +246,27 @@ impl View {
         self.status = HELD_STATUS.into();
         true
     }
+    /// The caller has proved the exact current read operation and still owns
+    /// its registered worker. Only a typed first-party challenge is evidence;
+    /// no preview or destination mutation on this path.
+    pub(super) fn file_read_challenge_status(
+        &mut self,
+        pin: &WorkerRoutePin,
+        error: &Error,
+    ) -> Option<String> {
+        let account = pin.account().id;
+        let lease = self.busy.get(&account).cloned();
+        if !self.record_dot_challenge(pin, lease.as_ref(), error) {
+            return None;
+        }
+        Some(
+            if self.dot_challenge_holds.schedule_pause_pending(account) {
+                "Dot challenge reported. File operation unconfirmed; nothing saved or displayed. Schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            } else {
+                "Dot challenge reported. File operation unconfirmed; nothing saved or displayed. Automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            },
+        )
+    }
     pub(super) fn record_current_schedule_challenge(&mut self, scope: HoldScope) -> bool {
         let account = scope.account.id;
         if !self.dot_challenge_holds.install_current(

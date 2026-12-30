@@ -639,6 +639,18 @@ impl View {
             .require_current_callback(&self.data, &self.credentials, self.busy.get(&id))
             .is_ok()
             && self.library_url_scope_current(&scope);
+        if current
+            && let Some(status) = result
+                .as_ref()
+                .err()
+                .and_then(|error| self.file_read_challenge_status(&pin, error))
+        {
+            self.busy.remove(&id);
+            self.library_url_worker = None;
+            self.status = status;
+            cx.notify();
+            return;
+        }
         // The bounded exclusive local commit is serialized with this exact
         // current UI state; no detached worker can write after navigation,
         // credential replacement, or cancellation.

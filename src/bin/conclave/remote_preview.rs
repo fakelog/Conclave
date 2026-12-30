@@ -938,8 +938,27 @@ impl View {
             .require_current_callback(&self.data, &self.credentials, self.busy.get(&aid))
             .is_ok()
             && self.remote_preview_current(&pin);
+        let challenge = if current {
+            let error = match (&pin.source, &result) {
+                (Source::LibraryUrlOnly { .. }, PreviewResult::UrlOnly { plan, result })
+                    if self.library_url_preview_plan_current(&pin, plan) =>
+                {
+                    result.as_ref().err()
+                }
+                (Source::LibraryUrlOnly { .. }, _) | (_, PreviewResult::UrlOnly { .. }) => None,
+                (_, PreviewResult::Known(result)) => result.as_ref().err(),
+            };
+            error.and_then(|error| self.file_read_challenge_status(&worker, error))
+        } else {
+            None
+        };
         self.busy.remove(&aid);
         self.remote_preview_worker = None;
+        if let Some(status) = challenge {
+            self.status = status;
+            cx.notify();
+            return;
+        }
         if !current {
             self.status = "Preview cancelled or source changed. No file saved or displayed.".into();
             cx.notify();

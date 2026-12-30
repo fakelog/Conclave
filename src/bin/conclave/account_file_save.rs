@@ -573,6 +573,16 @@ impl View {
             .is_ok()
             && self.account_file_scope_current(&scope)
             && plan.current(&self.data, &self.credentials);
+        if current
+            && let Err(AccountFileDownloadError::Other(error)) = &result
+            && let Some(status) = self.file_read_challenge_status(&pin, error)
+        {
+            self.busy.remove(&id);
+            self.account_file_worker = None;
+            self.status = status;
+            cx.notify();
+            return;
+        }
         // No detached worker may write; check all pins and exact receipt in
         // this one serialized UI callback before the exclusive bounded save.
         self.status = if current {

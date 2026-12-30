@@ -504,8 +504,21 @@ impl View {
             .require_current_callback(&self.data, &self.credentials, self.busy.get(&aid))
             .is_ok()
             && self.room_file_save_current(&transfer.scope);
+        let challenge = if current {
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| self.file_read_challenge_status(&worker, error))
+        } else {
+            None
+        };
         self.busy.remove(&aid);
         self.room_file_save_worker = None;
+        if let Some(status) = challenge {
+            self.status = status;
+            cx.notify();
+            return;
+        }
         if !current {
             self.status = "Download cancelled or source changed. No file saved.".into();
             cx.notify();
