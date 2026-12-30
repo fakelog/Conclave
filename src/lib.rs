@@ -182,7 +182,9 @@ pub enum Error {
     MissingCredential,
     #[error("{}", http_error_message(*.0))]
     Http(u16),
-    #[error("provider returned HTTP 403; access blocked by a reported challenge")]
+    #[error(
+        "provider returned HTTP 403; access blocked by a reported challenge. Open the official ChatGPT site in your browser and complete verification if requested. No automatic retry."
+    )]
     DotChallenge,
     #[error("transport failed or timed out; delivery may be ambiguous")]
     Transport,

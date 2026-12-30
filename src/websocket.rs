@@ -21,7 +21,14 @@ const MAX_FRAME: usize = 2 * 1024 * 1024;
 const CONNECT: Duration = Duration::from_secs(8);
 const IO: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndpointFamily {
+    Dot,
+    Other,
+}
+
 pub struct Endpoint {
+    family: EndpointFamily,
     url: Url,
     origin: Option<&'static str>,
     protocols: Option<Zeroizing<String>>,
@@ -55,6 +62,7 @@ impl Endpoint {
             return Err(Error::Invalid("Slack gateway ticket"));
         }
         Ok(Self {
+            family: EndpointFamily::Other,
             url: u,
             origin: None,
             protocols: None,
@@ -97,6 +105,7 @@ impl Endpoint {
                 .append_pair("request_id", &uuid::Uuid::new_v4().to_string());
         }
         Ok(Self {
+            family: EndpointFamily::Other,
             url: u,
             origin: Some("https://muse.ai"),
             protocols: None,
@@ -131,6 +140,7 @@ impl Endpoint {
             return Err(Error::Invalid("Dot WebSocket bearer"));
         }
         Ok(Self {
+            family: EndpointFamily::Dot,
             url: Url::parse("wss://codex-cloud-backend.chatgpt.com/")
                 .map_err(|_| Error::Protocol)?,
             origin: Some("https://chatgpt.com"),
@@ -161,6 +171,7 @@ impl Endpoint {
             return Err(Error::Protocol);
         }
         Ok(Self {
+            family: EndpointFamily::Dot,
             url: u,
             origin: Some("https://chatgpt.com"),
             protocols: None,
@@ -170,6 +181,7 @@ impl Endpoint {
     pub(crate) fn celsius_fixture(addr: std::net::SocketAddr) -> Self {
         assert!(addr.ip().is_loopback());
         Self {
+            family: EndpointFamily::Dot,
             url: Url::parse(&format!("ws://{addr}/p20/ws/user/fixture")).unwrap(),
             origin: Some("https://chatgpt.com"),
             protocols: None,
@@ -186,6 +198,7 @@ impl Endpoint {
     pub(crate) fn loopback(addr: std::net::SocketAddr) -> Self {
         assert!(addr.ip().is_loopback());
         Self {
+            family: EndpointFamily::Other,
             url: Url::parse(&format!("ws://{addr}/fixture")).unwrap(),
             origin: None,
             protocols: None,
@@ -243,6 +256,19 @@ fn socket(endpoint: &Endpoint) -> Result<TcpStream> {
     }
     Err(Error::Transport)
 }
+fn upgrade_failure(family: EndpointFamily, error: tungstenite::Error) -> Error {
+    // Only the fixed first-party Dot endpoint capabilities can report a
+    // provider challenge. Discard the raw upgrade error and its response
+    // body/URL/headers; never log it, reconnect, or follow a Location.
+    if family == EndpointFamily::Dot
+        && let tungstenite::Error::Http(response) = error
+        && (300..=599).contains(&response.status().as_u16())
+    {
+        return crate::Adapter::dot_http_failure(response.status().as_u16(), response.headers());
+    }
+    Error::Transport
+}
+
 impl Socket {
     pub fn connect(endpoint: Endpoint, explicit_proxy: Option<&str>) -> Result<Self> {
         if explicit_proxy.is_some() {
@@ -274,8 +300,14 @@ impl Socket {
         // client_tls_with_config performs exactly this one upgrade, without
         // following a redirect. Rustls validates the real server's TLS name.
         let (inner, response) =
-            tungstenite::client_tls_with_config(request, stream, Some(config()), None)
-                .map_err(|_| Error::Transport)?;
+            tungstenite::client_tls_with_config(request, stream, Some(config()), None).map_err(
+                |error| match error {
+                    tungstenite::HandshakeError::Failure(error) => {
+                        upgrade_failure(endpoint.family, error)
+                    }
+                    tungstenite::HandshakeError::Interrupted(_) => Error::Transport,
+                },
+            )?;
         if endpoint.protocols.is_some()
             && !response
                 .headers()

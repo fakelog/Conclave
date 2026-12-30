@@ -197,23 +197,25 @@ impl Adapter {
         }
         req
     }
-    /// Response status only; no provider body, URL, token or challenge payload
-    /// is retained. Only an exact single first-party challenge marker permits
-    /// the distinct diagnostic; all other 403s stay generic access denied.
-    pub(crate) fn dot_status(res: &Response) -> Result<()> {
-        if res.status().is_success() {
-            return Ok(());
-        }
-        if res.status().as_u16() == 403 {
-            let all = res.headers().get_all("cf-mitigated");
+    /// Redacted first-party HTTP status classification, also used by the
+    /// typed Dot WebSocket upgrade. No response body or URL is consulted.
+    pub(crate) fn dot_http_failure(status: u16, headers: &reqwest::header::HeaderMap) -> Error {
+        if status == 403 {
+            let all = headers.get_all("cf-mitigated");
             let mut fields = all.iter();
             if fields.next().is_some_and(|v| v.as_bytes() == b"challenge")
                 && fields.next().is_none()
             {
-                return Err(Error::DotChallenge);
+                return Error::DotChallenge;
             }
         }
-        Err(Error::Http(res.status().as_u16()))
+        Error::Http(status)
+    }
+    pub(crate) fn dot_status(res: &Response) -> Result<()> {
+        if res.status().is_success() {
+            return Ok(());
+        }
+        Err(Self::dot_http_failure(res.status().as_u16(), res.headers()))
     }
     pub(crate) fn checked_dot(
         r: std::result::Result<Response, reqwest::Error>,
