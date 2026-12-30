@@ -286,6 +286,15 @@ enum NavigationMode {
 // completion or authorize a bot-to-bot relay, even in autonomous mode.
 const DOT_GROUP_MODE_HINT: &str =
     "Dot: reviewed handoffs only. Delivery is not a reply; no automatic relay.";
+// The reader header uses the same actual shell lane widths to choose
+// its composition. Keep these as the existing layout widths, not new limits.
+fn sidebar_lane_width(collapsed: bool) -> Pixels {
+    px(if collapsed { 60. } else { 248. })
+}
+fn details_lane_width(narrow: bool) -> Pixels {
+    px(if narrow { 270. } else { 320. })
+}
+
 fn group_has_dot(data: &Snapshot, members: impl IntoIterator<Item = Id>) -> bool {
     members
         .into_iter()
@@ -11298,7 +11307,7 @@ impl View {
         v_flex()
             .id("sidebar-collapsed-rail")
             .test_support()
-            .w(px(60.))
+            .w(sidebar_lane_width(true))
             .h_full()
             .min_h_0()
             .flex_shrink_0()
@@ -11775,7 +11784,7 @@ impl View {
         };
         // Independent scroll regions preserve the groups directly above the footer.
         let group_height = px(28. + 54. * group_count as f32);
-        v_flex().w(px(248.)).h_full().min_h_0().flex_shrink_0()
+        v_flex().w(sidebar_lane_width(false)).h_full().min_h_0().flex_shrink_0()
             .bg(cx.theme().sidebar).text_color(cx.theme().sidebar_foreground).border_r_1()
             .border_color(cx.theme().sidebar_border)
             .gap_0()
@@ -16335,7 +16344,7 @@ impl View {
     fn inspector_panel(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::avatar::{Avatar, AvatarGroup};
         let mut panel = v_flex()
-            .w(px(if narrow { 270. } else { 320. }))
+            .w(details_lane_width(narrow))
             .id("workbench-container")
             .min_h_0()
             .flex_shrink_0()
@@ -18527,7 +18536,9 @@ impl Render for View {
                                 self.direct_reader
                                     .as_ref()
                                     .filter(|_| !inactive_selected_account),
-                                |main, reader| main.child(self.direct_reader_panel(reader, cx)),
+                                |main, reader| {
+                                    main.child(self.direct_reader_panel(reader, window, cx))
+                                },
                             ),
                     )
                     .when(

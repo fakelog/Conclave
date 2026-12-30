@@ -12,6 +12,21 @@ use gpui_kit::component::{
     tab::{Tab, TabBar},
 };
 
+const READER_WIDTH_FRACTION: f32 = 0.46;
+const READER_MIN_REMS: f32 = 17.;
+const READER_MAX_REMS: f32 = 40.;
+// Under this nominal panel width, the title and all three tabs plus
+// actions no longer fit reliably in a single row across system fonts.
+// Keep the close control on the title row and wrap the unchanged tools.
+const READER_WIDE_HEADER_REMS: f32 = 25.;
+
+fn reader_header_wrap(viewport: Pixels, rem: Pixels, sidebar: Pixels, details: Pixels) -> bool {
+    let main_lane = (viewport - sidebar - details).max(px(0.));
+    let reader =
+        (main_lane * READER_WIDTH_FRACTION).clamp(rem * READER_MIN_REMS, rem * READER_MAX_REMS);
+    reader < rem * READER_WIDE_HEADER_REMS
+}
+
 gpui_kit::actions!(conclave_reader, [CloseDirectReader]);
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
@@ -895,9 +910,20 @@ impl View {
     pub(super) fn direct_reader_panel(
         &self,
         reader: &DirectReader,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = reader.id;
+        let wrapped_header = reader_header_wrap(
+            window.viewport_size().width,
+            window.rem_size(),
+            sidebar_lane_width(self.sidebar_collapsed),
+            if self.details_visible() {
+                details_lane_width(self.direct_reader_compact)
+            } else {
+                px(0.)
+            },
+        );
         let export_origin = ReaderExportOrigin {
             reader: id,
             expanded: None,
@@ -929,6 +955,152 @@ impl View {
                 self.reader_links_body(reader, export_origin, reader.links_generation, cx)
             }
         });
+        let title_bar = v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(name),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Article / Markdown"),
+            );
+        let tools = h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .items_center()
+            .child(
+                TabBar::new("direct-reader-mode")
+                    .segmented()
+                    .small()
+                    .last_empty_space(div())
+                    .selected_index(mode.index())
+                    .child(
+                        Tab::new().aria_label("Layout").child(
+                            div()
+                                .id("direct-reader-layout")
+                                .child("Layout")
+                                .test_support(),
+                        ),
+                    )
+                    .child(
+                        Tab::new().aria_label("Source").child(
+                            div()
+                                .id("direct-reader-source")
+                                .child("Source")
+                                .test_support(),
+                        ),
+                    )
+                    .child(
+                        Tab::new().aria_label("Links").child(
+                            div()
+                                .id("direct-reader-links")
+                                .child("Links")
+                                .test_support(),
+                        ),
+                    )
+                    .on_click(cx.listener(move |v, index: &usize, w, cx| match *index {
+                        0 => v.set_direct_reader_mode(id, ReaderMode::Layout, w, cx),
+                        1 => v.set_direct_reader_mode(id, ReaderMode::Source, w, cx),
+                        2 => v.set_direct_reader_mode(id, ReaderMode::Links, w, cx),
+                        _ => {}
+                    })),
+            )
+            .child(
+                Button::new("direct-reader-copy")
+                    .small()
+                    .ghost()
+                    .icon(gpui_kit::assets::IconName::Copy)
+                    .tooltip("Copy exact message")
+                    .accessibility_label("Copy exact message")
+                    .disabled(message.is_none())
+                    .on_click(cx.listener(move |v, _, w, cx| v.copy_direct_reader(id, w, cx))),
+            )
+            .child(
+                Button::new("direct-reader-export")
+                    .small()
+                    .ghost()
+                    .icon(gpui_kit::assets::IconName::Download)
+                    .tooltip("Export message…")
+                    .accessibility_label("Export message")
+                    .disabled(
+                        message.is_none()
+                            || reader.expanded.is_some()
+                            || reader.exporting.is_some(),
+                    )
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.open_reader_export(export_origin, w, cx);
+                    })),
+            )
+            .child(
+                Button::new("direct-reader-expand")
+                    .small()
+                    .ghost()
+                    .compact()
+                    .label("Expand")
+                    .tooltip("Open in a larger dialog")
+                    .accessibility_label("Expand message reader")
+                    .disabled(message.is_none() || reader.expanded.is_some())
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.open_expanded_reader(id, w, cx);
+                    })),
+            );
+        let close = Button::new("direct-reader-close")
+            .small()
+            .ghost()
+            .compact()
+            .label("×")
+            .tooltip("Close reader")
+            .accessibility_label("Close reader")
+            .on_click(cx.listener(move |v, _, w, cx| {
+                if !w.has_active_dialog(cx) && !w.has_active_sheet(cx) {
+                    v.close_direct_reader(id, w, cx)
+                }
+            }));
+        let header = if wrapped_header {
+            v_flex()
+                .id("direct-reader-header")
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .min_h(rems(2.5))
+                        .items_center()
+                        .gap_2()
+                        .child(title_bar)
+                        .child(close.flex_shrink_0()),
+                )
+                .child(tools.w_full().min_w_0().flex_wrap())
+                .test_support()
+        } else {
+            h_flex()
+                .id("direct-reader-header")
+                .min_h(rems(3.25))
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(title_bar)
+                .child(tools.child(close))
+                .test_support()
+        };
         v_flex()
             .id("direct-reader-panel")
             .role(gpui_kit::Role::Pane)
@@ -940,9 +1112,9 @@ impl View {
                     v.close_direct_reader(id, w, cx)
                 }
             }))
-            .w(relative(0.46))
-            .min_w(rems(17.))
-            .max_w(rems(40.))
+            .w(relative(READER_WIDTH_FRACTION))
+            .min_w(rems(READER_MIN_REMS))
+            .max_w(rems(READER_MAX_REMS))
             .h_full()
             .min_h_0()
             .flex_shrink_0()
@@ -950,152 +1122,7 @@ impl View {
             .text_color(cx.theme().foreground)
             .border_l_1()
             .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .id("direct-reader-header")
-                    .min_h(rems(3.25))
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Article / Markdown"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                TabBar::new("direct-reader-mode")
-                                    .segmented()
-                                    .small()
-                                    .last_empty_space(div())
-                                    .selected_index(mode.index())
-                                    .child(
-                                        Tab::new().aria_label("Layout").child(
-                                            div()
-                                                .id("direct-reader-layout")
-                                                .child("Layout")
-                                                .test_support(),
-                                        ),
-                                    )
-                                    .child(
-                                        Tab::new().aria_label("Source").child(
-                                            div()
-                                                .id("direct-reader-source")
-                                                .child("Source")
-                                                .test_support(),
-                                        ),
-                                    )
-                                    .child(
-                                        Tab::new().aria_label("Links").child(
-                                            div()
-                                                .id("direct-reader-links")
-                                                .child("Links")
-                                                .test_support(),
-                                        ),
-                                    )
-                                    .on_click(cx.listener(move |v, index: &usize, w, cx| {
-                                        match *index {
-                                            0 => v.set_direct_reader_mode(
-                                                id,
-                                                ReaderMode::Layout,
-                                                w,
-                                                cx,
-                                            ),
-                                            1 => v.set_direct_reader_mode(
-                                                id,
-                                                ReaderMode::Source,
-                                                w,
-                                                cx,
-                                            ),
-                                            2 => v.set_direct_reader_mode(
-                                                id,
-                                                ReaderMode::Links,
-                                                w,
-                                                cx,
-                                            ),
-                                            _ => {}
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("direct-reader-copy")
-                                    .small()
-                                    .ghost()
-                                    .icon(gpui_kit::assets::IconName::Copy)
-                                    .tooltip("Copy exact message")
-                                    .accessibility_label("Copy exact message")
-                                    .disabled(message.is_none())
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.copy_direct_reader(id, w, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("direct-reader-export")
-                                    .small()
-                                    .ghost()
-                                    .icon(gpui_kit::assets::IconName::Download)
-                                    .tooltip("Export message…")
-                                    .accessibility_label("Export message")
-                                    .disabled(
-                                        message.is_none()
-                                            || reader.expanded.is_some()
-                                            || reader.exporting.is_some(),
-                                    )
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.open_reader_export(export_origin, w, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("direct-reader-expand")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .label("Expand")
-                                    .tooltip("Open in a larger dialog")
-                                    .accessibility_label("Expand message reader")
-                                    .disabled(message.is_none() || reader.expanded.is_some())
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.open_expanded_reader(id, w, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("direct-reader-close")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .label("×")
-                                    .tooltip("Close reader")
-                                    .accessibility_label("Close reader")
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        if !w.has_active_dialog(cx) && !w.has_active_sheet(cx) {
-                                            v.close_direct_reader(id, w, cx)
-                                        }
-                                    })),
-                            ),
-                    )
-                    .test_support(),
-            )
+            .child(header)
             .child(
                 div()
                     .id("direct-reader-scroll")
