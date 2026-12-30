@@ -334,6 +334,22 @@ mod tests {
         remote: Option<&str>,
         cx: &App,
     ) -> conclave::Result<()> {
+        synthetic_poll_with_options(v, group, member, watch, remote, cx, PollOptions::default())
+    }
+    #[derive(Default)]
+    struct PollOptions<'a> {
+        global: Option<&'a GroupGlobalNoticePin>,
+        persist: Option<bool>,
+    }
+    fn synthetic_poll_with_options(
+        v: &mut View,
+        group: Id,
+        member: Id,
+        watch: Id,
+        remote: Option<&str>,
+        cx: &App,
+        options: PollOptions<'_>,
+    ) -> conclave::Result<()> {
         // Real local Store commit and exact verified-message projection. No
         // worker, adapter, socket, or provider. Separate steps by clock ticks
         // so strict post-baseline/arm timestamp evidence is deterministic.
@@ -406,13 +422,11 @@ mod tests {
         };
         v.commit_group_observation(
             next,
-            remote.is_some(),
-            Some(GroupPollEvidence::new(
-                &started_pin,
-                &report,
-                &ids,
-                conclave::now_ms(),
-            )),
+            options.persist.unwrap_or(remote.is_some()),
+            Some(
+                GroupPollEvidence::new(&started_pin, &report, &ids, conclave::now_ms())
+                    .with_global(options.global),
+            ),
             cx,
         )
     }
@@ -561,6 +575,38 @@ mod tests {
                 synthetic_poll(v, group, member, watch, Some("baseline-public"), cx).unwrap();
                 assert!(v.group_bell.is_some());
             });
+            // A fabricated uncommitted "no change" snapshot is never evidence:
+            // both notice and unread must use the actual committed state.
+            view.update(cx, |v, cx| {
+                let before = v.group_unread_summary(group);
+                synthetic_poll_with_options(
+                    v,
+                    group,
+                    member,
+                    watch,
+                    Some("unsaved-public"),
+                    cx,
+                    PollOptions {
+                        persist: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(v.group_bell.is_some());
+                assert!(v.group_unread_summary(group) == before);
+                assert!(
+                    !v.data.rooms[0]
+                        .messages
+                        .iter()
+                        .any(|r| r.remote_id.as_deref() == Some("unsaved-public"))
+                );
+                assert!(
+                    !v.store.load().unwrap().rooms[0]
+                        .messages
+                        .iter()
+                        .any(|r| r.remote_id.as_deref() == Some("unsaved-public"))
+                );
+            });
             // Store failure must neither consume nor mutate a notice or row.
             let moved = dir.path().join("moved");
             std::fs::rename(&live, &moved).unwrap();
@@ -682,24 +728,157 @@ mod tests {
             });
             w.render_frame(cx);
             assert_eq!(w.find("group-message-bell").disabled(), Some(true));
+            // Same stock switch as direct notifications, independent opt-in.
+            w.click("app-settings-open", cx);
+            crate::app_settings::click_settings_page(w, "General & Security", cx);
+            let settings = view.read(cx).app_settings_state.clone();
+            settings.update(cx, |state, cx| state.set_query("notifications", w, cx));
+            w.render_frame(cx);
+            assert!(!view.read(cx).data.local_settings.dot_group_notifications);
+            assert!(view.read(cx).group_notice_preference.is_none());
+            let old_scope = view.read(cx).app_settings_scope_pin(cx);
+            let old_nonce = view.read(cx).group_notice_toggle_nonce;
+            let before = std::fs::read(&path).unwrap();
+            w.click("app-settings-back", cx);
+            w.click("app-settings-open", cx);
+            crate::app_settings::click_settings_page(w, "General & Security", cx);
+            let settings = view.read(cx).app_settings_state.clone();
+            settings.update(cx, |state, cx| state.set_query("notifications", w, cx));
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                v.set_dot_group_notifications(true, &old_scope, false, old_nonce, cx);
+                assert!(!v.data.local_settings.dot_group_notifications);
+                assert!(v.group_notice_preference.is_none());
+                assert_eq!(v.group_notice_toggle_nonce, old_nonce);
+            });
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            w.within("settings-group-notifications").click("check", cx);
+            assert!(
+                view.read(cx)
+                    .store
+                    .load()
+                    .unwrap()
+                    .local_settings
+                    .dot_group_notifications
+            );
+            assert!(!view.read(cx).data.local_settings.dot_live_notifications);
+            // Existing selected route is unchanged; preference never creates a watcher.
+            view.update(cx, |v, cx| {
+                assert!(v.group_notice_preference.is_some());
+                assert!(v.group_watch.is_none() && v.dot_watch.is_none() && v.dot_live.is_none());
+                assert!(v.busy.is_empty() && v.group_observation_leases.is_empty());
+                // Install only a future-due inert watch for an exact captured generation.
+                v.set_group_watch(Some((group, u64::MAX, 0, watch)));
+                cx.notify();
+            });
+            let old = view
+                .read(cx)
+                .capture_group_global_notice(group, watch)
+                .unwrap();
+            w.within("settings-dot-notifications").click("check", cx);
+            assert!(view.read(cx).data.local_settings.dot_live_notifications);
+            let stale_toggle_scope = view.read(cx).app_settings_scope_pin(cx);
+            let stale_toggle_nonce = view.read(cx).group_notice_toggle_nonce;
+            // Failed save must leave persistent preference and exact captured pin alone.
+            let moved = dir.path().join("moved-setting");
+            std::fs::rename(&live, &moved).unwrap();
+            std::fs::create_dir(&live).unwrap();
+            w.within("settings-group-notifications").click("check", cx);
+            assert!(view.read(cx).data.local_settings.dot_group_notifications);
+            assert!(view.read(cx).group_notice_preference.is_some());
+            assert_eq!(view.read(cx).group_notice_toggle_nonce, stale_toggle_nonce);
+            std::fs::remove_dir(&live).unwrap();
+            std::fs::rename(&moved, &live).unwrap();
+            w.within("settings-group-notifications").click("check", cx);
+            assert!(
+                !view
+                    .read(cx)
+                    .store
+                    .load()
+                    .unwrap()
+                    .local_settings
+                    .dot_group_notifications
+            );
+            assert!(view.read(cx).group_notice_preference.is_none());
+            assert!(
+                view.read(cx)
+                    .capture_group_global_notice(group, watch)
+                    .is_none()
+            );
+            w.within("settings-group-notifications").click("check", cx);
+            assert!(
+                view.read(cx)
+                    .store
+                    .load()
+                    .unwrap()
+                    .local_settings
+                    .dot_group_notifications
+            );
+            view.update(cx, |v, cx| {
+                let committed = std::fs::read(&path).unwrap();
+                v.set_dot_group_notifications(
+                    false,
+                    &stale_toggle_scope,
+                    true,
+                    stale_toggle_nonce,
+                    cx,
+                );
+                assert!(v.data.local_settings.dot_group_notifications);
+                assert_ne!(v.group_notice_toggle_nonce, stale_toggle_nonce);
+                assert_eq!(std::fs::read(&path).unwrap(), committed);
+                // This focused synthetic scan cannot request a desktop notice;
+                // as in core ABA tests, the old captured pin is never current.
+                synthetic_poll_with_options(
+                    v,
+                    group,
+                    member,
+                    watch,
+                    Some("old-pref-scan"),
+                    cx,
+                    PollOptions {
+                        global: Some(&old),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(v.group_notice_preference.is_some());
+                assert!(v.capture_group_global_notice(group, watch).is_some());
+                assert_eq!(v.group_bell_watch(), Some((group, watch)));
+                v.set_group_watch(None);
+                cx.notify();
+            });
+            w.within("settings-group-notifications").click("check", cx);
+            assert!(!view.read(cx).data.local_settings.dot_group_notifications);
+            assert!(view.read(cx).data.local_settings.dot_live_notifications);
+            w.within("settings-dot-notifications").click("check", cx);
+            assert!(!view.read(cx).data.local_settings.dot_live_notifications);
         })
         .unwrap();
     }
     #[::core::prelude::v1::test]
     fn group_notice_backend_generic_only_and_focused_silent() {
         let mut cx = gpui::TestAppContext::single();
+        let mut gate = conclave::local_settings::LiveNoticeGate::default();
         cx.update(|app| {
             app.set_app_identity(super::super::live_notices::APP_ID, "Conclave");
-            emit_group_notice(app.active_window().is_none(), app);
+            // Both eligible categories produce a single generic notice; a
+            // succeeding global is coalesced and never retried.
+            request_group_notice(&mut gate, true, true, app.active_window().is_none(), app);
+            request_group_notice(&mut gate, true, false, app.active_window().is_none(), app);
+            // A preceding direct one-shot rewrites the same shared cooldown.
+            gate.record_explicit(std::time::Instant::now());
+            request_group_notice(&mut gate, true, false, app.active_window().is_none(), app);
+            // Explicit group Bell bypasses the global cooldown as before.
+            request_group_notice(&mut gate, false, true, app.active_window().is_none(), app);
         });
         cx.add_empty_window().update(|window, app| {
             window.activate_window();
             assert!(app.active_window().is_some());
-            emit_group_notice(app.active_window().is_none(), app);
+            request_group_notice(&mut gate, true, true, app.active_window().is_none(), app);
         });
         assert_eq!(
             cx.shown_system_notifications(),
-            vec![group_desktop_notice()]
+            vec![group_desktop_notice(), group_desktop_notice()]
         );
         let notice = group_desktop_notice();
         assert_eq!(
