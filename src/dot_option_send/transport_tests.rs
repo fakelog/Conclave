@@ -137,6 +137,7 @@ struct Step {
     body: Option<Value>,
     response: Vec<u8>,
     status: &'static str,
+    extra_headers: &'static str,
     before_response: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Step {
@@ -147,6 +148,7 @@ impl Step {
             body: None,
             response: serde_json::to_vec(&response).unwrap(),
             status: "200 OK",
+            extra_headers: "",
             before_response: None,
         }
     }
@@ -157,11 +159,18 @@ impl Step {
             body: Some(wire_body(id)),
             response: serde_json::to_vec(&response).unwrap(),
             status: "200 OK",
+            extra_headers: "",
             before_response: None,
         }
     }
     fn raw(mut self, raw: impl Into<Vec<u8>>) -> Self {
         self.response = raw.into();
+        self
+    }
+    fn challenge(mut self) -> Self {
+        self.status = "403 Forbidden";
+        self.extra_headers = "cf-mitigated: challenge\r\n";
+        self.response = b"synthetic challenge body not retained".to_vec();
         self
     }
 }
@@ -257,7 +266,7 @@ fn server(steps: Vec<Step>) -> (url::Url, thread::JoinHandle<()>) {
             if let Some(hook) = step.before_response {
                 hook();
             }
-            write!(stream,"HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",step.status,step.response.len()).unwrap();
+            write!(stream,"HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",step.status,step.response.len(),step.extra_headers).unwrap();
             stream.write_all(&step.response).unwrap();
         }
         thread::sleep(Duration::from_millis(50));
@@ -277,6 +286,193 @@ fn run(
     let result = admission.send_for_desktop_fixture(Some(root), cancel);
     worker.join().unwrap();
     result
+}
+
+fn challenge_schedules(f: &mut Fixture) -> (Id, Id) {
+    let account = f.state.account(f.account).unwrap().clone();
+    let mut other = Account::new("Other", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    other.remote_profile = Some("independent-profile".into());
+    other.remote_room = Some("independent-room".into());
+    f.state.add_account(other.clone()).unwrap();
+    let first = f
+        .state
+        .add_schedule(
+            crate::schedule::Schedule::new(account, "future", "future text", 0, 1, Some(10))
+                .unwrap(),
+        )
+        .unwrap();
+    let unrelated = f
+        .state
+        .add_schedule(
+            crate::schedule::Schedule::new(other, "outside", "other text", 0, 1, Some(10)).unwrap(),
+        )
+        .unwrap();
+    f.store.save(&f.state).unwrap();
+    (first, unrelated)
+}
+
+#[test]
+fn exact_option_challenge_at_read_or_post_is_durable_unknown_and_local_pause() {
+    for at_post in [false, true] {
+        let mut f = Fixture::new();
+        let (sid, other) = challenge_schedules(&mut f);
+        let before = f.state.messages(f.account).to_vec();
+        let a = f.admit();
+        let id = a.request_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let steps = if at_post {
+            let mut steps = preflight();
+            steps.push(Step::post(id, ack(id)).challenge());
+            steps
+        } else {
+            vec![Step::get(GET_PROFILE, profile()).challenge()]
+        };
+        let completion = run(a, steps, cancel.clone());
+        assert_eq!(
+            completion.current_dot_challenge_account(&f.state, &f.credentials, Some(&cancel)),
+            Some(f.account)
+        );
+        let report = f
+            .store
+            .finish_option_transport(&mut f.state, &f.credentials, completion, Some(&cancel))
+            .unwrap();
+        assert_eq!(report.completion.state, OptionSendState::Unknown);
+        assert!(!report.receipt_observed());
+        assert_eq!(report.challenge_account(), Some(f.account));
+        assert_eq!(f.state.messages(f.account), before);
+        assert!(
+            f.state
+                .schedules
+                .iter()
+                .find(|s| s.id == sid)
+                .unwrap()
+                .next_at_ms
+                .is_none()
+        );
+        assert!(
+            f.state
+                .schedules
+                .iter()
+                .find(|s| s.id == other)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+        assert_eq!(
+            f.state.option_send_journal.state_for_request(id),
+            Some(OptionSendState::Unknown)
+        );
+        let raw = std::fs::read(&f.path).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("synthetic challenge body"));
+        let durable: Snapshot = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(durable.schedules, f.state.schedules);
+        assert_eq!(durable.messages(f.account), before);
+        assert!(OptionSendReview::prepare(&f.state, &f.credentials, f.account, f.row, 1).is_err());
+    }
+}
+
+#[test]
+fn option_challenge_stale_scope_generic_403_or_cancelled_post_guard_never_pauses() {
+    for mode in 0..5 {
+        let mut f = Fixture::new();
+        let (sid, _) = challenge_schedules(&mut f);
+        let a = f.admit();
+        let id = a.request_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(AtomicBool::new(false));
+        let mut step = Step::get(GET_PROFILE, profile()).challenge();
+        if mode == 0 {
+            step.extra_headers = "";
+        } else if mode == 1 {
+            let stop = cancel.clone();
+            step.before_response = Some(Box::new(move || stop.store(true, Ordering::Release)));
+        }
+        let completion = run(a, vec![step], cancel.clone());
+        if mode == 2 {
+            f.credentials
+                .set(f.account, "new-generation".into())
+                .unwrap();
+        }
+        if mode == 3 {
+            cancel.store(true, Ordering::Release);
+        }
+        let live = if mode == 4 {
+            Some(&replacement)
+        } else {
+            Some(&cancel)
+        };
+        assert_eq!(
+            completion.current_dot_challenge_account(&f.state, &f.credentials, live),
+            None
+        );
+        let report = f
+            .store
+            .finish_option_transport(&mut f.state, &f.credentials, completion, live)
+            .unwrap();
+        assert_eq!(report.challenge_account(), None);
+        assert!(!report.receipt_observed());
+        assert_eq!(
+            f.state.option_send_journal.state_for_request(id),
+            Some(OptionSendState::Unknown)
+        );
+        assert!(
+            f.state
+                .schedules
+                .iter()
+                .find(|s| s.id == sid)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn option_challenge_ephemeral_current_proof_not_false_durable_pause_on_stale_prior() {
+    let mut f = Fixture::new();
+    let (sid, _) = challenge_schedules(&mut f);
+    let a = f.admit();
+    let id = a.request_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let completion = run(
+        a,
+        vec![Step::get(GET_PROFILE, profile()).challenge()],
+        cancel.clone(),
+    );
+    let mut newer = f.state.clone();
+    newer
+        .accounts
+        .iter_mut()
+        .find(|a| a.id != f.account)
+        .unwrap()
+        .name = "newer".into();
+    f.store.save(&newer).unwrap();
+    let before = std::fs::read(&f.path).unwrap();
+    // Actual transport completed only after its durable guard; the same
+    // UI scope may stop auto work now, but stale full prior cannot commit.
+    assert_eq!(
+        completion.current_dot_challenge_account(&f.state, &f.credentials, Some(&cancel)),
+        Some(f.account)
+    );
+    assert!(
+        f.store
+            .finish_option_transport(&mut f.state, &f.credentials, completion, Some(&cancel))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&f.path).unwrap(), before);
+    assert_eq!(
+        newer.option_send_journal.state_for_request(id),
+        Some(OptionSendState::Claimed)
+    );
+    assert!(
+        newer
+            .schedules
+            .iter()
+            .find(|s| s.id == sid)
+            .unwrap()
+            .next_at_ms
+            .is_some()
+    );
 }
 
 #[test]
