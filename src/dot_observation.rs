@@ -130,6 +130,9 @@ pub struct DotObservationMetadata {
     /// prior observations; explicit Cleared hides the old passive card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elicitation: Option<crate::dot_elicitation::PassiveElicitation>,
+    /// Narrow observed native option labels; no interactive capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_picker: Option<crate::dot_option_picker::PassiveOptionPicker>,
     /// Verified message relationship; unobserved target IDs stay hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<crate::dot_reply::ReplyObservation>,
@@ -146,6 +149,10 @@ pub struct DotObservationMetadata {
     /// attachment-only placeholder is not a provider caption edit.
     #[serde(skip)]
     pub(crate) attachment_caption_omitted: bool,
+    /// Transient normalization evidence: this row has only synthesized
+    /// option-picker display text, not a real assistant caption or reply.
+    #[serde(skip)]
+    pub(crate) option_picker_only: bool,
 }
 fn safe_token(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -161,9 +168,11 @@ impl DotObservationMetadata {
             || (!self.turn_metadata_observed
                 && self.unsupported_widget_entries.is_none()
                 && self.elicitation.is_none()
+                && self.option_picker.is_none()
                 && self.reply.is_none()
                 && self.updated_at_ns.is_none()
                 && self.verified_created_at.is_none())
+            || (self.option_picker_only && self.option_picker.is_none())
             || self.updated_at_ns == Some(0)
             || self
                 .verified_created_at
@@ -174,6 +183,15 @@ impl DotObservationMetadata {
                 .elicitation
                 .as_ref()
                 .is_some_and(|e| e.validate().is_err())
+            || self.option_picker.as_ref().is_some_and(|picker| {
+                picker.validate().is_err()
+                    || self.verified_created_at.is_none()
+                    || (self.has_active_elicitation()
+                        && !matches!(
+                            picker,
+                            crate::dot_option_picker::PassiveOptionPicker::Cleared
+                        ))
+            })
             || self
                 .turn_trigger
                 .as_deref()
@@ -193,6 +211,26 @@ impl DotObservationMetadata {
             return Err(Error::Protocol);
         }
         Ok(())
+    }
+    fn has_active_elicitation(&self) -> bool {
+        self.elicitation.as_ref().is_some_and(|card| {
+            !matches!(card, crate::dot_elicitation::PassiveElicitation::Cleared)
+        })
+    }
+    /// Set only by a verified assistant-row normalizer. An elicitation
+    /// supersedes the option picker; retain no choice text in this case.
+    pub(crate) fn observe_option_picker(
+        &mut self,
+        observed: Option<crate::dot_option_picker::PassiveOptionPicker>,
+    ) -> Result<()> {
+        self.option_picker = observed;
+        self.suppress_option_picker_for_elicitation();
+        self.validate()
+    }
+    fn suppress_option_picker_for_elicitation(&mut self) {
+        if self.has_active_elicitation() && self.option_picker.is_some() {
+            self.option_picker = Some(crate::dot_option_picker::PassiveOptionPicker::Cleared);
+        }
     }
     /// Plain local labels only. Turn fields do not establish ACK, causality,
     /// finality, successful tool use, or any interactive capability.
@@ -234,6 +272,7 @@ impl DotObservationMetadata {
     pub(crate) fn merged_with(&self, observed: &Self) -> Self {
         let mut next = self.clone();
         next.attachment_caption_omitted = false;
+        next.option_picker_only = false;
         if observed.turn_metadata_observed {
             next.turn_metadata_observed = true;
             next.turn_trigger = observed.turn_trigger.clone();
@@ -248,6 +287,15 @@ impl DotObservationMetadata {
         if observed.elicitation.is_some() {
             next.elicitation = observed.elicitation.clone();
         }
+        next.option_picker = crate::dot_option_picker::merge(
+            self.option_picker.as_ref(),
+            observed.option_picker.as_ref(),
+            self.updated_at_ns,
+            observed.updated_at_ns,
+        );
+        // Suppress the old picker even when the new elicitation omitted
+        // that field. Clearing the elicitation later cannot revive labels.
+        next.suppress_option_picker_for_elicitation();
         if observed.reply.is_some() {
             next.reply = observed.reply.clone();
         }
@@ -331,10 +379,12 @@ pub(crate) fn parse(
         unsupported_widget_entries: widgets,
         non_file_attachments: None,
         elicitation,
+        option_picker: None,
         reply,
         updated_at_ns,
         verified_created_at: None,
         attachment_caption_omitted: false,
+        option_picker_only: false,
     };
     hint.validate()?;
     Ok(Some(hint))

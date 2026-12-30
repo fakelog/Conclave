@@ -629,6 +629,12 @@ fn normalize_message_with_role(
         return None;
     }
     let id = message_id(v)?;
+    // One native creation-date parse serves both existing verified date
+    // retention and the stricter option-picker attribution below.
+    let native_created =
+        string(v, &["/created_at"]).and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
+    let native_created_ns =
+        native_created.and_then(|t| u64::try_from(t.unix_timestamp_nanos()).ok());
     let (attachments, widget_entries, non_file_attachments) = attachments(v).ok()?;
     let has_non_file = non_file_attachments.is_some();
     let has_attachment = !attachments.is_empty() || has_non_file;
@@ -645,6 +651,22 @@ fn normalize_message_with_role(
         .as_ref()
         .is_some_and(|e| !matches!(e, crate::dot_elicitation::PassiveElicitation::Cleared));
     let raw_text = string(v, &["/content/text", "/text"]);
+    // Native option metadata is not a widget or a response. Unlike legacy
+    // inferred roles, require the exact proved assistant, actual native
+    // string ID, verified room scope and a usable explicit creation date.
+    // Malformed text entries cannot create a metadata-only placeholder.
+    let option_picker = if verified_role == Some(Role::Assistant)
+        && v.get("id").and_then(Value::as_str) == Some(id.as_str())
+        && valid_id(room)
+        && native_created_ns.is_some_and(|ns| ns >= 1_000_000)
+        && ["/content/text", "/text"].iter().all(|field| {
+            v.pointer(field)
+                .is_none_or(|v| v.is_null() || v.is_string())
+        }) {
+        crate::dot_option_picker::parse(v)
+    } else {
+        None
+    };
     // A missing/null caption in a sparse attachment observation is not an
     // explicit provider edit to empty text. Keep that distinction before
     // introducing the local media-only display placeholder.
@@ -664,10 +686,12 @@ fn normalize_message_with_role(
             && !has_attachment
             && !card_only
             && elicitation.is_none()
-            && reply.is_none())
+            && reply.is_none()
+            && option_picker.is_none())
     {
         return None;
     }
+    let mut option_picker_only = false;
     let text = if text.trim().is_empty() {
         if !attachments.is_empty() {
             "[Attachment only]"
@@ -677,6 +701,17 @@ fn normalize_message_with_role(
             crate::dot_observation::NON_FILE_ATTACHMENT_NOTICE
         } else if elicitation.is_some() {
             "[Interactive request no longer observed]"
+        } else if let Some(picker) = &option_picker {
+            // Whitespace/empty or omitted caption with only a picker is
+            // metadata evidence, not a body edit or a delivered reply.
+            // Record provenance here, never infer it from the literal text.
+            option_picker_only = true;
+            match picker {
+                crate::dot_option_picker::PassiveOptionPicker::Cleared => {
+                    crate::dot_option_picker::OPTION_PICKER_CLEARED_NOTICE
+                }
+                _ => crate::dot_option_picker::OPTION_PICKER_NOTICE,
+            }
         } else {
             "[Reply relation observed]"
         }
@@ -715,16 +750,23 @@ fn normalize_message_with_role(
         // attachment category.
         msg.dot_observation.as_mut()?.attachment_caption_omitted = true;
     }
-    let native_created =
-        string(v, &["/created_at"]).and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
     msg.created_at_ms = native_created
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
         .unwrap_or(0);
     if verified_role.is_some()
         && msg.created_at_ms != 0
-        && let Some(ns) = native_created.and_then(|t| u64::try_from(t.unix_timestamp_nanos()).ok())
+        && let Some(ns) = native_created_ns
     {
         crate::dot_observation::record_verified_created_at(&mut msg, room, ns).ok()?;
+    }
+    if option_picker.is_some() {
+        // Only a correctly bound, recorded native creation witness may
+        // accompany a passive picker state, including cleared/unsupported.
+        crate::dot_observation::verified_created_at_ns(&msg, room)?;
+        let observation = msg.dot_observation.as_mut()?;
+        observation.observe_option_picker(option_picker).ok()?;
+        observation.option_picker_only = option_picker_only;
+        observation.validate().ok()?;
     }
     Some(msg)
 }
@@ -5362,6 +5404,10 @@ impl Snapshot {
                 row.dot_observation.as_mut().is_some_and(|observation| {
                     std::mem::take(&mut observation.attachment_caption_omitted)
                 });
+            let option_picker_only = row
+                .dot_observation
+                .as_mut()
+                .is_some_and(|observation| std::mem::take(&mut observation.option_picker_only));
             let remote = row.remote_id.as_ref().ok_or(Error::Protocol)?;
             if next.dot_message_deleted_at(id, remote).is_some() {
                 continue;
@@ -5404,6 +5450,14 @@ impl Snapshot {
                     // Provider creation date is distinct from edit time.
                     // Contradictory verified dates cannot establish chronology.
                     return Err(Error::Conflict);
+                }
+                // A metadata-only picker can update an already verified
+                // exact source row, never establish missing historical
+                // chronology, body, or a new reply from its placeholder.
+                if option_picker_only
+                    && (previous_creation.is_none() || incoming_creation != previous_creation)
+                {
+                    continue;
                 }
                 // Explicit native edit revision is independent of arrival
                 // order. Ignore the entire strictly older row, including
@@ -5456,6 +5510,7 @@ impl Snapshot {
                     && prev.role == Role::Assistant
                     && !reply_only
                     && !attachment_caption_omitted
+                    && !option_picker_only
                     && (!card_placeholder
                         || matches!(
                             prev.text.as_str(),
@@ -5497,6 +5552,11 @@ impl Snapshot {
                         )
                     })
                 {
+                    continue;
+                }
+                // No synthetic picker-only carrier is a transcript row or
+                // a candidate for any direct/group reply evidence.
+                if option_picker_only {
                     continue;
                 }
                 next.append(id, row)?;

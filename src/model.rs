@@ -1532,12 +1532,20 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                     || m.role == Role::System
                     || m.dot_attachments.iter().any(|a| a.validate().is_err())))
             || m.dot_observation.as_ref().is_some_and(|meta| {
-                meta.validate().is_err()
+                // Transient picker-only wires are consumed before canonical
+                // merge. A direct append/save must not erase that provenance
+                // through serde(skip) and accidentally persist fake text.
+                meta.option_picker_only
+                    || meta.validate().is_err()
                     || meta
                         .verified_created_at
                         .as_ref()
                         .is_some_and(|d| !d.matches_display_date(m))
                     || (meta.elicitation.is_some() && m.role != Role::Assistant)
+                    || (meta.option_picker.is_some()
+                        && (m.role != Role::Assistant
+                            || m.member.is_some()
+                            || !crate::dot_observation::has_verified_created_at(m)))
                     || m.role == Role::System
                     || m.delivery != Delivery::Accepted
                     || m.remote_id

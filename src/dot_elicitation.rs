@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 const MAX_PROMPT: usize = 1024;
-const MAX_LABEL: usize = 128;
-const MAX_CHOICES: usize = 8;
+pub(crate) const MAX_LABEL: usize = 128;
+pub(crate) const MAX_CHOICES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,7 +162,7 @@ fn optional_text(value: Option<&Value>) -> Option<()> {
         Some(v) => v.as_str().filter(|s| s.len() <= MAX_PROMPT).map(|_| ()),
     }
 }
-fn labels_safe(options: &[String]) -> bool {
+pub(crate) fn labels_safe(options: &[String]) -> bool {
     !options.is_empty()
         && options.len() <= MAX_CHOICES
         && options.iter().all(|s| literal(s, MAX_LABEL))

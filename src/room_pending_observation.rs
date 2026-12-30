@@ -113,7 +113,13 @@ struct Evidence {
 }
 impl Evidence {
     fn from_message(m: &Message) -> Result<Option<Self>> {
-        if m.role != Role::Assistant || m.delivery != Delivery::Accepted || m.member.is_some() {
+        if m.role != Role::Assistant
+            || m.delivery != Delivery::Accepted
+            || m.member.is_some()
+            || m.dot_observation
+                .as_ref()
+                .is_some_and(|o| o.option_picker_only)
+        {
             return Ok(None);
         }
         let id = m
