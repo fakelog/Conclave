@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 pub const MAX_OPTION_ATTEMPTS: usize = 4096;
 pub const MAX_OPTION_JOURNAL_BYTES: usize = 2 * 1024 * 1024;
 
+mod cards;
+pub use cards::{DirectOptionCards, OptionSendCardState, direct_option_cards};
+
 fn hash<T: Serialize>(value: &T) -> Result<String> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Local)?;
     Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
@@ -92,12 +95,7 @@ fn choice<'a>(
         .iter()
         .find(|m| m.id == row)
         .ok_or(Error::NotFound)?;
-    if !option_inspect_candidate(account, message)
-        || message
-            .dot_observation
-            .as_ref()
-            .is_none_or(|o| o.unsupported_widget_entries.is_some_and(|count| count != 0))
-    {
+    if !cards::candidate(account, message) {
         return Err(Error::Conflict);
     }
     let literal = labels
