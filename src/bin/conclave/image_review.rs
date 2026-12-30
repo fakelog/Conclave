@@ -388,6 +388,111 @@ impl View {
         })
     }
 
+    /// Complete the original image worker. A current reported challenge
+    /// atomically retires its exact Sending claim to Unknown and pauses future
+    /// schedules. A failed exact save cannot fall through to a legacy save.
+    pub(super) fn finish_dot_image_worker(
+        &mut self,
+        pin: &conclave::active_route::WorkerRoutePin,
+        expected: &Message,
+        result: conclave::Result<SendOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = pin.account().id;
+        let lease = self.busy.get(&id).cloned();
+        if !pin.owns_lease(lease.as_ref()) {
+            return;
+        }
+        let exact = expected.delivery == Delivery::Sending
+            && expected.role == Role::User
+            && expected.remote_id.is_none()
+            && expected.image.as_ref().is_some_and(|receipt| {
+                expected
+                    .dot_image_approval
+                    .as_ref()
+                    .is_some_and(|approval| {
+                        approval
+                            .matches(pin.account(), &expected.text, receipt)
+                            .unwrap_or(false)
+                    })
+            })
+            && self
+                .data
+                .conversations
+                .get(&id)
+                .is_some_and(|conversation| {
+                    conversation.account == id
+                        && conversation
+                            .messages
+                            .iter()
+                            .filter(|row| row.id == expected.id)
+                            .eq(std::iter::once(expected))
+                });
+        let challenged = exact
+            && result.as_ref().err().is_some_and(|error| {
+                self.dot_challenge_holds.observe_worker(
+                    &self.data,
+                    &self.credentials,
+                    pin,
+                    lease.as_ref(),
+                    error,
+                )
+            });
+        if challenged {
+            self.stop_challenged_observations(id, lease.as_ref());
+            self.schedule_row_action_generation = Id::new_v4();
+            self.invalidate_paused_schedule_run_review();
+            match self.store.finish_dot_image_challenge(
+                &mut self.data,
+                &self.credentials,
+                pin,
+                lease.as_ref(),
+                expected,
+                &result,
+            ) {
+                Ok(_) => {
+                    self.dot_challenge_holds.schedule_pause_committed(id);
+                    // The same callback owns the lease throughout this
+                    // synchronous durable transaction.
+                    let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+                    self.status = "Dot challenge reported. Image delivery unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into();
+                }
+                Err(_) => {
+                    // Retain the original Sending claim and lease. Never
+                    // overwrite the actual prior with a legacy receipt save.
+                    self.status = "Dot challenge reported. Image delivery unconfirmed; schedule pause not saved. Automatically scheduled work is blocked this session. Pause all affected enabled schedules before closing or restarting. No retry.".into();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let Some(current) = pin.retire_callback(&self.data, &self.credentials, &mut self.busy)
+        else {
+            return;
+        };
+        let result =
+            self.store
+                .finish_dot_image_message(&mut self.data, id, expected, current.and(result));
+        let unknown = self
+            .data
+            .messages(id)
+            .iter()
+            .any(|m| m.id == expected.id && m.delivery == Delivery::Unknown);
+        self.status = match result {
+            Ok(SendOutcome::Accepted { remote_id: Some(_) }) => {
+                "Dot accepted image message. Refresh history for replies.".into()
+            }
+            Ok(_) => "Image delivery unconfirmed. No retry.".into(),
+            Err(e) if unknown => format!(
+                "Image delivery unconfirmed: {e}. No retry; a registered orphan may remain."
+            ),
+            Err(e) => {
+                format!("Final image receipt could not be saved: {e}. Do not resend automatically.")
+            }
+        };
+        cx.notify();
+    }
+
     pub(super) fn image_review_window_clear(w: &mut Window, cx: &mut App) -> bool {
         !w.has_active_dialog(cx) && !w.has_active_sheet(cx) && !w.has_active_prompt()
     }

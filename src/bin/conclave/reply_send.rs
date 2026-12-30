@@ -196,6 +196,18 @@ impl View {
         if text.trim().is_empty() {
             return;
         }
+        // This witness is captured before the durable claim and its
+        // cancellation Arc is the actual transport/UI lease below.
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
+            self.status = "Exact reply route changed. Review again; nothing sent.".into();
+            cx.notify();
+            return;
+        };
         let Some(draft) = self.dot_reply_draft.take() else {
             return;
         };
@@ -221,9 +233,9 @@ impl View {
         self.composer
             .update(cx, |input, cx| input.set_value("", w, cx));
         self.stop_dot_watch();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = pin.cancellation();
         let worker_flag = flag.clone();
-        self.busy.insert(id, flag.clone());
+        self.busy.insert(id, flag);
         self.status = "Verifying exact room and live reply target before one message POST…".into();
         cx.notify();
         let task = cx
@@ -232,32 +244,60 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let completion = task.await;
             let _ = weak.update(cx, |this, cx| {
-                if !this
-                    .busy
-                    .get(&id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &flag))
-                {
-                    return;
-                }
-                this.busy.remove(&id);
-                this.status = match this.store.finish_dot_reply(
-                    &mut this.data,
-                    &this.credentials,
-                    completion,
-                ) {
-                    Ok(Delivery::Accepted) => {
-                        "Provider accepted exact referenced reply. Refresh history for responses."
-                            .into()
-                    }
-                    Ok(_) => {
-                        "Reply delivery unconfirmed. No retry or ordinary-text fallback.".into()
-                    }
-                    Err(e) => format!("Reply receipt could not be finalized: {e}. Do not resend."),
-                };
-                cx.notify();
+                this.finish_dot_reply_worker(&pin, completion, cx);
             });
         })
         .detach();
+    }
+    /// The typed completion proves the exact local reply journal and actual
+    /// provider error. Pair it with the original transport lease; never
+    /// recapture a route after the response.
+    pub(super) fn finish_dot_reply_worker(
+        &mut self,
+        pin: &conclave::active_route::WorkerRoutePin,
+        completion: conclave::dot_reply_send::ReplyCompletion,
+        cx: &mut Context<Self>,
+    ) {
+        let id = pin.account().id;
+        let lease = self.busy.get(&id).cloned();
+        if !pin.owns_lease(lease.as_ref()) {
+            return;
+        }
+        let challenged = completion.current_dot_challenge_account(&self.data, &self.credentials)
+            == Some(id)
+            && pin
+                .require_current_callback(&self.data, &self.credentials, lease.as_ref())
+                .is_ok()
+            && self.record_dot_challenge(pin, lease.as_ref(), &Error::DotChallenge);
+        if challenged && self.dot_challenge_holds.schedule_pause_pending(id) {
+            // Do not use the legacy receipt save after an unsuccessful
+            // exact-prior pause. Retain the owned Sending claim and lease.
+            self.status="Dot challenge reported. Reply delivery unconfirmed; schedule pause not saved. Automatically scheduled work is blocked this session. Pause all affected enabled schedules before closing or restarting. No retry or ordinary-text fallback.".into();
+            cx.notify();
+            return;
+        }
+        // Existing exact typed finalizer remains the sole receipt authority,
+        // including its preexisting accepted ACK rules after cancellation.
+        self.busy.remove(&id);
+        let result = self
+            .store
+            .finish_dot_reply(&mut self.data, &self.credentials, completion);
+        self.status = if challenged {
+            match result {
+                Ok(Delivery::Unknown)=>"Dot challenge reported. Reply delivery unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry or ordinary-text fallback.".into(),
+                _=>"Dot challenge reported; automatic observation and schedules paused, but the exact reply receipt could not be saved. Do not resend. Complete official-site verification if requested.".into(),
+            }
+        } else {
+            match result {
+                Ok(Delivery::Accepted) => {
+                    "Provider accepted exact referenced reply. Refresh history for responses."
+                        .into()
+                }
+                Ok(_) => "Reply delivery unconfirmed. No retry or ordinary-text fallback.".into(),
+                Err(e) => format!("Reply receipt could not be finalized: {e}. Do not resend."),
+            }
+        };
+        cx.notify();
     }
     pub(super) fn reply_intent_pending(&self) -> bool {
         self.dot_reply_draft.is_some() || self.dot_reply_blocked

@@ -7429,16 +7429,7 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let (pin, res) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
-                let result=this.store.finish_dot_image_message(&mut this.data,id,&expected,current.and(res));
-                this.status=match result {
-                    Ok(SendOutcome::Accepted{remote_id:Some(_)})=>"Dot accepted image message. Refresh history for replies.".into(),
-                    Ok(_)=>"Image delivery unconfirmed. No retry.".into(),
-                    Err(e) if this.data.messages(id).iter().any(|m|m.id==mid&&m.delivery==Delivery::Unknown)=>
-                        format!("Image delivery unconfirmed: {e}. No retry; a registered orphan may remain."),
-                    Err(e)=>format!("Final image receipt could not be saved: {e}. Do not resend automatically."),
-                };
-                cx.notify();
+                this.finish_dot_image_worker(&pin, &expected, res, cx);
             });
         })
         .detach();
