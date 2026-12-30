@@ -20,6 +20,7 @@ use std::{cell::Cell, path::PathBuf, rc::Rc};
 enum Mode {
     Single,
     Range,
+    ReferencedPair,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct FilterPin {
@@ -65,6 +66,9 @@ pub(super) struct SelectedExportDialog {
     first: Entity<BoundaryState>,
     last: Entity<BoundaryState>,
     boundaries: (Option<Id>, Option<Id>),
+    // Captured only from the verified direct edge of the pinned origin.
+    // Never inferred from the adjacent row or from a changed Single picker.
+    referenced_user: Option<Id>,
     revisions: BTreeMap<Id, [u8; 32]>,
     path: Entity<InputState>,
     path_value: String,
@@ -80,6 +84,13 @@ impl SelectedExportDialog {
     fn range_allowed(&self) -> bool {
         !self.filter.as_ref().is_some_and(|f| f.matches_only)
     }
+    fn pair_choice(&self) -> Option<Id> {
+        if !self.range_allowed() || self.single_choice != Some(self.pin.message_id()) {
+            return None;
+        }
+        self.referenced_user
+            .filter(|id| *id != self.pin.message_id())
+    }
     fn chosen(&self) -> Option<ExportSelection> {
         match self.mode {
             Mode::Single => {
@@ -94,6 +105,9 @@ impl SelectedExportDialog {
                 last: self.boundaries.1?,
             }),
             Mode::Range => None,
+            Mode::ReferencedPair => Some(ExportSelection::Messages {
+                ids: vec![self.pair_choice()?, self.pin.message_id()],
+            }),
         }
     }
     fn controls_match(&self, cx: &App) -> bool {
@@ -176,41 +190,64 @@ impl View {
             query: self.direct_search_query.read(cx).value().to_string(),
         })
     }
+    // The caller has already checked the pinned origin's exact visible row.
+    // Other candidates must still match the revisions from dialog opening.
+    fn selected_export_candidate_current(&self, d: &SelectedExportDialog, id: Id) -> bool {
+        if id == d.pin.message_id() {
+            return true;
+        }
+        let mut rows = self
+            .data
+            .messages(d.pin.account_id())
+            .iter()
+            .filter(|m| m.id == id);
+        let Some(row) = rows.next() else {
+            return false;
+        };
+        rows.next().is_none()
+            && direct_copy::revision(row).as_ref() == d.revisions.get(&id)
+            && !conclave::export::is_remote_deleted(
+                &self.data,
+                conclave::export_html::TranscriptTarget::DirectAccount(d.pin.account_id()),
+                row,
+            )
+    }
+
+    fn selected_export_pair_current(&self, d: &SelectedExportDialog) -> bool {
+        // Even unchanged selected row bytes cannot authorize this scope if
+        // a new third row makes the verified direct relation ambiguous.
+        d.pair_choice().is_some_and(|user| {
+            self.selected_export_candidate_current(d, user)
+                && conclave::dot_reply::direct_user_reference(
+                    &self.data,
+                    d.pin.account_id(),
+                    d.pin.message_id(),
+                ) == Some(user)
+        })
+    }
+
     fn selected_export_scope_ok(&self, d: &SelectedExportDialog, cx: &App) -> bool {
         if self.resolve_current_direct_row(&d.pin, cx).is_none()
             || self.selected_export_filter(cx) != d.filter
         {
             return false;
         }
-        // Both the single picker and range boundary labels were prepared
-        // from exact current local rows. A changed candidate cannot reuse
-        // its old presented label (even before the first source review).
-        let candidates = match d.chosen() {
-            Some(ExportSelection::Messages { ids }) if ids.len() == 1 => [Some(ids[0]), None],
-            Some(ExportSelection::Range { first, last }) => [Some(first), Some(last)],
-            _ => return false,
-        };
-        for id in candidates.into_iter().flatten() {
-            // The pinned origin has already passed the same unique-ID,
-            // revision and tombstone checks in resolve_current_direct_row.
-            if id == d.pin.message_id() {
-                continue;
-            }
-            let mut rows = self
-                .data
-                .messages(d.pin.account_id())
-                .iter()
-                .filter(|m| m.id == id);
-            let Some(row) = rows.next() else {
+        if d.mode == Mode::ReferencedPair {
+            if !self.selected_export_pair_current(d) {
                 return false;
+            }
+        } else {
+            // Both single picker and range boundary labels were prepared
+            // from exact current local rows, even before review.
+            let candidates = match d.chosen() {
+                Some(ExportSelection::Messages { ids }) if ids.len() == 1 => [Some(ids[0]), None],
+                Some(ExportSelection::Range { first, last }) => [Some(first), Some(last)],
+                _ => return false,
             };
-            if rows.next().is_some()
-                || direct_copy::revision(row).as_ref() != d.revisions.get(&id)
-                || conclave::export::is_remote_deleted(
-                    &self.data,
-                    conclave::export_html::TranscriptTarget::DirectAccount(d.pin.account_id()),
-                    row,
-                )
+            if !candidates
+                .into_iter()
+                .flatten()
+                .all(|id| self.selected_export_candidate_current(d, id))
             {
                 return false;
             }
@@ -294,6 +331,12 @@ impl View {
                 label: boundary_label(row, account, *ordinal),
             });
         }
+        let referenced_user = if range_allowed {
+            conclave::dot_reply::direct_user_reference(&self.data, id, origin)
+                .filter(|user| *user != origin && revisions.contains_key(user))
+        } else {
+            None
+        };
         let Some(initial) = choices.iter().position(|row| row.id == origin) else {
             self.status = "This message is not eligible for selected export.".into();
             cx.notify();
@@ -410,6 +453,7 @@ impl View {
             first,
             last,
             boundaries: (Some(origin), Some(origin)),
+            referenced_user,
             revisions,
             path,
             path_value: String::new(),
@@ -458,6 +502,23 @@ impl View {
     ) {
         if !self.selected_export_action_ok(handle, generation, cx) {
             return;
+        }
+        let d = self.selected_export_dialog.as_ref().unwrap();
+        if mode == Mode::ReferencedPair {
+            if d.pair_choice().is_none() {
+                return;
+            }
+            if !self.selected_export_pair_current(d) {
+                let d = self.selected_export_dialog.as_mut().unwrap();
+                d.referenced_user = None;
+                d.clear_source(w, cx);
+                d.error = Some(
+                    "Referenced message changed. Select the original message again to review."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
         }
         let d = self.selected_export_dialog.as_mut().unwrap();
         if d.mode != mode && (mode == Mode::Single || d.range_allowed()) {
@@ -767,6 +828,11 @@ impl View {
         let account = self.data.account(d.pin.account_id()).ok();
         let name = account.map_or("Dot", |a| a.name.as_str());
         let muted = cx.theme().muted_foreground;
+        let scope_index = match d.mode {
+            Mode::Single => 0,
+            Mode::Range => 1,
+            Mode::ReferencedPair => 2,
+        };
         let (format_index, destination_label) = match d.format {
             Format::Html => (0, "Destination (new absolute .html path)"),
             Format::Markdown => (1, "Destination (new absolute .md path)"),
@@ -776,19 +842,26 @@ impl View {
             .child(gpui_kit::component::avatar::Avatar::new().name(name.to_owned()).small())
             .child(v_flex().gap_1().min_w_0().child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_owned()))
                 .child(div().text_xs().text_color(muted).child("ChatGPT Dot · selected local messages"))))
-            .child(div().text_xs().text_color(muted).child("Nothing is uploaded or shared remotely. Only the explicitly selected message or complete inclusive range is exported. Use the chat header for an entire transcript."))
+            .child(div().text_xs().text_color(muted).child("Nothing is uploaded or shared remotely. Only the explicitly selected message, range, or verified referenced pair is exported. Use the chat header for an entire transcript."))
             .child(TabBar::new("selected-export-scope").segmented().small()
-                .selected_index(usize::from(d.mode==Mode::Range))
+                .selected_index(scope_index)
                 .child(Tab::new().aria_label("Single message").child(div().id("selected-export-single").child("Single message").test_support()))
                 .child(Tab::new().aria_label("Message range").disabled(!d.range_allowed()).child(div().id("selected-export-range").child("Message range").test_support()))
+                .when(d.range_allowed() && d.referenced_user.is_some(), |bar| bar.child(
+                    Tab::new().aria_label("Include referenced message").disabled(d.pair_choice().is_none())
+                        .child(div().id("selected-export-referenced-pair").child("Referenced pair").test_support())))
                 .on_click(cx.listener(move|v,index:&usize,w,cx|match *index{
                     0=>v.selected_export_mode(handle,generation,Mode::Single,w,cx),
                     1=>v.selected_export_mode(handle,generation,Mode::Range,w,cx),
+                    2=>v.selected_export_mode(handle,generation,Mode::ReferencedPair,w,cx),
                     _=>{}
                 })))
             .when(!d.range_allowed(),|p|p.child(div().text_xs().text_color(muted).child("Matches only: this exact message is fixed. Close this review and show all messages to choose a different message or range.")))
             .when(d.mode==Mode::Single && d.range_allowed(),|p|p.child(Form::new()
                 .child(Field::new().label("Message").required(true).child(Select::new(&d.single).id("selected-export-message").accessibility_label("Message").w_full()))))
+            .when(d.mode==Mode::ReferencedPair, |p| p.child(
+                div().id("selected-export-pair-summary").test_support().text_xs().text_color(muted)
+                    .child("Only this original reply and its directly referenced earlier user message. No intervening messages. Review before including their contents.")))
             .when(d.mode==Mode::Range,|p|p.child(Form::new().columns(2)
                 .child(Field::new().label("From message").required(true).child(Select::new(&d.first).id("selected-export-first").accessibility_label("From message").w_full()))
                 .child(Field::new().label("Through message").required(true).child(Select::new(&d.last).id("selected-export-last").accessibility_label("Through message").w_full()))))
