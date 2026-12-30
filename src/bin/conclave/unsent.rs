@@ -494,6 +494,40 @@ mod tests {
             .join()
             .unwrap();
     }
+    // visible() allows a sliver of the clipped row. The actual stock click
+    // uses its full bounds center, which can move when confirmation wraps.
+    fn reveal_unsent_pointer_center(w: &mut Window, key: &SharedString, cx: &mut App) {
+        w.render_frame(cx);
+        for _ in 0..18 {
+            let target = w.find(key.clone());
+            let pane = w.find("unsent-records").bounds();
+            let center = target.bounds().center();
+            let viewport = w.viewport_size();
+            if target.visible()
+                && center.x >= pane.origin.x + px(2.)
+                && center.x <= pane.origin.x + pane.size.width - px(2.)
+                && center.y >= pane.origin.y + px(2.)
+                && center.y <= pane.origin.y + pane.size.height - px(2.)
+                && center.x >= px(2.)
+                && center.x <= viewport.width - px(2.)
+                && center.y >= px(2.)
+                && center.y <= viewport.height - px(2.)
+            {
+                return;
+            }
+            w.scroll(
+                "unsent-records",
+                ScrollDelta::Pixels(point(px(0.), pane.center().y - center.y)),
+                cx,
+            );
+            w.render_frame(cx);
+        }
+        panic!(
+            "Unsent pointer center is unreachable: {key}, target {:?}, queue {:?}",
+            w.find(key.clone()).bounds(),
+            w.find("unsent-records").bounds()
+        );
+    }
     fn exercise() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.json");
@@ -695,21 +729,22 @@ mod tests {
             assert_eq!(v.read(cx).data.dot_unsent.items().len(), 3);
             assert!(v.read(cx).status.contains("claim blocked"));
             let remove = SharedString::from(format!("unsent-cancel-{}", ids[1]));
-            w.render_frame(cx);
-            for _ in 0..4 {
-                if w.find(remove.clone()).visible() {
-                    break;
-                }
-                w.scroll(
-                    "unsent-records",
-                    ScrollDelta::Pixels(point(px(0.), px(-120.))),
-                    cx,
-                );
-            }
-            assert!(w.find(remove.clone()).visible());
+            reveal_unsent_pointer_center(w, &remove, cx);
+            assert_eq!(w.find(remove.clone()).label(), Some("Remove"));
             w.click(remove.clone(), cx);
             assert_eq!(v.read(cx).data.dot_unsent.items().len(), 3);
+            assert_eq!(v.read(cx).unsent_ui.cancel, Some((id, ids[1])));
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(remove.clone()).label(),
+                Some("Confirm remove unsent")
+            );
+            // The longer confirm label and Keep button can wrap the row.
+            // Recalculate the actual painted center after that new geometry.
+            reveal_unsent_pointer_center(w, &remove, cx);
+            assert_ne!(w.find(remove.clone()).disabled(), Some(true));
             w.click(remove, cx);
+            assert!(v.read(cx).unsent_ui.cancel.is_none());
             assert_eq!(v.read(cx).data.dot_unsent.items()[0].id(), ids[2]);
             assert_eq!(v.read(cx).data.dot_unsent.items().len(), 2);
             let persisted: Snapshot =
