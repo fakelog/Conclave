@@ -3179,8 +3179,8 @@ fn atomic_ordinary_file_challenge_does_not_reinterpret_signed_or_reply_intent() 
 #[test]
 fn atomic_typed_signed_and_reply_file_challenge_exact_current_or_no_write() {
     enum Completion {
-        Signed(SignedFileCompletion),
-        Reply(ReplyFileCompletion),
+        Signed(Box<SignedFileCompletion>),
+        Reply(Box<ReplyFileCompletion>),
     }
     for transport in ["signed", "reply"] {
         for mode in [
@@ -3222,7 +3222,7 @@ fn atomic_typed_signed_and_reply_file_challenge_exact_current_or_no_write() {
                 let expected = claim.message().clone();
                 let worker = claim.authorize(&state, &creds, &blocked).ok().unwrap();
                 (
-                    Completion::Signed(worker.send_fixture(&lease, root)),
+                    Completion::Signed(Box::new(worker.send_fixture(&lease, root))),
                     expected,
                 )
             } else {
@@ -3242,7 +3242,7 @@ fn atomic_typed_signed_and_reply_file_challenge_exact_current_or_no_write() {
                 let expected = claim.message().clone();
                 let worker = claim.authorize(&state, &creds, &blocked).ok().unwrap();
                 (
-                    Completion::Reply(worker.send_fixture(&lease, root)),
+                    Completion::Reply(Box::new(worker.send_fixture(&lease, root))),
                     expected,
                 )
             };
