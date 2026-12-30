@@ -146,6 +146,7 @@ pub(super) struct DirectProjection<'a> {
     snapshot: &'a Snapshot,
     messages: &'a [Message],
     authors: BTreeMap<Id, &'a str>,
+    avatars: account_avatar_ui::AvatarCache,
     query: &'a str,
     filter: bool,
     current: Option<Id>,
@@ -158,6 +159,7 @@ impl<'a> DirectProjection<'a> {
         snapshot: &'a Snapshot,
         messages: &'a [Message],
         authors: BTreeMap<Id, &'a str>,
+        avatars: account_avatar_ui::AvatarCache,
         query: &'a str,
         filter: bool,
         current: Option<Id>,
@@ -168,6 +170,7 @@ impl<'a> DirectProjection<'a> {
             snapshot,
             messages,
             authors,
+            avatars,
             query,
             filter,
             current,
@@ -191,6 +194,7 @@ pub(super) struct DirectTimeline {
     indices: Arc<[usize]>,
     chronology: Arc<[RowChronology]>,
     authors: Arc<BTreeMap<Id, String>>,
+    avatars: account_avatar_ui::AvatarCache,
     replies: Arc<BTreeMap<Id, conclave::dot_reply::ReplyDisplay>>,
     option_picker_ids: Arc<BTreeSet<Id>>,
     option_send_states: Arc<BTreeMap<Id, OptionSendCardState>>,
@@ -263,6 +267,7 @@ impl DirectTimeline {
             snapshot,
             messages,
             authors,
+            avatars,
             query,
             filter,
             current,
@@ -298,6 +303,7 @@ impl DirectTimeline {
                     .collect(),
             ),
             replies,
+            avatars,
             option_picker_ids: Arc::new(option_picker_ids),
             option_send_states: Arc::new(option_send_states),
             schedule_provenance,
@@ -354,6 +360,7 @@ impl DirectTimeline {
             snapshot,
             messages,
             authors,
+            avatars,
             query,
             filter,
             current,
@@ -373,6 +380,7 @@ impl DirectTimeline {
         };
         let messages = next_messages.as_ref();
         let query_changed = self.query != query;
+        let avatars_changed = !self.avatars.same(&avatars);
         let reply_buttons_changed = self.reply_buttons != reply_buttons;
         let filter_changed = self.filter != filter || (filter && query_changed);
         let authors_changed = !self
@@ -405,6 +413,7 @@ impl DirectTimeline {
             && !schedule_provenance_changed
             && !filter_changed
             && !authors_changed
+            && !avatars_changed
             && !reply_buttons_changed
             && self.current == current
         {
@@ -454,7 +463,7 @@ impl DirectTimeline {
             .map(|m| m.id);
         // Exact row equality includes content, previous-run grouping, rich/plain
         // threshold and presentation author map. Never diff just count or IDs.
-        let equal = |old_ix: usize, new_ix: usize| {
+        let same_geometry = |old_ix: usize, new_ix: usize| {
             let old = self.indices[old_ix];
             let new = next_indices[new_ix];
             !authors_changed
@@ -472,6 +481,21 @@ impl DirectTimeline {
                 && (old == 0) == (new == 0)
                 && (old >= self.rich_start) == (new >= next_rich)
         };
+        // A photo changes pixels but never the fixed 28px avatar slot.
+        // Repaint that row, preserving its exact reading offset.
+        let equal = |old_ix: usize, new_ix: usize| {
+            let old = self.indices[old_ix];
+            let new = next_indices[new_ix];
+            same_geometry(old_ix, new_ix)
+                && (!avatars_changed
+                    || self.messages[old].role != Role::Assistant
+                    || self.messages[old].final_deliverable
+                    || !self.chronology[old_ix].first_in_run
+                    || self
+                        .avatars
+                        .visual(self.messages[old].member.unwrap_or(self.account.id))
+                        == avatars.visual(next_messages[new].member.unwrap_or(self.account.id)))
+        };
         let prefix = (0..old_len.min(next_len))
             .take_while(|&i| equal(i, i))
             .count();
@@ -482,10 +506,11 @@ impl DirectTimeline {
         let keep_anchor = anchor
             .and_then(|id| index_of(&next_messages, &next_indices, id))
             .map(|i| {
-                let unchanged = offset.item_ix < old_len && equal(offset.item_ix, i);
+                let unchanged = offset.item_ix < old_len && same_geometry(offset.item_ix, i);
                 (i, unchanged)
             });
         self.messages = next_messages;
+        self.avatars = avatars;
         self.replies = next_replies;
         if picker_ids_changed {
             self.option_picker_ids = Arc::new(next_picker_ids);
@@ -594,6 +619,8 @@ impl DirectTimeline {
         let indices = self.indices.clone();
         let chronology = self.chronology.clone();
         let authors = self.authors.clone();
+        let avatars = self.avatars.clone();
+        let account_id = self.account.id;
         let replies = self.replies.clone();
         let picker_ids = self.option_picker_ids.clone();
         let option_send_states = self.option_send_states.clone();
@@ -635,6 +662,8 @@ impl DirectTimeline {
                                 current,
                                 rich_start,
                                 name,
+                                &avatars,
+                                account_id,
                                 cx.theme().color_tokens(),
                                 replies.get(&message.id),
                                 current_picker_for_row(message, &picker_ids),
@@ -861,6 +890,8 @@ pub(super) fn render_row(
     current: Option<Id>,
     rich_start: usize,
     author_name: &str,
+    avatars: &account_avatar_ui::AvatarCache,
+    account_id: Id,
     colors: ColorTokens,
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
     option_picker: Option<&PassiveOptionPicker>,
@@ -940,8 +971,7 @@ pub(super) fn render_row(
                             div()
                                 .id(SharedString::from(format!("chat-run-avatar-{}", m.id)))
                                 .child(
-                                    gpui_kit::component::avatar::Avatar::new()
-                                        .name(author.clone())
+                                    avatars.avatar(Some(m.member.unwrap_or(account_id)),author.clone())
                                         .with_size(px(28.)),
                                 )
                                 .test_support(),

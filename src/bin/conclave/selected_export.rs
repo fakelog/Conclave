@@ -900,7 +900,7 @@ impl View {
             Format::Json => (2, "Destination (new absolute .json path)"),
         };
         panel.child(h_flex().gap_2().items_center()
-            .child(gpui_kit::component::avatar::Avatar::new().name(name.to_owned()).small())
+            .child(self.bot_avatar(d.pin.account_id(),name.to_owned()).small())
             .child(v_flex().gap_1().min_w_0().child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_owned()))
                 .child(div().text_xs().text_color(muted).child("ChatGPT Dot · selected local messages"))))
             .child(div().text_xs().text_color(muted).child("Nothing is uploaded or shared remotely. Only the explicitly selected message, range, or verified referenced pair is exported. Use the chat header for an entire transcript."))

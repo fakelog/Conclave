@@ -4,7 +4,6 @@ use super::*;
 use conclave::room_ownership::RoomOwner;
 use gpui_kit::component::{
     ActiveTheme as _,
-    avatar::Avatar,
     group_box::GroupBoxVariant,
     setting::{
         RenderOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
@@ -255,6 +254,7 @@ impl View {
             .update(cx, |input, cx| input.set_value("", w, cx));
     }
     pub(super) fn leave_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_current_account_photo(w, cx);
         self.close_dot_batch_dialog(w, cx);
         self.close_remove_unused_review(w, cx);
         self.close_account_lifecycle_dialogs(w, cx);
@@ -555,6 +555,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_current_account_photo(w, cx);
         self.close_dot_batch_dialog(w, cx);
         self.close_remove_unused_review(w, cx);
         self.close_account_lifecycle_dialogs(w, cx);
@@ -757,6 +758,7 @@ impl View {
         let open_pin = row_pin.clone();
         let settings_pin = row_pin.clone();
         let rename_pin = row_pin.clone();
+        let photo_pin = row_pin.clone();
         let disabled =
             row_pin.is_none() || info.conflict || self.vault_busy || options.is_disabled();
         let information = h_flex()
@@ -764,7 +766,11 @@ impl View {
             .gap_2()
             .flex_1()
             .min_w_0()
-            .child(Avatar::new().name(a.name.clone()).small().flex_shrink_0())
+            .child(
+                self.bot_avatar(a.id, a.name.clone())
+                    .small()
+                    .flex_shrink_0(),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -879,6 +885,21 @@ impl View {
                         }
                     })),
             )
+            .when(a.provider == Provider::Dot, |p| {
+                p.child(
+                    Button::new(SharedString::from(format!("app-account-photo-{id}")))
+                        .small()
+                        .ghost()
+                        .label("Photo…")
+                        .accessibility_label(format!("Photo for {accessible_name}"))
+                        .disabled(disabled)
+                        .on_click(settings_click(weak, move |this, w, cx| {
+                            if let Some(pin) = &photo_pin {
+                                this.open_account_photo(pin, w, cx);
+                            }
+                        })),
+                )
+            })
             .when(info.clear_visible(a), |p| {
                 p.child(
                     Button::new(SharedString::from(format!("app-account-clear-{id}")))

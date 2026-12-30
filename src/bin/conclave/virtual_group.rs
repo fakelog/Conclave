@@ -70,6 +70,7 @@ struct GroupFrame {
     map: GroupItemMap,
     public_start: usize,
     shapes: Vec<ItemShape>,
+    avatar_visuals: Vec<Option<Id>>,
     environment: [u8; 32],
     scope: GroupReplyScope,
     navigation: Id,
@@ -106,6 +107,7 @@ impl GroupFrame {
         let scope = GroupReplyScope::capture(&view.data, group)?;
         let mut sections = BTreeSet::new();
         let mut shapes = Vec::new();
+        let mut avatar_visuals = Vec::new();
         for &member in &room.members {
             let account = view.data.account(member).ok()?;
             let limit = view.room_history_limits.get(&member).copied().unwrap_or(0);
@@ -122,6 +124,7 @@ impl GroupFrame {
                     direct_copy::revision(&row)
                 })
                 .collect::<Option<Vec<_>>>()?;
+            avatar_visuals.push(None);
             shapes.push(ItemShape::Retained(digest(&(
                 &account.name,
                 total,
@@ -170,6 +173,11 @@ impl GroupFrame {
         for (index, row) in room.messages.iter().enumerate() {
             let deleted = deleted.contains(&row.id);
             let revision = direct_copy::revision(row)?;
+            avatar_visuals.push(
+                (row.role == Role::Assistant && !row.final_deliverable)
+                    .then(|| row.member.and_then(|id| view.avatar_cache.visual(id)))
+                    .flatten(),
+            );
             shapes.push(ItemShape::Public {
                 revision,
                 reference_presentation: room.reference_presentation_revision(row.id).cloned(),
@@ -212,6 +220,7 @@ impl GroupFrame {
             map,
             public_start,
             shapes,
+            avatar_visuals,
             environment,
             scope,
             navigation: view.profile_switch_route_generation,
@@ -277,8 +286,12 @@ impl GroupTimeline {
         let old_len = old.map.keys().len();
         let next_len = next.map.keys().len();
         let same_environment = old.environment == next.environment;
-        let same_shape = |old_i: usize, new_i: usize| {
+        let same_geometry = |old_i: usize, new_i: usize| {
             same_environment && old.shapes.get(old_i) == next.shapes.get(new_i)
+        };
+        let same_shape = |old_i: usize, new_i: usize| {
+            same_geometry(old_i, new_i)
+                && old.avatar_visuals.get(old_i) == next.avatar_visuals.get(new_i)
         };
         if old.map.keys() != next.map.keys() {
             let prefix = old
@@ -319,7 +332,7 @@ impl GroupTimeline {
                 self.state.scroll_to_end();
             } else if let Some(index) = next.map.anchor_after_change(&old.map, offset.item_ix) {
                 let keep_offset = old_key == next.map.keys().get(index).copied()
-                    && same_shape(offset.item_ix, index);
+                    && same_geometry(offset.item_ix, index);
                 self.state.scroll_to(ListOffset {
                     item_ix: index,
                     offset_in_item: if keep_offset {

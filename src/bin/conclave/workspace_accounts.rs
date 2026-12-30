@@ -5,7 +5,7 @@ use conclave::{
     MemberEpoch,
     room_ownership::{OwnershipConflict, RoomOwner},
 };
-use gpui_kit::component::{WindowExt as _, avatar::Avatar};
+use gpui_kit::component::WindowExt as _;
 
 const MAX_SETUP_ROWS: usize = 8;
 
@@ -302,7 +302,11 @@ impl View {
                             .rounded_md()
                             .gap_2()
                             .items_center()
-                            .child(Avatar::new().name(a.name.clone()).small().flex_shrink_0())
+                            .child(
+                                self.bot_avatar(a.id, a.name.clone())
+                                    .small()
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()

@@ -1,7 +1,7 @@
 //! BotArk ConversationIntro starters for a verified empty local direct Dot.
 //! Deliberately insert a literal draft, not upstream's immediate onSend.
 use super::*;
-use gpui_kit::component::{WindowExt as _, avatar::Avatar};
+use gpui_kit::component::WindowExt as _;
 
 const STARTERS: [&str; 3] = [
     "What can you help me with?",
@@ -95,7 +95,10 @@ impl View {
             .max_w(rems(32.))
             .items_center()
             .gap_3()
-            .child(Avatar::new().name(pin.history.account.name.clone()).large())
+            .child(
+                self.bot_avatar(pin.history.account.id, pin.history.account.name.clone())
+                    .large(),
+            )
             .child(
                 div()
                     .text_lg()

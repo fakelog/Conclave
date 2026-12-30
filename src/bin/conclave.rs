@@ -52,6 +52,8 @@ mod workspace_rooms;
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
 
+#[path = "conclave/account_avatar_ui.rs"]
+mod account_avatar_ui;
 #[path = "conclave/account_facts.rs"]
 mod account_facts;
 #[path = "conclave/account_lifecycle_runtime.rs"]
@@ -2415,6 +2417,8 @@ struct View {
     app_settings_scope_observed: (AppSettingsPage, SharedString),
     app_settings_scope_generation: Id,
     rename_dialog: Option<account_rename::RenameDialog>,
+    avatar_dialog: Option<account_avatar_ui::PhotoDialog>,
+    avatar_cache: account_avatar_ui::AvatarCache,
     clear_account_dialog: Option<account_clear::ClearAccountDialog>,
     remove_unused_dialog: Option<account_remove_unused::RemoveUnusedAccountDialog>,
     account_lifecycle_dialog: Option<account_lifecycle_ui::AccountLifecycleDialog>,
@@ -2683,6 +2687,7 @@ impl View {
                 this.close_remove_unused_review(window, cx);
                 this.close_account_lifecycle_dialogs(window, cx);
                 this.close_sections_review(window, cx);
+                this.close_current_account_photo(window, cx);
                 cx.notify();
             }
         })
@@ -3442,6 +3447,8 @@ impl View {
             app_settings_scope_observed: (AppSettingsPage::Overview, SharedString::default()),
             app_settings_scope_generation: Id::new_v4(),
             rename_dialog: None,
+            avatar_dialog: None,
+            avatar_cache: Default::default(),
             clear_account_dialog: None,
             remove_unused_dialog: None,
             account_lifecycle_dialog: None,
@@ -10510,6 +10517,7 @@ impl View {
         self.cancel_direct_task_scope(w, cx);
         self.cancel_direct_option_scope(w, cx);
         self.close_room_note_prompt(w, cx);
+        self.close_current_account_photo(w, cx);
         if self.selection != selection || self.group_management != management {
             if self.reply_intent_pending()
                 || !self.composer.read(cx).value().trim().is_empty()
@@ -11081,7 +11089,7 @@ impl View {
             .members
             .iter()
             .filter_map(|id| self.data.account(*id).ok())
-            .map(|a| Avatar::new().name(a.name.clone()))
+            .map(|a| self.bot_avatar(a.id, a.name.clone()))
             .collect();
         if avatars.is_empty() {
             Avatar::new()
@@ -11108,7 +11116,6 @@ impl View {
         row: conclave::DirectDisplayAccount<'_>,
         cx: &mut Context<Self>,
     ) -> Button {
-        use gpui_kit::component::avatar::Avatar;
         let a = row.account();
         let id = a.id;
         Button::new(SharedString::from(format!("account-{id}")))
@@ -11123,7 +11130,7 @@ impl View {
             .when(self.selection == Selection::Account(id), |b| b.primary())
             .child(self.unread_avatar(
                 id,
-                Avatar::new().name(a.name.clone()).with_size(px(34.)),
+                self.bot_avatar(a.id, a.name.clone()).with_size(px(34.)),
                 9,
                 cx,
             ))
@@ -11517,8 +11524,7 @@ impl View {
                         .items_center()
                         .gap(px(10.))
                         .child(
-                            Avatar::new()
-                                .name(a.name.clone())
+                            self.bot_avatar(a.id, a.name.clone())
                                 .with_size(px(38.))
                                 .flex_shrink_0(),
                         )
@@ -11753,7 +11759,7 @@ impl View {
                                             .aria_selected(self.selection==Selection::Account(id)).tooltip(a.name.clone())
                                             .when(self.selection==Selection::Account(id),|b|b.primary())
                                             .child(v_flex().w_full().min_w_0().items_center().gap_1()
-                                                .child(self.unread_avatar(id, Avatar::new().name(a.name.clone()).with_size(px(48.)),99,cx))
+                                                .child(self.unread_avatar(id, self.bot_avatar(a.id,a.name.clone()).with_size(px(48.)),99,cx))
                                                 .child(div().w_full().min_w_0().text_center().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone())))
                                             .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
                                             .map(|button|self.sidebar_keyboard.button(sidebar_keyboard::Row::Account(id),button,cx))
@@ -11785,7 +11791,7 @@ impl View {
                             let last=r.messages.last();
                             let stamp=last.map(|m|short_time(m.created_at_ms)).unwrap_or_default();
                             let secondary=last.map(|m|preview(&conclave::export::current_transcript_row(&self.data,conclave::export_html::TranscriptTarget::Group(id),m).text)).filter(|s|!s.is_empty()).unwrap_or_else(||format!("{} member{}",r.members.len(),if r.members.len()==1{""}else{"s"}));
-                            let avatars:Vec<_>=r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|Avatar::new().name(a.name.clone())).collect();
+                            let avatars:Vec<_>=r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|self.bot_avatar(a.id,a.name.clone())).collect();
                             Button::new(SharedString::from(format!("room-{id}"))).ghost().w_full().min_w_0().h(px(54.)).px_2().rounded(px(11.))
                                 .accessibility_label(self.group_unread_room_label(r,false))
                                 .accessibility_id(format!("conclave.sidebar.room.{id}"))
@@ -12030,7 +12036,7 @@ impl View {
                         .child(h_flex().w_full().min_h(px(48.)).justify_center().flex_wrap().gap_2()
                             .when(selected.is_empty(), |p| p.child(Avatar::new().name("Group").with_size(px(46.))))
                             .children(selected.iter().map(|a|div().id(SharedString::from(format!("room-form-preview-{}",a.id)))
-                                .child(Avatar::new().name(a.name.clone()).with_size(px(42.))).test_support())))
+                                .child(self.bot_avatar(a.id,a.name.clone()).with_size(px(42.))).test_support())))
                         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("New group chat"))
                         .test_support())
                     .child(v_flex().id("room-form-name").gap_1()
@@ -12056,7 +12062,7 @@ impl View {
                                     .disabled(!available)
                                     .accessibility_label(format!("{} · {local_state}",a.name))
                                     .child(h_flex().w_full().min_w_0().gap_2()
-                                        .child(Avatar::new().name(a.name.clone()).with_size(px(32.)).flex_shrink_0())
+                                        .child(self.bot_avatar(a.id,a.name.clone()).with_size(px(32.)).flex_shrink_0())
                                         .child(v_flex().flex_1().min_w_0().gap_1()
                                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone()))
                                             .child(div().text_xs().truncate().child(a.provider.label()))
@@ -13594,6 +13600,7 @@ impl View {
             &self.data,
             messages,
             authors,
+            self.avatar_cache.clone(),
             &query,
             filter,
             current,
@@ -14020,9 +14027,9 @@ impl View {
                             .aria_expanded(self.details_visible())
                             .tooltip(if self.details_visible(){"Hide conversation details"}else{"Show conversation details"})
                             .child(h_flex().min_w_0().gap_2().items_center()
-                                .when(!room,|pill|pill.child(gpui_kit::component::avatar::Avatar::new().name(title.clone()).small()))
+                                .when(!room,|pill|pill.child(self.bot_avatar(id,title.clone()).small()))
                                 .when(room,|pill|pill.child(gpui_kit::component::avatar::AvatarGroup::new().small().limit(3).ellipsis()
-                                    .children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|member|self.data.account(*member).ok()).map(|account|gpui_kit::component::avatar::Avatar::new().name(account.name.clone())))))
+                                    .children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|member|self.data.account(*member).ok()).map(|account|self.bot_avatar(account.id,account.name.clone())))))
                                 .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(title.clone())))
                             .on_click(cx.listener(|this,_,w,cx|this.toggle_conversation_details(w,cx)))
                     )
@@ -14143,7 +14150,7 @@ impl View {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let chronology=conclave::direct_chronology::row(previous_direct,m);
                                 previous_direct=Some(m);
-                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),virtual_direct::current_picker_for_row(m,&direct_picker_ids),direct_option_send_states.get(&m.id).copied(),direct_schedule_provenance.get(&m.id).copied(),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
+                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,&self.avatar_cache,id,colors,direct_replies.get(&m.id),virtual_direct::current_picker_for_row(m,&direct_picker_ids),direct_option_send_states.get(&m.id).copied(),direct_schedule_provenance.get(&m.id).copied(),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
                             }
                             self.render_group_public_row(index,m,messages.get(index.saturating_sub(1)),&group_public_paint,&group_row_actions,cx)
                         },
@@ -16306,7 +16313,11 @@ impl View {
                     h_flex()
                         .items_center()
                         .gap_3()
-                        .child(Avatar::new().name(a.name.clone()).small().flex_shrink_0())
+                        .child(
+                            self.bot_avatar(a.id, a.name.clone())
+                                .small()
+                                .flex_shrink_0(),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -16341,7 +16352,7 @@ impl View {
                     .members
                     .iter()
                     .filter_map(|id| self.data.account(*id).ok())
-                    .map(|a| Avatar::new().name(a.name.clone()))
+                    .map(|a| self.bot_avatar(a.id, a.name.clone()))
                     .collect::<Vec<_>>();
                 p.child(
                     h_flex()
@@ -16909,7 +16920,7 @@ impl View {
                             let member=a.id;
                             let exact=self.data.require_group_owner(id,member).is_ok();
                             v_flex().gap_1().border_b_1().border_color(cx.theme().border).py_2()
-                                .child(h_flex().gap_2().items_center().child(gpui_kit::component::avatar::Avatar::new().name(a.name.clone()).small()).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(a.name.clone())))
+                                .child(h_flex().gap_2().items_center().child(self.bot_avatar(a.id,a.name.clone()).small()).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(a.name.clone())))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Alias: @{}",conclave::group_address::group_alias(&a.name))))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child(self.group_member_status(r,member)))
                                 .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(gap.clone())))
@@ -18099,6 +18110,8 @@ impl View {
 }
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.avatar_cache.sync(&self.data);
+        self.invalidate_account_photo(window, cx);
         self.reconcile_account_notes(window, cx);
         self.reconcile_account_facts(window, cx);
         self.reconcile_goal_editor_scope();

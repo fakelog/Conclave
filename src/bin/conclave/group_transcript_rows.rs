@@ -228,9 +228,14 @@ impl View {
                     first_in_run,
                     |avatar| {
                         avatar.child(
-                            gpui_kit::component::avatar::Avatar::new()
-                                .name(author.clone())
-                                .with_size(px(28.)),
+                            div()
+                                .id(SharedString::from(format!("group-run-avatar-{}", m.id)))
+                                .child(
+                                    self.avatar_cache
+                                        .avatar(m.member, author.clone())
+                                        .with_size(px(28.)),
+                                )
+                                .test_support(),
                         )
                     },
                 ))
