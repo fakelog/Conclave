@@ -602,6 +602,11 @@ mod tests {
                     assert_eq!(diagnostic.phase, FileSendPhase::Preflight);
                     assert_eq!(diagnostic.confirmed_uploads, 0);
                     assert_eq!(diagnostic.cause, FileFailureCause::Challenge);
+                    let mut immutable = row.clone();
+                    immutable.delivery = expected.delivery;
+                    immutable.dot_file_upload.as_mut().unwrap().last_failure =
+                        expected.dot_file_upload.as_ref().unwrap().last_failure;
+                    assert_eq!(immutable, expected);
                     assert!(v.dot_challenge_holds.blocks_automatic(aid));
                     assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
                     assert!(
@@ -623,6 +628,10 @@ mod tests {
                         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                     assert_eq!(durable.messages(aid), v.data.messages(aid));
                     assert_eq!(durable.schedules, v.data.schedules);
+                    assert_eq!(
+                        serde_json::to_value(&durable).unwrap(),
+                        serde_json::to_value(&v.data).unwrap()
+                    );
                     assert!(
                         v.status
                             .contains("future schedules for this account are paused")
