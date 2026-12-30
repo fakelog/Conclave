@@ -1250,6 +1250,10 @@ impl View {
         let notice_value = weak.clone();
         let notice_set = weak.clone();
         let notice_test = weak.clone();
+        let notice_scope = self.app_settings_scope_pin(cx);
+        let notice_previous = self.data.local_settings.dot_live_notifications;
+        let notice_nonce = self.live_notice_toggle_nonce;
+        let notice_test_pin = self.notification_test_pin(cx);
         let group_notice_value = weak.clone();
         let group_notice_set = weak.clone();
         let group_notice_scope = self.app_settings_scope_pin(cx);
@@ -1318,7 +1322,7 @@ impl View {
             .group(SettingGroup::new().title("Desktop notifications")
                 .item(SettingItem::new("New live Dot messages",SettingField::switch(
                     move |app|notice_value.upgrade().is_some_and(|e|e.read(app).data.local_settings.dot_live_notifications),
-                    move|enabled,app|{let _=notice_set.update(app,|view,cx|view.set_dot_live_notifications(enabled,cx));}
+                    move|enabled,app|{let _=notice_set.update(app,|view,cx|view.set_dot_live_notifications(enabled,&notice_scope,notice_previous,notice_nonce,cx));}
                 )).id("settings-dot-notifications").disabled(self.vault_busy)
                     .description("Opt in to generic desktop notices for newly observed assistant messages during explicit live observation, while Conclave is unfocused. No message text, names or account IDs leave Conclave.")
                     .keywords(["General & Security","notifications","desktop","live Dot"]))
@@ -1329,9 +1333,10 @@ impl View {
                     .description("Generic notices for new public messages on existing group observations while Conclave is unfocused. Does not start observation or include message text, names or IDs. Back up your workspace before enabling if you may return to an older version.")
                     .keywords(["General & Security","notifications","desktop","group"]))
                 .item(SettingItem::new("Test desktop notification",SettingField::render(move|_,_,app|{
-                    let enabled=notice_test.upgrade().is_some_and(|e|{let v=e.read(app);v.data.local_settings.dot_live_notifications&&!v.vault_busy});
+                    let enabled=notice_test_pin.is_some()&&notice_test.upgrade().is_some_and(|e|e.read(app).notification_test_pin(app)==notice_test_pin);
+                    let pin=notice_test_pin.clone();
                     Button::new("settings-notification-test").small().label("Request test").disabled(!enabled)
-                        .on_click(settings_click(&notice_test,|view,_,cx|view.test_dot_live_notification(cx)))
+                        .on_click(settings_click(&notice_test,move|view,w,cx|{if let Some(pin)=pin.as_ref(){view.test_dot_notification(pin,w,cx);}}))
                     })).id("settings-notification-test-field")
                     .description("Desktop support and delivery depend on your system; no provider connection is made.")
                     .keywords(["General & Security","notifications","desktop","test"])))

@@ -2,6 +2,7 @@
 //! or provider work is started by either the preference or test button.
 use super::*;
 use conclave::local_settings::fresh_live_dot_reply;
+use gpui_kit::component::WindowExt as _;
 
 pub(super) const APP_ID: &str = "io.github.fakelog.Conclave";
 fn desktop_notice(test: bool) -> gpui::SystemNotification {
@@ -58,31 +59,78 @@ struct BellAction {
     nonce: Id,
     armed: bool,
 }
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct NotificationTestPin {
+    scope: app_settings::SettingsScopePin,
+    direct: bool,
+    direct_nonce: Id,
+    group: bool,
+    group_nonce: Id,
+}
+
 impl View {
-    pub(super) fn set_dot_live_notifications(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_dot_live_notifications(
+        &mut self,
+        enabled: bool,
+        scope: &app_settings::SettingsScopePin,
+        previous: bool,
+        nonce: Id,
+        cx: &mut Context<Self>,
+    ) {
         if self.vault_busy
             || !self.app_settings_open
             || self.app_settings_page(cx) != AppSettingsPage::General
-            || self.data.local_settings.dot_live_notifications == enabled
+            || &self.app_settings_scope_pin(cx) != scope
+            || self.live_notice_toggle_nonce != nonce
+            || self.data.local_settings.dot_live_notifications != previous
+            || previous == enabled
         {
             return;
         }
         let mut next = self.data.local_settings;
         next.dot_live_notifications = enabled;
         self.status = match self.store.save_local_settings(&mut self.data, next) {
-            Ok(()) => format!(
-                "Local live Dot notifications {}.",
-                if enabled { "enabled" } else { "disabled" }
-            ),
+            Ok(()) => {
+                self.live_notice_toggle_nonce = Id::new_v4();
+                format!(
+                    "Local live Dot notifications {}.",
+                    if enabled { "enabled" } else { "disabled" }
+                )
+            }
             Err(error) => format!("Notification preference unchanged: {error}"),
         };
         cx.notify();
     }
-    pub(super) fn test_dot_live_notification(&mut self, cx: &mut Context<Self>) {
+    /// The generic test is independent of any account or notification
+    /// category. Bind its painted action to both committed preferences.
+    pub(super) fn notification_test_pin(&self, cx: &App) -> Option<NotificationTestPin> {
+        let direct = self.data.local_settings.dot_live_notifications;
+        let group = self.data.local_settings.dot_group_notifications;
         if self.vault_busy
             || !self.app_settings_open
             || self.app_settings_page(cx) != AppSettingsPage::General
-            || !self.data.local_settings.dot_live_notifications
+            || (!direct && !group)
+        {
+            return None;
+        }
+        Some(NotificationTestPin {
+            scope: self.app_settings_scope_pin(cx),
+            direct,
+            direct_nonce: self.live_notice_toggle_nonce,
+            group,
+            group_nonce: self.group_notice_toggle_nonce,
+        })
+    }
+    pub(super) fn test_dot_notification(
+        &mut self,
+        pin: &NotificationTestPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notification_test_pin(cx).as_ref() != Some(pin)
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
         {
             return;
         }
