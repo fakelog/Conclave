@@ -2827,3 +2827,351 @@ fn stale_file_report_downgrade_preserves_original_failure_and_never_accepts() {
         assert!(downgraded.matches(&expected));
     }
 }
+
+fn attachment_challenge_setup() -> (
+    tempfile::TempDir,
+    Store,
+    Snapshot,
+    Account,
+    Credentials,
+    crate::active_route::WorkerRoutePin,
+    std::sync::Arc<AtomicBool>,
+    Id,
+    Id,
+) {
+    let (dir, store, mut state, a, creds) = mixed_setup();
+    let mut other = a.clone();
+    other.id = Id::new_v4();
+    other.remote_room = Some("fixture-challenge-other-room".into());
+    state.add_account(other.clone()).unwrap();
+    let first = state
+        .add_schedule(
+            crate::schedule::Schedule::new(a.clone(), "first", "prompt", 0, 1, Some(10)).unwrap(),
+        )
+        .unwrap();
+    let second = state
+        .add_schedule(
+            crate::schedule::Schedule::new(other, "other", "prompt", 0, 1, Some(10)).unwrap(),
+        )
+        .unwrap();
+    store.save(&state).unwrap();
+    let pin = crate::active_route::WorkerRoutePin::capture(
+        &state,
+        &creds,
+        a.id,
+        crate::active_route::RouteUse::Direct,
+    )
+    .unwrap();
+    let lease = pin.cancellation();
+    (dir, store, state, a, creds, pin, lease, first, second)
+}
+
+#[test]
+fn atomic_file_challenge_actual_loopback_and_generic_403_control() {
+    for challenge in [true, false] {
+        let (dir, store, mut state, a, creds, pin, lease, first, other) =
+            attachment_challenge_setup();
+        let prepared = draft(&a, &dir);
+        let receipts = prepared.receipts().to_vec();
+        let journal = DotFileJournal::new(&a, "literal", &receipts).unwrap();
+        let expected = Message::new_dot_file(&a, "literal".into(), journal).unwrap();
+        let approved = prepared.approve(&a, &expected, &receipts, true).unwrap();
+        store
+            .claim_dot_file_message(&mut state, a.id, expected.clone())
+            .unwrap();
+        let (root, witness) = challenge_once(challenge);
+        let report = approved.send_room_inner_report(
+            &a,
+            &expected,
+            Some("fixture-room-token"),
+            &lease,
+            root,
+        );
+        assert!(witness.join().unwrap().line.starts_with("GET "));
+        let bytes = std::fs::read(store.path()).unwrap();
+        let result = store.finish_dot_file_challenge(
+            &mut state,
+            &creds,
+            &pin,
+            Some(&lease),
+            &expected,
+            &report,
+        );
+        if challenge {
+            assert_eq!(result.unwrap(), 1);
+            let row = state.messages(a.id).last().unwrap();
+            assert_eq!(row.delivery, Delivery::Unknown);
+            assert_eq!(
+                row.dot_file_upload.as_ref().unwrap().last_failure.as_ref(),
+                report.diagnostic()
+            );
+            assert_eq!(
+                row.dot_file_upload
+                    .as_ref()
+                    .unwrap()
+                    .last_failure
+                    .as_ref()
+                    .unwrap()
+                    .cause,
+                FileFailureCause::Challenge
+            );
+            assert!(
+                state
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_none()
+            );
+            let durable: Snapshot =
+                serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+            assert_eq!(durable.messages(a.id), state.messages(a.id));
+            assert_eq!(durable.schedules, state.schedules);
+        } else {
+            assert!(matches!(result, Err(Error::Conflict)));
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+            assert_eq!(
+                state.messages(a.id).last().unwrap().delivery,
+                Delivery::Sending
+            );
+            assert!(
+                state
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+        }
+        assert!(
+            state
+                .schedules
+                .iter()
+                .find(|s| s.id == other)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn atomic_attachment_challenge_rejects_stale_row_lease_credential_and_prior() {
+    for mode in [
+        "image-current",
+        "image-generic",
+        "file-current",
+        "file-lease",
+        "file-creds",
+        "file-row",
+        "file-duplicate",
+        "file-cancel",
+        "file-disk",
+    ] {
+        let (dir, store, mut state, a, mut creds, pin, lease, first, other) =
+            attachment_challenge_setup();
+        let is_image = mode.starts_with("image");
+        let expected = if is_image {
+            let message =
+                Message::new_dot_image(&a, "literal".into(), mixed_image().receipt().clone())
+                    .unwrap();
+            store
+                .claim_dot_image_message(&mut state, a.id, message.clone())
+                .unwrap();
+            message
+        } else {
+            let prepared = draft(&a, &dir);
+            let journal = DotFileJournal::new(&a, "literal", prepared.receipts()).unwrap();
+            let message = Message::new_dot_file(&a, "literal".into(), journal).unwrap();
+            store
+                .claim_dot_file_message(&mut state, a.id, message.clone())
+                .unwrap();
+            message
+        };
+        let foreign = std::sync::Arc::new(AtomicBool::new(false));
+        if mode == "file-creds" {
+            creds.set(a.id, "fixture-replacement".into()).unwrap();
+        }
+        if mode == "file-row" {
+            state
+                .conversations
+                .get_mut(&a.id)
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap()
+                .text
+                .push('!');
+        }
+        if mode == "file-duplicate" {
+            state
+                .conversations
+                .get_mut(&a.id)
+                .unwrap()
+                .messages
+                .push(expected.clone());
+        }
+        if mode == "file-cancel" {
+            lease.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if mode == "file-disk" {
+            let mut disk: Snapshot =
+                serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+            disk.schedules
+                .iter_mut()
+                .find(|s| s.id == first)
+                .unwrap()
+                .name = "changed fixture".into();
+            std::fs::write(store.path(), serde_json::to_vec(&disk).unwrap()).unwrap();
+        }
+        let bytes = std::fs::read(store.path()).unwrap();
+        let result = if is_image {
+            let result = Err(if mode == "image-generic" {
+                Error::Http(403)
+            } else {
+                Error::DotChallenge
+            });
+            store.finish_dot_image_challenge(
+                &mut state,
+                &creds,
+                &pin,
+                Some(&lease),
+                &expected,
+                &result,
+            )
+        } else {
+            let report = FileProgress::new(
+                expected.dot_file_upload.as_ref().unwrap().files.len(),
+                &expected,
+            )
+            .finish(Err(Error::DotChallenge));
+            store.finish_dot_file_challenge(
+                &mut state,
+                &creds,
+                &pin,
+                Some(if mode == "file-lease" {
+                    &foreign
+                } else {
+                    &lease
+                }),
+                &expected,
+                &report,
+            )
+        };
+        if mode.ends_with("current") {
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(
+                state.messages(a.id).last().unwrap().delivery,
+                Delivery::Unknown
+            );
+            assert!(
+                state
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_none()
+            );
+        } else {
+            assert!(result.is_err(), "{mode}");
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+            assert!(
+                state
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+        }
+        assert!(
+            state
+                .schedules
+                .iter()
+                .find(|s| s.id == other)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn atomic_ordinary_file_challenge_does_not_reinterpret_signed_or_reply_intent() {
+    for mode in ["signed", "reply"] {
+        let (dir, store, mut state, a, creds, pin, lease, first, _) = attachment_challenge_setup();
+        let expected = if mode == "signed" {
+            let prepared = SignedFilePrepared::prepare(
+                &state,
+                &creds,
+                draft(&a, &dir),
+                "caption",
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            let receipts = prepared.receipts().to_vec();
+            prepared
+                .claim(
+                    &store,
+                    &mut state,
+                    &creds,
+                    &SignedFileReview {
+                        caption: "caption",
+                        receipts: &receipts,
+                        explicit_signed_transport: true,
+                        blocked: &BTreeSet::new(),
+                    },
+                )
+                .unwrap()
+                .message()
+                .clone()
+        } else {
+            let mut source = Message::new(
+                Role::Assistant,
+                "fixture source".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            source.remote_id = Some("fixture-target".into());
+            let target = source.id;
+            state.append(a.id, source).unwrap();
+            store.save(&state).unwrap();
+            reply_files_claim(&dir, &store, &mut state, &a, &creds, target, "caption")
+                .message()
+                .clone()
+        };
+        let report = FileProgress::new(
+            expected.dot_file_upload.as_ref().unwrap().files.len(),
+            &expected,
+        )
+        .finish(Err(Error::DotChallenge));
+        let prior = std::fs::read(store.path()).unwrap();
+        assert!(report.reported_dot_challenge_for(&expected));
+        assert!(matches!(
+            store.finish_dot_file_challenge(
+                &mut state,
+                &creds,
+                &pin,
+                Some(&lease),
+                &expected,
+                &report
+            ),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+        assert!(
+            state
+                .schedules
+                .iter()
+                .find(|s| s.id == first)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+}

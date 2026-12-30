@@ -2013,4 +2013,96 @@ mod direct_dot_cli_tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn cli_dot_image_challenge_atomic_unknown_and_exact_same_account_pause() {
+        for mode in ["challenge", "generic-403", "accepted", "stale-disk"] {
+            let (_dir, store, mut state, id, first, other) = fixture();
+            let worker =
+                CliDotAttachmentWorker::capture(&state, id, "synthetic-cli-token").unwrap();
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            let image = conclave::attachment::PreparedImage::decode(bytes.get_ref()).unwrap();
+            let message = Message::new_dot_image(
+                worker.pin.account(),
+                "caption".into(),
+                image.receipt().clone(),
+            )
+            .unwrap();
+            store
+                .claim_dot_image_message(&mut state, id, message.clone())
+                .unwrap();
+            if mode == "stale-disk" {
+                let mut disk: Snapshot =
+                    serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                disk.schedules
+                    .iter_mut()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .name = "changed fixture".into();
+                std::fs::write(store.path(), serde_json::to_vec(&disk).unwrap()).unwrap();
+            }
+            let prior = std::fs::read(store.path()).unwrap();
+            let result = worker.finish_image(
+                &store,
+                &mut state,
+                &message,
+                match mode {
+                    "generic-403" => Err(Error::Http(403)),
+                    "accepted" => Ok(SendOutcome::Accepted {
+                        remote_id: Some("fixture-image-accepted".into()),
+                    }),
+                    _ => Err(Error::DotChallenge),
+                },
+            );
+            match mode {
+                "challenge" => assert!(matches!(result, Err(Error::DotChallenge))),
+                "generic-403" => assert!(matches!(result, Err(Error::Http(403)))),
+                "accepted" => assert!(
+                    matches!(result, Ok(SendOutcome::Accepted { remote_id: Some(ref id) }) if id == "fixture-image-accepted")
+                ),
+                "stale-disk" => {
+                    assert!(matches!(result, Err(Error::Conflict)));
+                    assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+                }
+                _ => unreachable!(),
+            }
+            let raw = std::fs::read(store.path()).unwrap();
+            let durable: Snapshot = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(
+                durable.messages(id)[0].delivery,
+                match mode {
+                    "accepted" => Delivery::Accepted,
+                    "stale-disk" => Delivery::Sending,
+                    _ => Delivery::Unknown,
+                }
+            );
+            assert_eq!(
+                durable
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some(),
+                mode != "challenge"
+            );
+            assert!(
+                durable
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == other)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+            assert!(
+                !String::from_utf8(raw)
+                    .unwrap()
+                    .contains("synthetic-cli-token")
+            );
+        }
+    }
 }
