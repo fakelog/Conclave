@@ -236,3 +236,245 @@ pub fn current_direct_picker(
     crate::dot_observation::verified_created_at_ns(message, room)?;
     Some(picker)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dot_observation::DotObservationMetadata;
+    use serde_json::json;
+    fn wire(picker: Value) -> Value {
+        json!({"message_metadata":{"option_picker":picker}})
+    }
+    fn card(selection: ObservedSelection) -> PassiveOptionPicker {
+        PassiveOptionPicker::Observed {
+            labels: vec!["First option".into(), "Second option".into()],
+            selection,
+        }
+    }
+    #[test]
+    fn native_picker_exact_field_and_tri_state_bounds() {
+        use ObservedSelection::*;
+        use PassiveOptionPicker::*;
+        assert_eq!(parse(&json!({})), None);
+        assert_eq!(
+            parse(&json!({"metadata":{"option_picker":{"options":["First option"]}}})),
+            None
+        );
+        assert_eq!(parse(&json!({"message_metadata":{"other":1}})), None);
+        assert_eq!(parse(&wire(Value::Null)), Some(Cleared));
+        for (selected, expected) in [
+            (Value::Null, NoSelectionObserved),
+            (json!(0), Answered { index: 0 }),
+            (json!(1), Answered { index: 1 }),
+            (json!(-1), Closed),
+        ] {
+            assert_eq!(
+                parse(&wire(
+                    json!({"options":["First option","Second option"],"selected":selected})
+                )),
+                Some(card(expected))
+            );
+        }
+        assert_eq!(
+            parse(&wire(json!({"options":["First option","Second option"]}))),
+            Some(card(NoSelectionObserved))
+        );
+        for value in [json!(true), json!(-2), json!(2), json!(0.5), json!("1")] {
+            assert_eq!(
+                parse(&wire(
+                    json!({"options":["First option","Second option"],"selected":value})
+                )),
+                Some(Unsupported)
+            );
+        }
+        for raw in [
+            json!({"selection":0}),
+            json!({"options":["Safe"],"action":"NEVER_RETAIN_ACTION"}),
+            json!({"options":["Safe","safe"]}),
+            json!({"options":["https://invalid.invalid/secret"]}),
+            json!({"options":["Safe\nInjected"]}),
+            json!({"options":["\u{202e}unsafe"]}),
+            json!({"options":[" "]}),
+            json!({"options":[]}),
+            json!({"options":["x".repeat(129)]}),
+            json!({"options":["a","b","c","d","e","f","g","h","i"]}),
+        ] {
+            let state = parse(&wire(raw)).unwrap();
+            assert_eq!(state, Unsupported);
+            assert!(
+                !serde_json::to_string(&state)
+                    .unwrap()
+                    .contains("NEVER_RETAIN")
+            );
+        }
+        assert!(
+            card(NoSelectionObserved)
+                .display_lines()
+                .iter()
+                .any(|s| s == "No selection observed on this card")
+        );
+    }
+    #[test]
+    fn ambiguous_order_does_not_revive_labels_or_regress_terminal_observation() {
+        use ObservedSelection::*;
+        use PassiveOptionPicker::*;
+        let open = card(NoSelectionObserved);
+        let selected = card(Answered { index: 0 });
+        let other = card(Answered { index: 1 });
+        assert_eq!(merge(Some(&open), None, Some(5), None), Some(open.clone()));
+        assert_eq!(
+            merge(Some(&selected), Some(&open), Some(5), Some(4)),
+            Some(selected.clone())
+        );
+        assert_eq!(
+            merge(Some(&selected), Some(&open), Some(5), None),
+            Some(selected.clone())
+        );
+        assert_eq!(
+            merge(Some(&open), Some(&selected), Some(5), Some(5)),
+            Some(selected.clone())
+        );
+        assert_eq!(
+            merge(Some(&selected), Some(&other), Some(5), Some(5)),
+            Some(Unsupported)
+        );
+        assert_eq!(
+            merge(Some(&selected), Some(&other), Some(5), Some(6)),
+            Some(other.clone())
+        );
+        let changed = Observed {
+            labels: vec!["Different".into()],
+            selection: NoSelectionObserved,
+        };
+        assert_eq!(
+            merge(Some(&open), Some(&changed), None, Some(5)),
+            Some(Unsupported)
+        );
+        assert_eq!(
+            merge(Some(&selected), Some(&Cleared), Some(5), None),
+            Some(Cleared)
+        );
+        assert_eq!(
+            merge(Some(&Cleared), Some(&open), Some(5), Some(5)),
+            Some(Cleared)
+        );
+        assert_eq!(
+            merge(Some(&Cleared), Some(&open), Some(5), Some(6)),
+            Some(open)
+        );
+    }
+    fn stamped_message() -> crate::Message {
+        let mut message = crate::Message::new(
+            crate::Role::Assistant,
+            "Question".into(),
+            None,
+            crate::Delivery::Accepted,
+        )
+        .unwrap();
+        message.remote_id = Some("fixture-option-row".into());
+        message.created_at_ms = 1000;
+        crate::dot_observation::record_verified_created_at(
+            &mut message,
+            "fixture-room",
+            1_000_000_000,
+        )
+        .unwrap();
+        message
+    }
+    #[test]
+    fn elicitation_precedence_clears_sparse_picker_without_revival() {
+        let mut before = stamped_message().dot_observation.unwrap();
+        before.turn_metadata_observed = true;
+        before.updated_at_ns = Some(4);
+        before
+            .observe_option_picker(Some(card(ObservedSelection::NoSelectionObserved)))
+            .unwrap();
+        let elicitation = DotObservationMetadata {
+            elicitation: Some(crate::dot_elicitation::PassiveElicitation::Unsupported),
+            updated_at_ns: Some(5),
+            ..Default::default()
+        };
+        let hidden = before.merged_with(&elicitation);
+        assert_eq!(hidden.option_picker, Some(PassiveOptionPicker::Cleared));
+        assert!(hidden.validate().is_ok());
+        let cleared = DotObservationMetadata {
+            elicitation: Some(crate::dot_elicitation::PassiveElicitation::Cleared),
+            updated_at_ns: Some(6),
+            ..Default::default()
+        };
+        assert_eq!(
+            hidden.merged_with(&cleared).option_picker,
+            Some(PassiveOptionPicker::Cleared)
+        );
+        let mut simultaneous = stamped_message().dot_observation.unwrap();
+        simultaneous.elicitation = elicitation.elicitation.clone();
+        simultaneous
+            .observe_option_picker(Some(card(ObservedSelection::NoSelectionObserved)))
+            .unwrap();
+        assert_eq!(
+            simultaneous.option_picker,
+            Some(PassiveOptionPicker::Cleared)
+        );
+    }
+    #[test]
+    fn default_legacy_schema_and_strict_persisted_role_validation() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyObservation {
+            #[serde(rename = "turn_metadata_observed")]
+            _observed: bool,
+            #[serde(rename = "turn_trigger")]
+            _turn: Option<String>,
+            #[serde(rename = "thread_turn_id")]
+            _thread: Option<String>,
+            #[serde(rename = "unsupported_widget_entries")]
+            _widgets: Option<u8>,
+            #[serde(rename = "verified_created_at")]
+            _creation: Option<Value>,
+        }
+        let old = DotObservationMetadata {
+            turn_metadata_observed: true,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&old).unwrap();
+        assert!(serialized.get("option_picker").is_none());
+        assert!(serde_json::from_value::<LegacyObservation>(serialized.clone()).is_ok());
+        assert_eq!(
+            serde_json::from_value::<DotObservationMetadata>(serialized).unwrap(),
+            old
+        );
+        let mut unstamped = old.clone();
+        assert!(
+            unstamped
+                .observe_option_picker(Some(card(ObservedSelection::Closed)))
+                .is_err()
+        );
+        let mut message = stamped_message();
+        let mut new = message.dot_observation.take().unwrap();
+        new.turn_metadata_observed = true;
+        // The old reader understands the verified date itself, but not the
+        // new nonempty picker field (including an explicit clear marker).
+        assert!(
+            serde_json::from_value::<LegacyObservation>(serde_json::to_value(&new).unwrap())
+                .is_ok()
+        );
+        new.observe_option_picker(Some(card(ObservedSelection::Answered { index: 1 })))
+            .unwrap();
+        let serialized = serde_json::to_value(&new).unwrap();
+        assert!(serde_json::from_value::<LegacyObservation>(serialized.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<DotObservationMetadata>(serialized).unwrap(),
+            new
+        );
+        assert!(serde_json::from_value::<PassiveOptionPicker>(json!({"state":"observed","labels":["Safe"],"selection":{"kind":"closed"},"raw":"secret"})).is_err());
+        assert!(
+            card(ObservedSelection::Answered { index: 2 })
+                .validate()
+                .is_err()
+        );
+        message.dot_observation = Some(new);
+        assert!(crate::model::validate_messages(&[message.clone()], &Default::default()).is_ok());
+        message.role = crate::Role::User;
+        assert!(crate::model::validate_messages(&[message], &Default::default()).is_err());
+    }
+}

@@ -10789,6 +10789,414 @@ mod verified_history_tests {
     }
 
     #[test]
+    fn passive_native_option_picker_verified_date_scope_sparse_updates_and_privacy() {
+        use crate::dot_option_picker::{
+            ObservedSelection, PassiveOptionPicker, current_direct_picker,
+        };
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let raw = json!({"id":"option-row","room_id":"fixture-room","account_user_id":"opaque-dot-member","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:01Z","content":{"text":"Exact original question"},"message_metadata":{"option_picker":{"options":["Picker private alpha","Picker private beta"]}}});
+        let get = |m: &Message| {
+            m.dot_observation
+                .as_ref()
+                .and_then(|o| o.option_picker.as_ref())
+                .cloned()
+        };
+        let event = |row: Value| -> HistoryPage {
+            parse_page_with_proof(&a, None, 32, &json!({"items":[row]}), Some(&proof)).unwrap()
+        };
+        let first = verified_live_message(&proof, &raw).unwrap();
+        assert!(matches!(
+            get(&first),
+            Some(PassiveOptionPicker::Observed {
+                selection: ObservedSelection::NoSelectionObserved,
+                ..
+            })
+        ));
+        assert!(crate::dot_observation::verified_created_at_ns(&first, "fixture-room").is_some());
+        let mut legacy = raw.clone();
+        legacy["role"] = json!("assistant");
+        assert!(get(&normalize_message(&legacy, "fixture-room").unwrap()).is_none());
+        let mut no_date = raw.clone();
+        no_date.as_object_mut().unwrap().remove("created_at");
+        assert!(get(&verified_live_message(&proof, &no_date).unwrap()).is_none());
+        let mut human = raw.clone();
+        human["account_user_id"] = json!("human-member");
+        assert!(get(&verified_live_message(&proof, &human).unwrap()).is_none());
+        let mut unknown = raw.clone();
+        unknown["account_user_id"] = json!("wrong-member");
+        assert!(verified_live_message(&proof, &unknown).is_err());
+        let mut foreign = raw.clone();
+        foreign["room_id"] = json!("other-room");
+        assert!(verified_live_message(&proof, &foreign).is_err());
+        let mut alias = raw.clone();
+        alias.as_object_mut().unwrap().remove("id");
+        alias["message_id"] = json!("option-row");
+        assert!(get(&verified_live_message(&proof, &alias).unwrap()).is_none());
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut unknown_clear = raw.clone();
+        unknown_clear["id"] = json!("unknown-clear");
+        unknown_clear["message_metadata"]["option_picker"] = Value::Null;
+        unknown_clear.as_object_mut().unwrap().remove("content");
+        assert_eq!(
+            state
+                .merge_dot_page(a.id, event(unknown_clear))
+                .unwrap()
+                .added,
+            0
+        );
+        state.merge_dot_page(a.id, event(raw.clone())).unwrap();
+        let local = state.messages(a.id)[0].id;
+        assert!(current_direct_picker(&state, a.id, local).is_some());
+        let mut selected = raw.clone();
+        selected["updated_at"] = json!("2026-01-01T00:00:02Z");
+        selected["message_metadata"]["option_picker"]["selected"] = json!(1);
+        selected.as_object_mut().unwrap().remove("content");
+        state.merge_dot_page(a.id, event(selected.clone())).unwrap();
+        assert_eq!(state.messages(a.id)[0].text, "Exact original question");
+        assert!(matches!(
+            current_direct_picker(&state, a.id, local),
+            Some(PassiveOptionPicker::Observed {
+                selection: ObservedSelection::Answered { index: 1 },
+                ..
+            })
+        ));
+        // Strictly older revision cannot undo a selected option. An equal
+        // revision without a choice is not proof the card is unanswered.
+        assert_eq!(
+            state.merge_dot_page(a.id, event(raw.clone())).unwrap(),
+            Merge::default()
+        );
+        let mut omitted = selected.clone();
+        omitted["message_metadata"]["option_picker"]
+            .as_object_mut()
+            .unwrap()
+            .remove("selected");
+        state.merge_dot_page(a.id, event(omitted)).unwrap();
+        assert!(matches!(
+            current_direct_picker(&state, a.id, local),
+            Some(PassiveOptionPicker::Observed {
+                selection: ObservedSelection::Answered { index: 1 },
+                ..
+            })
+        ));
+        // No labels are part of a local selected transcript or search.
+        for format in [
+            crate::direct_export::Format::Markdown,
+            crate::direct_export::Format::Json,
+            crate::direct_export::Format::Html,
+        ] {
+            let review = crate::direct_export::SelectedExportReview::prepare(
+                &state,
+                a.id,
+                crate::direct_export::Selection::Messages { ids: vec![local] },
+                format,
+            )
+            .unwrap();
+            assert!(
+                !review.body().contains("Picker private")
+                    && review.body().contains("Exact original question")
+            );
+        }
+        assert!(
+            crate::search::search(&state, "Picker private alpha", 10)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        // Elicitation has priority even in a sparse later observation; its
+        // subsequent clear cannot revive the retired picker.
+        let mut precedence = selected.clone();
+        precedence["updated_at"] = json!("2026-01-01T00:00:03Z");
+        precedence
+            .as_object_mut()
+            .unwrap()
+            .remove("message_metadata");
+        precedence["content"] = json!({"elicitation":{"unknown":"never render"}});
+        state
+            .merge_dot_page(a.id, event(precedence.clone()))
+            .unwrap();
+        assert!(current_direct_picker(&state, a.id, local).is_none());
+        precedence["updated_at"] = json!("2026-01-01T00:00:04Z");
+        precedence["content"] = json!({"elicitation":null});
+        state.merge_dot_page(a.id, event(precedence)).unwrap();
+        assert!(current_direct_picker(&state, a.id, local).is_none());
+        // Explicit newer picker may be shown; historical group ownership and
+        // tombstones still block it. The verified date stays bound to the row.
+        selected["updated_at"] = json!("2026-01-01T00:00:05Z");
+        state.merge_dot_page(a.id, event(selected)).unwrap();
+        assert!(current_direct_picker(&state, a.id, local).is_some());
+        let mut grouped = state.clone();
+        grouped
+            .create_owned_room("fixture group", vec![a.id], crate::RoomMode::Manual)
+            .unwrap();
+        assert!(current_direct_picker(&grouped, a.id, local).is_none());
+        let mut wrong_date = state.clone();
+        wrong_date.conversations.get_mut(&a.id).unwrap().messages[0].created_at_ms += 1;
+        assert!(current_direct_picker(&wrong_date, a.id, local).is_none());
+        state.merge_dot_page(a.id,event(json!({"id":"option-row","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:06Z"}))).unwrap();
+        assert!(current_direct_picker(&state, a.id, local).is_none());
+        assert!(state.validate().is_ok());
+    }
+
+    #[test]
+    fn passive_option_only_never_creates_reply_or_overwrites_genuine_marker() {
+        use crate::dot_option_picker::{
+            OPTION_PICKER_CLEARED_NOTICE, OPTION_PICKER_NOTICE, PassiveOptionPicker,
+            current_direct_picker,
+        };
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let row = |id: &str, revision: &str, picker: Value, text: Option<&str>| {
+            let mut raw = json!({"id":id,"room_id":"fixture-room","account_user_id":"opaque-dot-member","created_at":"2026-01-01T00:00:00Z","updated_at":revision,"message_metadata":{"option_picker":picker}});
+            if let Some(text) = text {
+                raw["content"] = json!({"text":text});
+            }
+            raw
+        };
+        let page = |raw: Value| {
+            parse_page_with_proof(&a, None, 32, &json!({"items":[raw]}), Some(&proof)).unwrap()
+        };
+        let options = json!({"options":["Exact option label"]});
+        let metadata_only = row(
+            "unknown-only",
+            "2026-01-01T00:00:01Z",
+            options.clone(),
+            None,
+        );
+        let normalized = verified_live_message(&proof, &metadata_only).unwrap();
+        assert!(
+            normalized
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .option_picker_only
+        );
+        assert!(
+            !serde_json::to_string(&normalized)
+                .unwrap()
+                .contains("option_picker_only")
+        );
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut bypass = state.clone();
+        let fake_id = bypass.append(a.id, normalized).unwrap();
+        assert!(bypass.validate().is_err());
+        assert!(current_direct_picker(&bypass, a.id, fake_id).is_none());
+        assert_eq!(
+            state
+                .merge_dot_page(a.id, page(metadata_only.clone()))
+                .unwrap()
+                .added,
+            0
+        );
+        assert!(state.messages(a.id).is_empty());
+        // Neither explicit empty text nor a null picker creates a phantom.
+        assert_eq!(
+            state
+                .merge_dot_page(
+                    a.id,
+                    page(row(
+                        "empty-only",
+                        "2026-01-01T00:00:01Z",
+                        options.clone(),
+                        Some("")
+                    ))
+                )
+                .unwrap()
+                .added,
+            0
+        );
+        assert_eq!(
+            state
+                .merge_dot_page(
+                    a.id,
+                    page(row(
+                        "unknown-clear",
+                        "2026-01-01T00:00:01Z",
+                        Value::Null,
+                        None
+                    ))
+                )
+                .unwrap()
+                .added,
+            0
+        );
+        // Identical *literal provider text* is a real row, not a transient marker.
+        let actual = row(
+            "literal",
+            "2026-01-01T00:00:01Z",
+            Value::Null,
+            Some(OPTION_PICKER_CLEARED_NOTICE),
+        );
+        assert!(
+            !verified_live_message(&proof, &actual)
+                .unwrap()
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .option_picker_only
+        );
+        assert_eq!(state.merge_dot_page(a.id, page(actual)).unwrap().added, 1);
+        assert_eq!(state.messages(a.id)[0].text, OPTION_PICKER_CLEARED_NOTICE);
+        let id = state.messages(a.id)[0].id;
+        let edit = row(
+            "literal",
+            "2026-01-01T00:00:02Z",
+            options.clone(),
+            Some(OPTION_PICKER_NOTICE),
+        );
+        state.merge_dot_page(a.id, page(edit)).unwrap();
+        assert_eq!(state.messages(a.id)[0].text, OPTION_PICKER_NOTICE);
+        assert!(current_direct_picker(&state, a.id, id).is_some());
+        let clear = row("literal", "2026-01-01T00:00:03Z", Value::Null, None);
+        state.merge_dot_page(a.id, page(clear)).unwrap();
+        assert_eq!(state.messages(a.id)[0].text, OPTION_PICKER_NOTICE);
+        assert_eq!(
+            state.messages(a.id)[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .option_picker,
+            Some(PassiveOptionPicker::Cleared)
+        );
+        assert!(current_direct_picker(&state, a.id, id).is_none());
+        assert!(
+            !state.messages(a.id)[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .option_picker_only
+        );
+        // A genuine later literal edit remains a genuine edit even when its
+        // text happens to be one of the internal markers.
+        state
+            .merge_dot_page(
+                a.id,
+                page(row(
+                    "literal",
+                    "2026-01-01T00:00:04Z",
+                    options.clone(),
+                    Some(OPTION_PICKER_CLEARED_NOTICE),
+                )),
+            )
+            .unwrap();
+        assert_eq!(state.messages(a.id)[0].text, OPTION_PICKER_CLEARED_NOTICE);
+        assert!(current_direct_picker(&state, a.id, id).is_some());
+        let mut wrong_owner = state.clone();
+        wrong_owner.conversations.get_mut(&a.id).unwrap().account = Id::new_v4();
+        assert!(current_direct_picker(&wrong_owner, a.id, id).is_none());
+        // A preexisting legacy/date-less real row is not a verified carrier
+        // for a later metadata-only observation to establish chronology.
+        let mut legacy = row(
+            "legacy-real",
+            "2026-01-01T00:00:01Z",
+            Value::Null,
+            Some("Legacy body"),
+        );
+        legacy.as_object_mut().unwrap().remove("created_at");
+        state.merge_dot_page(a.id, page(legacy)).unwrap();
+        let before = state.messages(a.id).to_vec();
+        state
+            .merge_dot_page(
+                a.id,
+                page(row(
+                    "legacy-real",
+                    "2026-01-01T00:00:02Z",
+                    options.clone(),
+                    None,
+                )),
+            )
+            .unwrap();
+        assert_eq!(state.messages(a.id), before);
+        // Post-join metadata-only rows must produce neither public replies
+        // nor pending evidence from page or Celsius paths.
+        let mut grouped = Snapshot::default();
+        grouped.add_account(a.clone()).unwrap();
+        let owner = grouped
+            .create_owned_room("fixture option group", vec![a.id], crate::RoomMode::Manual)
+            .unwrap();
+        let joined = grouped.rooms[0].member_epoch(a.id).unwrap().joined_at_ms;
+        let date =
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(joined + 1) * 1_000_000)
+                .unwrap();
+        // `time` is deliberately parsing-only in production. Build the
+        // synthetic UTC fixture explicitly rather than adding a feature.
+        let created = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            date.year(),
+            u8::from(date.month()),
+            date.day(),
+            date.hour(),
+            date.minute(),
+            date.second(),
+            date.millisecond()
+        );
+        let mut joined_row = metadata_only.clone();
+        joined_row["created_at"] = json!(created);
+        joined_row["updated_at"] = json!(created);
+        let mut ledger = crate::room_pending_observation::PendingObservationLedger::default();
+        let count = ledger
+            .merge_page(
+                &mut grouped,
+                a.id,
+                owner,
+                page(joined_row.clone()),
+                joined + 2,
+            )
+            .unwrap();
+        assert_eq!(count.merged.history.added, 0);
+        assert_eq!(count.merged.group.added, 0);
+        assert_eq!(count.newly_pending, 0);
+        assert_eq!(count.pending_in_epoch, 0);
+        joined_row["id"] = json!("unknown-live-only");
+        let message = verified_live_message(&proof, &joined_row).unwrap();
+        let observation = crate::dot_celsius::CelsiusObservation {
+            account: a.id,
+            profile: "fixture-aeon".into(),
+            room: "fixture-room".into(),
+            event: crate::dot_celsius::CelsiusEvent::Message {
+                message: Box::new(message),
+                update: false,
+            },
+        };
+        let count = ledger
+            .merge_celsius(&mut grouped, a.id, owner, observation, joined + 2)
+            .unwrap();
+        assert_eq!(count.merged.history.added, 0);
+        assert_eq!(count.merged.group.added, 0);
+        assert_eq!(count.newly_pending, 0);
+        assert_eq!(count.pending_in_epoch, 0);
+        assert!(grouped.messages(a.id).is_empty() && grouped.rooms[0].messages.is_empty());
+        // Native literal body is still an existing ordinary group projection;
+        // only its actual text, never picker metadata or labels, is public.
+        joined_row["id"] = json!("real-group-literal");
+        joined_row["content"] = json!({"text":OPTION_PICKER_NOTICE});
+        let count = ledger
+            .merge_page(&mut grouped, a.id, owner, page(joined_row), joined + 2)
+            .unwrap();
+        assert_eq!(count.merged.history.added, 1);
+        assert_eq!(count.merged.group.added, 1);
+        assert_eq!(grouped.rooms[0].messages[0].text, OPTION_PICKER_NOTICE);
+        assert!(grouped.rooms[0].messages[0].dot_observation.is_none());
+        assert!(current_direct_picker(&grouped, a.id, grouped.messages(a.id)[0].id).is_none());
+        assert!(grouped.validate().is_ok());
+    }
+
+    #[test]
     fn verified_sse_preflight_and_actorless_tombstone_then_unknown_actor_stops() {
         let (a, p, r) = fixture();
         let adapter = Adapter::for_account(&a).unwrap();
