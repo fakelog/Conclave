@@ -387,6 +387,11 @@ impl OptionSendReview {
         target: Id,
         selected: u8,
     ) -> Result<Self> {
+        // Durable worker admission relies on the Linux directory/lock
+        // identity checks; do not reserve a choice on unsupported hosts.
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Unsupported);
+        }
         require_direct_write_idle(state, account)?;
         let active = state.active_account(account, RouteUse::Direct)?;
         let a = active.account();
@@ -655,6 +660,9 @@ impl Store {
         explicit: bool,
         blocked: &BTreeSet<Id>,
     ) -> Result<OptionSendClaim> {
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Unsupported);
+        }
         let id = review.inspect.account_id();
         if !explicit
             || expected != review.id()

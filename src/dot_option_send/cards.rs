@@ -95,7 +95,8 @@ pub fn direct_option_cards(state: &Snapshot, account: Id) -> DirectOptionCards {
         };
     };
     let journal = &state.option_send_journal;
-    let available = journal.len() < super::MAX_OPTION_ATTEMPTS
+    let available = cfg!(target_os = "linux")
+        && journal.len() < super::MAX_OPTION_ATTEMPTS
         && require_direct_write_idle(state, account).is_ok()
         && !state.accounts.iter().any(|other| dot_alias(owner, other));
     let rows = state
