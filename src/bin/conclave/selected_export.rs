@@ -1606,4 +1606,402 @@ mod native_tests {
         assert!(!rejected.exists());
         assert_eq!(fs::read(&state_path).unwrap(), baseline);
     }
+
+    #[::core::prelude::v1::test]
+    fn native_selected_export_json_review_save_and_scope_at_both_sizes() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let dispatcher = gpui_kit::TestDispatcher::new(0);
+                    let mut cx =
+                        gpui_kit::TestAppContext::build(dispatcher, Some("selected-export-json"));
+                    exercise_json_destination(&mut cx, width, height);
+                    cx.run_until_parked();
+                    cx.quit();
+                    cx.run_until_parked();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise_json_destination(cx: &mut gpui_kit::TestAppContext, width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace.json");
+        let store = Store::new(workspace.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "JSON fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-private-profile".into());
+        account.remote_room = Some("fixture-private-room".into());
+        let account_id = account.id;
+        data.add_account(account).unwrap();
+        let selected = r#"Exact selected JSON Ω
+<literal> "quoted""#;
+        let middle = "Explicit range middle 🐈";
+        let end = "Exact range end";
+        let mut ids = Vec::new();
+        for (role, text, delivery) in [
+            (Role::User, "PRIVATE preceding prompt", Delivery::Accepted),
+            (Role::Assistant, selected, Delivery::Accepted),
+            (Role::User, middle, Delivery::Accepted),
+            (Role::Assistant, end, Delivery::Accepted),
+            (Role::Assistant, "Unresolved gap", Delivery::Unknown),
+            (Role::Assistant, "Later unselected", Delivery::Accepted),
+        ] {
+            let row = Message::new(role, text.into(), None, delivery).unwrap();
+            ids.push(row.id);
+            data.append(account_id, row).unwrap();
+        }
+        store.save(&data).unwrap();
+        let baseline = fs::read(&workspace).unwrap();
+        let single_path = dir.path().join("selected 東京 Ω.json");
+        let range_path = dir.path().join("range 🐈.json");
+        let wrong = dir.path().join("wrong.md");
+        let stale = dir.path().join("stale chooser.json");
+        let retired = dir.path().join("retired destination.json");
+        let existing = dir.path().join("existing.json");
+        fs::write(&existing, "preserve existing bytes").unwrap();
+
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let share = SharedString::from(format!("direct-share-message-{}", ids[1]));
+        let open = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click(share.clone(), app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let format = |cx: &mut gpui_kit::TestAppContext, tab: &'static str| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                reveal_destination_control(w, app, tab);
+                w.click(tab, app);
+                w.render_frame(app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click(SharedString::from(format!("account-{account_id}")), app);
+            app.write_to_clipboard(ClipboardItem::new_string("unchanged clipboard".into()));
+        })
+        .unwrap();
+        open(cx);
+        let review =
+            |cx: &mut gpui_kit::TestAppContext, expected_ids: &[Id], text: &[&str]| -> String {
+                let body = cx
+                    .update_window(window, |_, w, app| {
+                        w.render_frame(app);
+                        assert_eq!(
+                            view.read(app)
+                                .selected_export_dialog
+                                .as_ref()
+                                .unwrap()
+                                .format,
+                            Format::Json
+                        );
+                        assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+                        reveal_destination_control(w, app, "selected-export-json");
+                        assert!(w.find("selected-export-json").visible());
+                        w.click("selected-export-review-source", app);
+                        w.render_frame(app);
+                        let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+                        let source = d.source.as_ref().unwrap();
+                        assert_eq!(source.summary().message_ids(), expected_ids);
+                        assert_eq!(source.summary().format(), Format::Json);
+                        assert_eq!(d.preview.read(app).value().as_ref(), source.body());
+                        assert!(w.try_find("selected-export-copy-markdown").is_none());
+                        assert!(source.body().ends_with('\n'));
+                        let value: serde_json::Value = serde_json::from_str(source.body()).unwrap();
+                        assert_eq!(value["schemaVersion"], 2);
+                        assert_eq!(value["kind"], "bot");
+                        assert_eq!(
+                            value
+                                .as_object()
+                                .unwrap()
+                                .keys()
+                                .map(String::as_str)
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([
+                                "schemaVersion",
+                                "kind",
+                                "title",
+                                "exportedAt",
+                                "platform",
+                                "participants",
+                                "messages"
+                            ])
+                        );
+                        assert_eq!(
+                            value["platform"],
+                            serde_json::json!({"id":"dot", "name":"Dot"})
+                        );
+                        assert_eq!(
+                            value["participants"],
+                            serde_json::json!([
+                                {"name":"Me","role":"user"},
+                                {"name":"JSON fixture","role":"bot","platform":"Dot"}
+                            ])
+                        );
+                        let messages = value["messages"].as_array().unwrap();
+                        assert_eq!(messages.len(), text.len());
+                        for (m, expected) in messages.iter().zip(text) {
+                            assert_eq!(m["text"], *expected);
+                            assert!(m.as_object().unwrap().keys().all(|k| {
+                                ["sender", "role", "timestamp", "text", "delivery"]
+                                    .contains(&k.as_str())
+                            }));
+                            assert!(m.get("id").is_none());
+                        }
+                        assert!(!source.body().contains("PRIVATE preceding prompt"));
+                        assert!(!source.body().contains("fixture-private-profile"));
+                        assert!(!source.body().contains("fixture-private-room"));
+                        assert!(!source.body().contains(&account_id.to_string()));
+                        assert!(
+                            ids.iter()
+                                .all(|id| !source.body().contains(&id.to_string()))
+                        );
+                        assert!(!source.body().contains("Unresolved gap"));
+                        assert!(!source.body().contains("Later unselected"));
+                        let pin = (
+                            d.handle,
+                            d.generation,
+                            source.summary().approval_sha256().to_owned(),
+                        );
+                        let exact = source.body().to_owned();
+                        view.update(app, |v, cx| {
+                            assert!(!v.copy_selected_markdown(pin.0, pin.1, &pin.2, cx));
+                        });
+                        exact
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("unchanged clipboard")
+                );
+                body
+            };
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                reveal_destination_control(w, app, "selected-export-choose-destination");
+                w.click("selected-export-choose-destination", app);
+                assert!(
+                    view.read(app)
+                        .selected_export_dialog
+                        .as_ref()
+                        .unwrap()
+                        .chooser
+                        .is_some()
+                );
+                assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            })
+            .unwrap();
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<PathBuf>| {
+            cx.simulate_new_path_selection(|_| path);
+            cx.run_until_parked();
+        };
+
+        format(cx, "selected-export-json");
+        let _first_review = review(cx, &ids[1..=1], &[selected]);
+        choose(cx);
+        answer(cx, None);
+        cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(d.source.is_some() && d.destination.is_none() && d.path_value.is_empty());
+        });
+        choose(cx);
+        answer(cx, Some(wrong.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("selected-export-review-destination", app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(d.error.is_some() && d.destination.is_none());
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+        })
+        .unwrap();
+        assert!(!wrong.exists());
+
+        // Switching away from JSON retires its exact asynchronous chooser.
+        choose(cx);
+        format(cx, "selected-export-markdown");
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.format, Format::Markdown);
+            assert_eq!(d.path_value, wrong.to_str().unwrap());
+            assert!(d.source.is_none() && d.destination.is_none() && d.chooser.is_none());
+        });
+        assert!(!stale.exists());
+        format(cx, "selected-export-json");
+        let single = review(cx, &ids[1..=1], &[selected]);
+        choose(cx);
+        answer(cx, Some(single_path.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            w.click("selected-export-review-destination", app);
+            assert!(!single_path.exists());
+            w.click("selected-export-save", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&single_path).unwrap(), single);
+        assert_eq!(
+            fs::metadata(&single_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Explicit inclusive range; the normal selector and gap eligibility
+        // are unchanged by choosing JSON.
+        open(cx);
+        format(cx, "selected-export-json");
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("selected-export-range", app);
+            w.render_frame(app);
+            reveal_destination_control(w, app, "selected-export-last");
+            w.click("selected-export-last", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click(
+                SharedString::from(format!("list-item-{}", IndexPath::new(3))),
+                app,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.mode, Mode::Range);
+            assert_eq!(d.last.read(app).selected_value(), Some(&ids[3]));
+        });
+        let range = review(cx, &ids[1..=3], &[selected, middle, end]);
+        choose(cx);
+        answer(cx, Some(existing.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("selected-export-review-destination", app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(d.error.is_some() && d.destination.is_none());
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "preserve existing bytes"
+        );
+        choose(cx);
+        answer(cx, Some(retired.clone()));
+        let stale_callback = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click("selected-export-review-destination", app);
+                let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+                assert!(d.destination.is_some());
+                let pin = (d.handle, d.generation);
+                view.update(app, |v, cx| {
+                    let input = v.selected_export_dialog.as_ref().unwrap().path.clone();
+                    input.update(cx, |i, cx| i.set_value(range_path.to_str().unwrap(), w, cx));
+                });
+                pin
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            view.update(app, |v, cx| {
+                v.save_selected_export(stale_callback.0, stale_callback.1, w, cx)
+            });
+            assert!(!range_path.exists() && !retired.exists());
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            w.click("selected-export-review-destination", app);
+            w.click("selected-export-save", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&range_path).unwrap(), range);
+        assert_eq!(
+            fs::metadata(&range_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Same exact selected source becoming stale closes the JSON review.
+        open(cx);
+        format(cx, "selected-export-json");
+        let _ = review(cx, &ids[1..=1], &[selected]);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            view.update(app, |v, cx| {
+                let row = v
+                    .data
+                    .conversations
+                    .get_mut(&account_id)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == ids[1])
+                    .unwrap();
+                row.text.push_str(" changed");
+                v.invalidate_selected_export(w, cx);
+                assert!(v.selected_export_dialog.is_none());
+                v.data
+                    .conversations
+                    .get_mut(&account_id)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == ids[1])
+                    .unwrap()
+                    .text = selected.into();
+                cx.notify();
+            });
+        })
+        .unwrap();
+        assert!(!wrong.exists() && !stale.exists() && !retired.exists());
+        assert_eq!(fs::read(&workspace).unwrap(), baseline);
+    }
 }
