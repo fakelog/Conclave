@@ -679,6 +679,103 @@ fn bounded_history(history: &[Message]) -> Result<Vec<&Message>> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typed_dot_clients_one_local_attempt_for_challenge_and_ordinary_403() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+            time::Instant,
+        };
+        for dedicated in [false, true] {
+            for marker in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let local = listener.local_addr().unwrap();
+                let server = listener.try_clone().unwrap();
+                let task = thread::spawn(move || {
+                    let start = Instant::now();
+                    let (mut stream, _) = loop {
+                        match server.accept() {
+                            Ok(stream) => break stream,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && start.elapsed() < Duration::from_secs(5) =>
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(e) => panic!("local fixture accept failed: {e}"),
+                        }
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line, "POST /local-fixture HTTP/1.1\r\n");
+                    let mut len = None;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            len = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                    assert_eq!(len, Some(7));
+                    let mut body = [0; 7];
+                    reader.read_exact(&mut body).unwrap();
+                    assert_eq!(&body, b"fixture");
+                    drop(reader);
+                    let field = if marker {
+                        "cf-mitigated: challenge\r\n"
+                    } else {
+                        ""
+                    };
+                    write!(stream,"HTTP/1.1 403 Forbidden\r\n{field}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                });
+                let account = Account::new(
+                    "synthetic Dot fixture",
+                    Provider::Dot,
+                    Provider::Dot.default_url(),
+                    "",
+                )
+                .unwrap();
+                let adapter = if dedicated {
+                    Adapter::for_option_selection(&account)
+                } else {
+                    Adapter::for_account(&account)
+                }
+                .unwrap();
+                // Exercise the actual constructed client directly against a
+                // local fixture. Never alter the fixed Dot route or send a
+                // credential. Current reqwest feature set has no HTTP/2 or
+                // HTTP/3 NACK to synthesize; this confirms one local attempt
+                // and the classification, not a reproduced removed replay.
+                let response = adapter
+                    .client
+                    .post(format!("http://{local}/local-fixture"))
+                    .body("fixture")
+                    .send()
+                    .unwrap();
+                assert!(matches!(
+                    (marker, Adapter::dot_status(&response)),
+                    (true, Err(Error::DotChallenge)) | (false, Err(Error::Http(403)))
+                ));
+                task.join().unwrap();
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    }
+
     use super::*;
     #[test]
     fn endpoint_security() {
