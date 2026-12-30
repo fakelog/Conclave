@@ -142,7 +142,10 @@ impl Adapter {
     }
     pub fn for_account(account: &Account) -> Result<Self> {
         account.validate()?;
-        Self::with_route(account.proxy.as_deref().map(validate_proxy).transpose()?)
+        Self::with_route_policy(
+            account.proxy.as_deref().map(validate_proxy).transpose()?,
+            account.provider == Provider::Dot,
+        )
     }
     pub(crate) fn for_option_selection(account: &Account) -> Result<Self> {
         account.validate()?;
@@ -165,8 +168,10 @@ impl Adapter {
             .timeout(Duration::from_secs(120))
             .user_agent(concat!("Conclave/", env!("CARGO_PKG_VERSION")));
         if one_shot {
-            // Reqwest's protocol-level retry policy must not replay a native
-            // selection POST, even if transport errors are ambiguous.
+            // All typed Dot clients explicitly disable reqwest retries.
+            // The pinned default protocol-NACK policy has no HTTP/2 or
+            // HTTP/3 feature today; do not rely on that feature combination
+            // for the one-attempt contract if dependencies change.
             builder = builder.retry(reqwest::retry::never());
         }
         if let Some(proxy) = &route {
