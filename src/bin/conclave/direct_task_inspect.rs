@@ -481,6 +481,13 @@ mod tests {
         backend: bool,
         steps: Vec<(&'static str, Value)>,
     ) -> (url::Url, thread::JoinHandle<()>) {
+        server_result(backend, steps, None)
+    }
+    fn server_result(
+        backend: bool,
+        steps: Vec<(&'static str, Value)>,
+        challenge: Option<bool>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let root = url::Url::parse(&format!(
@@ -532,6 +539,15 @@ mod tests {
                     Some(WORKSPACE)
                 );
                 assert!(!headers.contains_key("cookie"));
+                if let Some(marker) = challenge {
+                    let field = if marker {
+                        "cf-mitigated: challenge\r\n"
+                    } else {
+                        ""
+                    };
+                    write!(stream,"HTTP/1.1 403 Forbidden\r\n{field}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
                 let raw = serde_json::to_vec(&body).unwrap();
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",raw.len()).unwrap();
                 stream.write_all(&raw).unwrap();
@@ -1035,5 +1051,271 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
+    #[::core::prelude::v1::test]
+    fn native_task_inspect_challenge_exact_current_pause_and_stale() {
+        for (compact, mode) in [
+            (false, 0),
+            (true, 0),
+            (false, 1),
+            (true, 2),
+            (false, 3),
+            (true, 4),
+            (false, 5),
+        ] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_challenge(compact, mode))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_challenge(compact: bool, mode: u8) {
+        use conclave::schedule::Schedule;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Inspect challenge fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        account.dot_account_id = Some(WORKSPACE.into());
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        let mut other = Account::new(
+            "Independent",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        other.remote_profile = Some("other-profile".into());
+        other.remote_room = Some("other-room".into());
+        let bid = other.id;
+        data.add_account(other.clone()).unwrap();
+        let now = conclave::now_ms();
+        let schedule = data
+            .add_schedule(
+                Schedule::new(account.clone(), "first", "saved text", now, 120, Some(120)).unwrap(),
+            )
+            .unwrap();
+        let other_schedule = data
+            .add_schedule(Schedule::new(other, "other", "other text", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let other_before = data
+            .schedules
+            .iter()
+            .find(|s| s.id == other_schedule)
+            .unwrap()
+            .clone();
+        let row = data
+            .append(
+                aid,
+                conclave::dot::verified_message_for_desktop_fixture(&account, &wire()).unwrap(),
+            )
+            .unwrap();
+        let rows = data.messages(aid).to_vec();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: if compact {
+                            size(px(1024.), px(768.))
+                        } else {
+                            size(px(1440.), px(900.))
+                        },
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let (root, server) = server_result(
+            true,
+            vec![("/backend-api/tbo/fixture-profile", Value::Null)],
+            Some(mode != 1),
+        );
+        let task_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        task_listener.set_nonblocking(true).unwrap();
+        let task_root =
+            url::Url::parse(&format!("http://{}/", task_listener.local_addr().unwrap())).unwrap();
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = DotPane::Chat;
+                v.inspector = false;
+                v.credentials.set(aid, SECRET.into()).unwrap();
+                v.composer
+                    .update(cx, |i, cx| i.set_value("Independent local draft", w, cx));
+                v.direct_task_test_roots = Some((root, task_root));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let button = SharedString::from(format!("direct-task-inspect-{row}"));
+            assert!(w.find(button.clone()).visible());
+            w.click(button, cx);
+            w.render_frame(cx);
+            w.click("task-inspect-confirm", cx);
+            let cover = if mode == 2 {
+                Some(w.open_dialog(cx, |d, _, _| d.title("Synthetic cover")))
+            } else {
+                None
+            };
+            view.update(cx, |v, cx| {
+                let pending = v.direct_task_test_pending.take().unwrap();
+                assert!(if mode == 1 {
+                    matches!(&pending.result, Err(Error::Http(403)))
+                } else {
+                    matches!(&pending.result, Err(Error::DotChallenge))
+                });
+                let replacement = Arc::new(AtomicBool::new(false));
+                if mode == 3 {
+                    v.busy.insert(aid, replacement.clone());
+                } else if mode == 4 {
+                    let mut newer = v.data.clone();
+                    newer.account_mut(bid).unwrap().name = "newer durable snapshot".into();
+                    v.store.save(&newer).unwrap();
+                } else if mode == 5 {
+                    v.close_task_inspect(pending.id, w, cx);
+                    assert!(pending.route.cancellation().load(Ordering::Acquire));
+                }
+                let before = std::fs::read(&path).unwrap();
+                v.finish_task_inspect(pending.id, pending.route, pending.result, w, cx);
+                assert_eq!(v.data.messages(aid), rows);
+                assert_eq!(
+                    v.composer.read(cx).value().as_ref(),
+                    "Independent local draft"
+                );
+                assert_eq!(
+                    v.data
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == other_schedule)
+                        .unwrap(),
+                    &other_before
+                );
+                assert!(!v.dot_challenge_holds.blocks_automatic(bid));
+                assert!(v.direct_task_worker.is_none());
+                if mode == 0 {
+                    assert!(matches!(
+                        v.direct_task_inspect.as_ref().unwrap().phase,
+                        Phase::Challenge {
+                            pause_pending: false
+                        }
+                    ));
+                    assert!(v.dot_challenge_holds.blocks_automatic(aid));
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == schedule)
+                            .unwrap()
+                            .next_at_ms
+                            .is_none()
+                    );
+                    let durable: Snapshot =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(durable.schedules, v.data.schedules);
+                    assert_eq!(durable.messages(aid), rows);
+                } else {
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == schedule)
+                            .unwrap()
+                            .next_at_ms
+                            .is_some()
+                    );
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                    if mode == 4 {
+                        assert!(matches!(
+                            v.direct_task_inspect.as_ref().unwrap().phase,
+                            Phase::Challenge {
+                                pause_pending: true
+                            }
+                        ));
+                        assert!(v.dot_challenge_holds.blocks_automatic(aid));
+                        assert!(v.dot_challenge_holds.schedule_pause_pending(aid));
+                    } else {
+                        assert!(!v.dot_challenge_holds.blocks_schedule(aid));
+                        if mode == 1 {
+                            assert!(matches!(
+                                v.direct_task_inspect.as_ref().unwrap().phase,
+                                Phase::Failed
+                            ));
+                        } else {
+                            assert!(v.direct_task_inspect.is_none());
+                        }
+                    }
+                }
+                if mode == 3 {
+                    assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &replacement));
+                    assert!(!replacement.load(Ordering::Acquire));
+                    v.busy.remove(&aid);
+                }
+                assert!(v.busy.is_empty());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            if mode == 0 || mode == 4 {
+                assert!(w.find("task-inspect-challenge").visible());
+                let text = if mode == 0 {
+                    "future schedules are paused"
+                } else {
+                    "before closing or restarting"
+                };
+                assert!(
+                    gpui_kit::base::test_support::texts(w)
+                        .iter()
+                        .any(|t| t.visible() && t.text().contains(text))
+                );
+                assert!(w.try_find("task-inspect-confirm").is_none());
+            }
+            if let Some(cover) = cover {
+                assert!(w.has_active_dialog(cx));
+                w.close_dialog_by_id(cover, cx);
+            }
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert!(
+            matches!(task_listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+        );
     }
 }
