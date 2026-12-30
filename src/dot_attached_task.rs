@@ -721,3 +721,714 @@ fn safe_title(name: &str, forbidden: &[&str], secret: &str) -> Option<String> {
     }
     Some(title.to_owned())
 }
+
+#[cfg(test)]
+impl TaskOrigin {
+    pub(crate) fn loopback_fixture(root: Url) -> Result<Self> {
+        if root.scheme() != "http"
+            || root.host_str() != Some("127.0.0.1")
+            || root.port().is_none()
+            || root.path() != "/"
+            || !root.username().is_empty()
+            || root.password().is_some()
+            || root.query().is_some()
+            || root.fragment().is_some()
+        {
+            return Err(Error::Invalid("local task fixture endpoint"));
+        }
+        Ok(Self(root))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        collections::BTreeMap,
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const SECRET: &str = "synthetic-attached-task-token";
+    const WORKSPACE: &str = "fixture-task-workspace";
+    const PROFILE: &str = "/backend-api/tbo/fixture-profile";
+    const ROOM: &str = "/backend-api/messaging/rooms/fixture-room";
+    const AROUND: &str =
+        "/backend-api/messaging/rooms/fixture-room/messages?limit=32&around=fixture-message";
+    const TASK: &str = "/v1/threads/task-thread-private";
+    const TURN: &str =
+        "/v2/threads/task-thread-private/turns?limit=1&sortDirection=desc&itemsView=notLoaded";
+
+    fn profile() -> Value {
+        json!({"id":"fixture-profile","display_name":"Fixture","messaging_room_id":"fixture-room","status":"active"})
+    }
+    fn room() -> Value {
+        json!({"id":"fixture-room","type":"DM","app_source":"chatgpt:messaging","aeon_id":"fixture-profile",
+            "members":[{"account_user_id":"fixture-dot-member","aeon_id":"fixture-profile"},{"account_user_id":"fixture-human"}]})
+    }
+    fn message_wire() -> Value {
+        json!({"id":"fixture-message","room_id":"fixture-room","account_id":WORKSPACE,
+            "account_user_id":"fixture-dot-member",
+            "created_at":"2026-01-01T00:00:03.000000001Z",
+            "updated_at":"2026-01-01T00:00:04.000000001Z",
+            "content":{"text":"A task was attached","attachments":[{"type":"thread","thread_id":"task-thread-private"}]}})
+    }
+    fn fixture() -> (Snapshot, Credentials, Account, Id) {
+        let mut account =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        account.dot_account_id = Some(WORKSPACE.into());
+        let proof = crate::dot_room_proof::live_fixture(&account);
+        let message = crate::dot::verified_live_message(&proof, &message_wire()).unwrap();
+        assert!(task_inspect_candidate(&account, &message));
+        let id = message.id;
+        let mut state = Snapshot::default();
+        state.add_account(account.clone()).unwrap();
+        state.append(account.id, message).unwrap();
+        state.validate().unwrap();
+        let mut credentials = Credentials::default();
+        credentials.set(account.id, SECRET.into()).unwrap();
+        (state, credentials, account, id)
+    }
+
+    fn worker(
+        state: &Snapshot,
+        credentials: &Credentials,
+        account: Id,
+        row: Id,
+    ) -> TaskInspectWorker {
+        let review = TaskInspectReview::prepare(state, credentials, account, row).unwrap();
+        let nonce = review.id();
+        review
+            .confirm(state, credentials, nonce, true)
+            .unwrap()
+            .into_worker(state, credentials)
+            .unwrap()
+    }
+    fn row_mut(state: &mut Snapshot, account: Id) -> &mut Message {
+        &mut state.conversations.get_mut(&account).unwrap().messages[0]
+    }
+
+    struct Step {
+        path: &'static str,
+        status: &'static str,
+        body: Vec<u8>,
+        redirect: Option<String>,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+    impl Step {
+        fn json(path: &'static str, body: Value) -> Self {
+            Self {
+                path,
+                status: "200 OK",
+                body: serde_json::to_vec(&body).unwrap(),
+                redirect: None,
+                cancel: None,
+            }
+        }
+    }
+
+    struct Server {
+        url: Url,
+        done: Arc<AtomicBool>,
+        worker: thread::JoinHandle<()>,
+    }
+
+    fn serve_request(mut stream: TcpStream, step: &Step, task_headers: bool) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), format!("GET {} HTTP/1.1", step.path));
+        let mut headers = BTreeMap::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').expect("HTTP header");
+            assert!(
+                headers
+                    .insert(name.to_ascii_lowercase(), value.trim().to_owned())
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer synthetic-attached-task-token")
+        );
+        assert_eq!(
+            headers.get("chatgpt-account-id").map(String::as_str),
+            Some(WORKSPACE)
+        );
+        assert_eq!(
+            headers
+                .get("x-openai-expected-account-id")
+                .map(String::as_str),
+            Some(WORKSPACE)
+        );
+        assert!(!headers.contains_key("cookie"));
+        assert!(
+            headers
+                .get("content-length")
+                .is_none_or(|value| value == "0")
+        );
+        if task_headers {
+            assert_eq!(
+                headers.get("x-openai-product-sku").map(String::as_str),
+                Some("unknown")
+            );
+            assert_eq!(
+                headers.get("content-type").map(String::as_str),
+                Some("application/json")
+            );
+        } else {
+            assert!(!headers.contains_key("x-openai-product-sku"));
+        }
+        if let Some(cancel) = &step.cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", step.status, step.body.len()).unwrap();
+        if let Some(location) = &step.redirect {
+            write!(stream, "Location: {location}\r\n").unwrap();
+        }
+        write!(stream, "\r\n").unwrap();
+        if let Err(error) = stream.write_all(&step.body) {
+            assert!(
+                (step.body.len() as u64 > MAX_TASK_RESPONSE || step.cancel.is_some())
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ),
+                "unexpected fixture write failure: {error}"
+            );
+        }
+    }
+
+    impl Server {
+        fn start(steps: Vec<Step>, task_headers: bool, backend: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = Url::parse(&format!(
+                "http://{}{}",
+                listener.local_addr().unwrap(),
+                if backend { "/backend-api" } else { "/" }
+            ))
+            .unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_worker = done.clone();
+            let worker = thread::spawn(move || {
+                let mut steps = steps.iter();
+                let mut next = steps.next();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let step = next.expect("unexpected or repeated network request");
+                            serve_request(stream, step, task_headers);
+                            next = steps.next();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if done_worker.load(Ordering::Acquire) {
+                                assert!(next.is_none(), "expected request did not occur");
+                                break;
+                            }
+                            assert!(Instant::now() < deadline, "fixture deadline");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            });
+            Self { url, done, worker }
+        }
+
+        fn finish(self) {
+            self.done.store(true, Ordering::Release);
+            self.worker.join().unwrap();
+        }
+    }
+
+    fn room_steps(target: Value) -> Vec<Step> {
+        vec![
+            Step::json(PROFILE, profile()),
+            Step::json(ROOM, room()),
+            Step::json(AROUND, target),
+        ]
+    }
+    fn around(row: Value) -> Value {
+        json!({"room_id":"fixture-room","account_id":WORKSPACE,"items":[row]})
+    }
+    fn metadata() -> Value {
+        json!({"account_id":WORKSPACE,"thread":{"id":"task-thread-private","name":"Build package Ω",
+            "status":{"type":"active","activeFlags":[{"arbitrary":"NEVER DISCLOSE TASK TOOL PAYLOAD"}]},
+            "account_id":WORKSPACE,"content":"PRIVATE TASK CONTENT"}})
+    }
+    fn latest_turn() -> Value {
+        json!({"threadId":"task-thread-private","account_id":WORKSPACE,"data":[{
+            "id":"task-turn-private","status":"completed","threadId":"task-thread-private",
+            "items":[{"type":"functionCallOutput","output":"NEVER DISCLOSE OUTPUT"}]
+        }]})
+    }
+
+    /// Test-only loopback injection at the two private transport origins.
+    /// All request/parsing guards below are the production implementation.
+    fn read_fixture(
+        worker: TaskInspectWorker,
+        room_server: &Server,
+        task_server: &Server,
+        cancel: &AtomicBool,
+    ) -> Result<TaskInspectObservation> {
+        let guard = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            if credential_sha256(&worker.secret) != worker.pin.credential_sha256 {
+                return Err(Error::Conflict);
+            }
+            crate::dot_room_proof::check_account_hint(&worker.pin.account, &worker.secret)
+        };
+        guard()?;
+        let adapter = Adapter::for_account(&worker.pin.account)?;
+        let details = crate::dot::read_attached_task_loopback_fixture(
+            &adapter,
+            &worker.pin.account,
+            &worker.secret,
+            &worker.pin.row,
+            cancel,
+            &guard,
+            (room_server.url.clone(), task_server.url.clone()),
+        )?;
+        guard()?;
+        Ok(TaskInspectObservation {
+            pin: worker.pin,
+            details,
+        })
+    }
+
+    fn run(
+        state: &Snapshot,
+        credentials: &Credentials,
+        account: Id,
+        row: Id,
+        room_steps: Vec<Step>,
+        task_steps: Vec<Step>,
+        cancel: &AtomicBool,
+    ) -> Result<TaskInspectObservation> {
+        let room_server = Server::start(room_steps, false, true);
+        let task_server = Server::start(task_steps, true, false);
+        let result = read_fixture(
+            worker(state, credentials, account, row),
+            &room_server,
+            &task_server,
+            cancel,
+        );
+        room_server.finish();
+        task_server.finish();
+        result
+    }
+
+    #[test]
+    fn attached_task_review_exact_read_only_result_and_stale_acceptance() {
+        let (state, credentials, account, row) = fixture();
+        let before = serde_json::to_vec(&state).unwrap();
+        let result = run(
+            &state,
+            &credentials,
+            account.id,
+            row,
+            room_steps(around(message_wire())),
+            vec![
+                Step::json(TASK, metadata()),
+                Step::json(TURN, latest_turn()),
+            ],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.account_id(), account.id);
+        assert_eq!(result.message_id(), row);
+        assert_eq!(result.title(), Some("Build package Ω"));
+        assert_eq!(result.thread_status(), ThreadStatus::Unknown);
+        assert_eq!(result.latest_turn_status(), LatestTurnStatus::Completed);
+        assert!(result.matches_current(&state, &credentials));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        let mut changed = state.clone();
+        row_mut(&mut changed, account.id).text.push_str(" changed");
+        assert!(!result.matches_current(&changed, &credentials));
+        let mut changed = state.clone();
+        changed.account_mut(account.id).unwrap().remote_room = Some("other-room".into());
+        assert!(!result.matches_current(&changed, &credentials));
+        let mut changed = state.clone();
+        changed
+            .create_owned_room("Other owner", vec![account.id], crate::RoomMode::Manual)
+            .unwrap();
+        assert!(!result.matches_current(&changed, &credentials));
+        let mut rotated = credentials.clone();
+        rotated
+            .set(account.id, "different synthetic-token".replace(' ', "-"))
+            .unwrap();
+        assert!(!result.matches_current(&state, &rotated));
+        rotated.set(account.id, SECRET.into()).unwrap();
+        assert!(!result.matches_current(&state, &rotated)); // generation ABA
+    }
+
+    #[test]
+    fn attached_task_review_requires_explicit_exact_current_proof_before_handoff() {
+        let (state, credentials, account, row) = fixture();
+        let review = TaskInspectReview::prepare(&state, &credentials, account.id, row).unwrap();
+        assert!(
+            review
+                .confirm(&state, &credentials, Id::new_v4(), true)
+                .is_err()
+        );
+        let review = TaskInspectReview::prepare(&state, &credentials, account.id, row).unwrap();
+        let nonce = review.id();
+        assert!(review.confirm(&state, &credentials, nonce, false).is_err());
+        let review = TaskInspectReview::prepare(&state, &credentials, account.id, row).unwrap();
+        let nonce = review.id();
+        let confirmed = review.confirm(&state, &credentials, nonce, true).unwrap();
+        let mut changed = state.clone();
+        row_mut(&mut changed, account.id).text.push('!');
+        assert!(confirmed.into_worker(&changed, &credentials).is_err());
+        let mut changed = state.clone();
+        changed.account_mut(account.id).unwrap().dot_account_id = None;
+        assert!(TaskInspectReview::prepare(&changed, &credentials, account.id, row).is_err());
+        assert!(
+            TaskInspectReview::prepare(&state, &Credentials::default(), account.id, row).is_err()
+        );
+        for mutation in 0..5 {
+            let mut changed = state.clone();
+            let m = row_mut(&mut changed, account.id);
+            match mutation {
+                0 => m.role = Role::User,
+                1 => m.delivery = Delivery::Unknown,
+                2 => m.member = Some(account.id),
+                3 => m.dot_observation.as_mut().unwrap().verified_created_at = None,
+                4 => {
+                    m.dot_observation
+                        .as_mut()
+                        .unwrap()
+                        .non_file_attachments
+                        .as_mut()
+                        .unwrap()
+                        .threads = 2
+                }
+                _ => unreachable!(),
+            }
+            assert!(TaskInspectReview::prepare(&changed, &credentials, account.id, row).is_err());
+        }
+        let mut duplicate = state.clone();
+        let mut second = row_mut(&mut duplicate, account.id).clone();
+        second.id = Id::new_v4();
+        second.delivery = Delivery::Unknown;
+        duplicate
+            .conversations
+            .get_mut(&account.id)
+            .unwrap()
+            .messages
+            .push(second);
+        assert!(TaskInspectReview::prepare(&duplicate, &credentials, account.id, row).is_err());
+        let mut deleted = state.clone();
+        let tombstone = crate::dot_tombstone::RemoteTombstone::from_wire(
+            &account,
+            &json!({
+                "id":"fixture-message","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:06Z"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        deleted.dot_tombstones.insert(&account, tombstone).unwrap();
+        assert!(TaskInspectReview::prepare(&deleted, &credentials, account.id, row).is_err());
+        // Public fixed-origin worker is safe to test with cancellation
+        // already signalled: it must not open a single network connection.
+        assert!(matches!(
+            worker(&state, &credentials, account.id, row).read(&AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn attached_task_fresh_bad_attachment_or_identity_never_contacts_task_backend() {
+        let (state, credentials, account, row) = fixture();
+        let mut bad = Vec::new();
+        for mutation in 0..12 {
+            let mut wire = message_wire();
+            match mutation {
+                0 => {
+                    wire["content"]["attachments"] = json!([{"type":"thread","thread_id":"task-thread-private"},{"type":"thread","thread_id":"another-thread"}])
+                }
+                1 => wire["content"]["attachments"][0]["thread_id"] = json!("%2F.."),
+                2 => wire["content"]["attachments"][0]["threadId"] = json!("different-thread"),
+                3 => wire["content"]["attachments"][0]["file_id"] = json!("file"),
+                4 => wire["content"]["attachments"][0]["thread_id"] = Value::Null,
+                5 => wire["room_id"] = json!("foreign-room"),
+                6 => wire["account_id"] = json!("foreign-workspace"),
+                7 => wire["account_user_id"] = json!("fixture-human"),
+                8 => wire["content"]["text"] = json!("Changed content"),
+                9 => wire["created_at"] = json!("2026-01-01T00:00:05Z"),
+                10 => wire["updated_at"] = json!("2026-01-01T00:00:07Z"),
+                11 => wire["deleted_at"] = json!("2026-01-01T00:00:07Z"),
+                _ => unreachable!(),
+            }
+            bad.push(around(wire));
+        }
+        let mut contradictory = message_wire();
+        contradictory["message_id"] = json!("other-message");
+        bad.push(around(contradictory));
+        bad.push(json!({"items":[message_wire(),message_wire()]}));
+        bad.push(json!({"items":[]}));
+        for wire in bad {
+            let result = run(
+                &state,
+                &credentials,
+                account.id,
+                row,
+                room_steps(wire),
+                vec![],
+                &AtomicBool::new(false),
+            );
+            assert!(
+                result.is_err(),
+                "unverified attachment must not inspect task"
+            );
+        }
+    }
+
+    #[test]
+    fn attached_task_foreign_or_oversized_responses_and_redirect_fail_closed() {
+        let (state, credentials, account, row) = fixture();
+        for mutation in 0..8 {
+            let mut bad = metadata();
+            match mutation {
+                0 => bad["thread"]["id"] = json!("foreign-thread"),
+                1 => bad["account_id"] = json!("foreign-workspace"),
+                2 => bad["thread"]["account_id"] = json!("foreign-workspace"),
+                3 => bad["accountId"] = json!("foreign-workspace"),
+                4 => {
+                    bad.as_object_mut().unwrap().remove("account_id");
+                    bad["accountId"] = json!("foreign-workspace");
+                }
+                5 => {
+                    bad["thread"].as_object_mut().unwrap().remove("account_id");
+                    bad["thread"]["accountId"] = json!("foreign-workspace");
+                }
+                6 => bad["threadId"] = json!("foreign-thread"),
+                7 => bad["thread"]["thread_id"] = json!("foreign-thread"),
+                _ => unreachable!(),
+            }
+            let result = run(
+                &state,
+                &credentials,
+                account.id,
+                row,
+                room_steps(around(message_wire())),
+                vec![Step::json(TASK, bad)],
+                &AtomicBool::new(false),
+            );
+            assert!(result.is_err());
+        }
+        let huge = Step {
+            path: TASK,
+            status: "200 OK",
+            body: vec![b' '; MAX_TASK_RESPONSE as usize + 1],
+            redirect: None,
+            cancel: None,
+        };
+        assert!(matches!(
+            run(
+                &state,
+                &credentials,
+                account.id,
+                row,
+                room_steps(around(message_wire())),
+                vec![huge],
+                &AtomicBool::new(false)
+            ),
+            Err(Error::Limit)
+        ));
+        for mutation in 0..8 {
+            let mut bad = latest_turn();
+            match mutation {
+                0 => bad["threadId"] = json!("other-thread"),
+                1 => bad["data"][0]["threadId"] = json!("other-thread"),
+                2 => bad["data"][0]["id"] = json!("../invalid"),
+                3 => {
+                    bad["data"] =
+                        json!([{"id":"one","status":"completed"},{"id":"two","status":"completed"}])
+                }
+                4 => bad["accountId"] = json!("foreign-workspace"),
+                5 => {
+                    bad.as_object_mut().unwrap().remove("account_id");
+                    bad["accountId"] = json!("foreign-workspace");
+                }
+                6 => bad["data"][0]["accountId"] = json!("foreign-workspace"),
+                7 => bad["data"][0]["thread_id"] = json!("other-thread"),
+                _ => unreachable!(),
+            }
+            assert!(
+                run(
+                    &state,
+                    &credentials,
+                    account.id,
+                    row,
+                    room_steps(around(message_wire())),
+                    vec![Step::json(TASK, metadata()), Step::json(TURN, bad)],
+                    &AtomicBool::new(false)
+                )
+                .is_err()
+            );
+        }
+        let foreign = Server::start(vec![], false, false);
+        let redirect = Step {
+            path: TASK,
+            status: "302 Found",
+            body: vec![],
+            redirect: Some(format!("{}steal", foreign.url)),
+            cancel: None,
+        };
+        let result = run(
+            &state,
+            &credentials,
+            account.id,
+            row,
+            room_steps(around(message_wire())),
+            vec![redirect],
+            &AtomicBool::new(false),
+        );
+        foreign.finish(); // no cross-origin credential request
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn attached_task_known_latest_turn_does_not_promote_unknown_active_flags() {
+        let (state, credentials, account, row) = fixture();
+        for flags in [
+            json!([null]),
+            json!([{}]),
+            json!([123]),
+            json!(["unknown"]),
+            json!([{"type":"future-flag"}]),
+        ] {
+            let mut doc = metadata();
+            doc["thread"]["status"]["activeFlags"] = flags;
+            let result = run(
+                &state,
+                &credentials,
+                account.id,
+                row,
+                room_steps(around(message_wire())),
+                vec![Step::json(TASK, doc), Step::json(TURN, latest_turn())],
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(result.thread_status(), ThreadStatus::Unknown);
+            assert_eq!(result.latest_turn_status(), LatestTurnStatus::Completed);
+        }
+        let mut doc = metadata();
+        doc["thread"]["status"]["activeFlags"] = json!([]);
+        let mut latest = latest_turn();
+        latest["data"][0]["status"] = json!("needsInput");
+        let result = run(
+            &state,
+            &credentials,
+            account.id,
+            row,
+            room_steps(around(message_wire())),
+            vec![Step::json(TASK, doc), Step::json(TURN, latest)],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.thread_status(), ThreadStatus::Active);
+        assert_eq!(result.latest_turn_status(), LatestTurnStatus::NeedsInput);
+        let mut malformed = metadata();
+        malformed["thread"]["status"]["activeFlags"] = json!({"invalid":true});
+        assert!(
+            run(
+                &state,
+                &credentials,
+                account.id,
+                row,
+                room_steps(around(message_wire())),
+                vec![Step::json(TASK, malformed)],
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn attached_task_unknown_and_hidden_title_omitted_and_cancellation_stops_next_get() {
+        let (state, credentials, account, row) = fixture();
+        let unknown = json!({"thread":{"id":"task-thread-private","name":"task-thread-private","status":{"type":"active"}}});
+        let result = run(
+            &state,
+            &credentials,
+            account.id,
+            row,
+            room_steps(around(message_wire())),
+            vec![
+                Step::json(TASK, unknown),
+                Step::json(TURN, json!({"data":[]})),
+            ],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.title(), None);
+        assert_eq!(result.thread_status(), ThreadStatus::Unknown);
+        assert_eq!(result.latest_turn_status(), LatestTurnStatus::Unknown);
+        for title in [
+            "control\nname",
+            "https://external.invalid",
+            "Bearer synthetic-secret",
+            "fixture-message",
+            "SECRET token",
+            "task-turn-private",
+            "file/path",
+            "visible\u{202e}hidden",
+            SECRET,
+        ] {
+            assert!(
+                safe_title(title, &["fixture-message", "task-turn-private"], SECRET).is_none(),
+                "{title}"
+            );
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut rooms = room_steps(around(message_wire()));
+        rooms.last_mut().unwrap().cancel = Some(cancel.clone());
+        assert!(matches!(
+            run(
+                &state,
+                &credentials,
+                account.id,
+                row,
+                rooms,
+                vec![],
+                &cancel
+            ),
+            Err(Error::Cancelled)
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut task = Step::json(TASK, metadata());
+        task.cancel = Some(cancel.clone());
+        assert!(matches!(
+            run(
+                &state,
+                &credentials,
+                account.id,
+                row,
+                room_steps(around(message_wire())),
+                vec![task],
+                &cancel
+            ),
+            Err(Error::Cancelled)
+        ));
+    }
+}

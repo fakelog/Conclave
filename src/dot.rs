@@ -4778,6 +4778,43 @@ pub(crate) fn read_attached_task(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn read_attached_task_loopback_fixture(
+    adapter: &Adapter,
+    account: &Account,
+    secret: &str,
+    row: &Message,
+    cancel: &AtomicBool,
+    guard: &impl Fn() -> Result<()>,
+    roots: (url::Url, url::Url),
+) -> Result<crate::dot_attached_task::TaskDetails> {
+    let (room_root, task_root) = roots;
+    if room_root.scheme() != "http"
+        || room_root.host_str() != Some("127.0.0.1")
+        || room_root.port().is_none()
+        || room_root.path() != "/backend-api"
+        || !room_root.username().is_empty()
+        || room_root.password().is_some()
+        || room_root.query().is_some()
+        || room_root.fragment().is_some()
+        || secret != "synthetic-attached-task-token"
+    {
+        return Err(Error::Invalid("local room task fixture endpoint"));
+    }
+    DotHttp {
+        adapter,
+        account,
+        secret: Some(secret),
+        root: room_root,
+    }
+    .inspect_attached_task(
+        row,
+        &crate::dot_attached_task::TaskOrigin::loopback_fixture(task_root)?,
+        cancel,
+        guard,
+    )
+}
+
 impl Adapter {
     pub(crate) fn dot_send_image(
         &self,
