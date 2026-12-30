@@ -1057,6 +1057,9 @@ mod tests {
         account.set_dot_account_id("fixture-workspace").unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        account.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let aid = account.id;
         data.add_account(account.clone()).unwrap();
         store.save(&data).unwrap();
@@ -1272,6 +1275,47 @@ mod tests {
         })
         .unwrap();
         app.run_until_parked();
+        for mode in 0..3 {
+            open(&mut app);
+            confirm(&mut app);
+            app.update(|cx| {
+                view.update(cx, |v, cx| {
+                    let pending = v.remote_preview_test_pending.take().unwrap();
+                    let PreviewResult::UrlOnly { plan, .. } = pending.result else {
+                        panic!("URL-only fixture");
+                    };
+                    if mode == 1 {
+                        pending.worker.cancellation().store(true, Ordering::Release);
+                    }
+                    v.finish_remote_preview(
+                        pending.worker,
+                        pending.id,
+                        pending.pin,
+                        PreviewResult::UrlOnly {
+                            plan,
+                            result: Err(if mode == 0 {
+                                Error::Http(403)
+                            } else {
+                                Error::DotChallenge
+                            }),
+                        },
+                        cx,
+                    );
+                    assert!(
+                        v.busy.is_empty()
+                            && v.remote_preview_worker.is_none()
+                            && v.dot_saved_preview.is_none()
+                    );
+                    assert_eq!(v.dot_challenge_holds.blocks_automatic(aid), mode == 2);
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                    assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+                    if mode == 2 {
+                        assert!(v.status.contains("nothing saved or displayed"));
+                    }
+                })
+            });
+            advance(&mut app);
+        }
         // A newly grouped owner may not confirm old Direct review.
         open(&mut app);
         app.update_window(window, |_, w, cx| {
@@ -1298,6 +1342,18 @@ mod tests {
         })
         .unwrap();
         assert!(!dir.path().join("Native fixture file").exists());
+        app.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.credentials.remove(aid);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     fn audit_library_preview_scope(
@@ -1776,6 +1832,9 @@ mod tests {
         .unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        account.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let id = account.id;
         data.add_account(account.clone()).unwrap();
         let b = Account::new(
@@ -2014,6 +2073,46 @@ mod tests {
         .unwrap();
         app.advance_clock(std::time::Duration::from_secs(1));
         app.run_until_parked();
+        for mode in 0..3 {
+            open_library(&mut app);
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("remote-preview-confirm", cx);
+                view.update(cx, |v, cx| {
+                    let p = v.remote_preview_test_pending.take().unwrap();
+                    assert!(matches!(&p.result, PreviewResult::Known(_)));
+                    if mode == 1 {
+                        p.worker.cancellation().store(true, Ordering::Release);
+                    }
+                    v.finish_remote_preview(
+                        p.worker,
+                        p.id,
+                        p.pin,
+                        PreviewResult::Known(Err(if mode == 0 {
+                            Error::Http(403)
+                        } else {
+                            Error::DotChallenge
+                        })),
+                        cx,
+                    );
+                    assert!(
+                        v.busy.is_empty()
+                            && v.remote_preview_worker.is_none()
+                            && v.dot_saved_preview.is_none()
+                    );
+                    assert_eq!(v.dot_challenge_holds.blocks_automatic(id), mode == 2);
+                    assert!(!v.dot_challenge_holds.blocks_automatic(bid));
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(id));
+                    assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+                    if mode == 2 {
+                        assert!(v.status.contains("nothing saved or displayed"));
+                    }
+                });
+            })
+            .unwrap();
+            app.advance_clock(std::time::Duration::from_secs(1));
+            app.run_until_parked();
+        }
         open_library(&mut app);
         app.update_window(window, |_, w, cx| {
             w.render_frame(cx);
@@ -2059,6 +2158,18 @@ mod tests {
             assert!(!dir.path().join("report.md").exists());
         })
         .unwrap();
+        app.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.credentials.remove(id);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 

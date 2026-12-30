@@ -1237,6 +1237,9 @@ mod tests {
         )
         .unwrap();
         a.set_dot_account_id("fixture-workspace").unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        a.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let id = a.id;
         let roster = |secret: &str| {
             if known {
@@ -1297,12 +1300,49 @@ mod tests {
         let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
-                crate::reveal_inspector_section(w, button, app);
-                assert!(w.find(button).visible());
+                // A sliver-visible icon is insufficient for the real click:
+                // stock test click uses its full bounds center. Keep that
+                // center inside the actual inspector viewport after reflow.
+                let mut reachable = false;
+                for _ in 0..18 {
+                    let target = w.find(button);
+                    let center = target.bounds().center();
+                    let pane = w.find("workbench-scroll").bounds();
+                    let window = w.viewport_size();
+                    if target.visible()
+                        && center.x > pane.origin.x + px(2.)
+                        && center.x < pane.origin.x + pane.size.width - px(2.)
+                        && center.y > pane.origin.y + px(2.)
+                        && center.y < pane.origin.y + pane.size.height - px(2.)
+                        && center.x > px(2.)
+                        && center.x < window.width - px(2.)
+                        && center.y > px(2.)
+                        && center.y < window.height - px(2.)
+                    {
+                        reachable = true;
+                        break;
+                    }
+                    w.scroll(
+                        "workbench-scroll",
+                        ScrollDelta::Pixels(point(px(0.), pane.center().y - center.y)),
+                        app,
+                    );
+                    w.render_frame(app);
+                }
+                assert!(
+                    reachable,
+                    "real Library Save pointer unreachable: {:?}, pane {:?}",
+                    w.find(button).bounds(),
+                    w.find("workbench-scroll").bounds()
+                );
                 assert_ne!(w.find(button).disabled(), Some(true));
                 w.click(button, app);
                 let v = view.read(app);
-                assert!(v.library_url_picker.is_some());
+                assert!(
+                    v.library_url_picker.is_some(),
+                    "real Library Save click did not admit picker: {}",
+                    v.status
+                );
                 assert!(
                     v.library_url_review_dialog.is_none()
                         && v.library_url_test_pending.is_none()
@@ -1816,6 +1856,44 @@ mod tests {
                 assert!(v.dot_saved_preview.is_none());
             }
         });
+        for mode in 0..3 {
+            let destination = dir.path().join(format!("challenge-{mode}.bin"));
+            let _ = open(cx, &destination);
+            confirm(cx);
+            cx.update(|app| {
+                view.update(app, |v, cx| {
+                    let pending = v.library_url_test_pending.take().unwrap();
+                    let before = std::fs::read(v.store.path()).unwrap();
+                    if mode == 1 {
+                        pending.pin.cancellation().store(true, Ordering::Release);
+                    }
+                    v.finish_library_url_save(
+                        pending.pin,
+                        pending.scope,
+                        pending.review_id,
+                        pending.destination,
+                        Err(if mode == 0 {
+                            Error::Http(403)
+                        } else {
+                            Error::DotChallenge
+                        }),
+                        cx,
+                    );
+                    assert!(
+                        v.library_url_worker.is_none()
+                            && v.busy.is_empty()
+                            && !destination.exists()
+                    );
+                    assert_eq!(v.dot_challenge_holds.blocks_automatic(id), mode == 2);
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(id));
+                    assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+                    if mode == 2 {
+                        assert!(v.status.contains("nothing saved or displayed"));
+                    }
+                })
+            });
+            motion(cx);
+        }
         if known {
             let grouped = dir.path().join("grouped.bin");
             cx.update_window(window, |_, w, app| {
@@ -1859,5 +1937,17 @@ mod tests {
                 );
             });
         }
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials.remove(id);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

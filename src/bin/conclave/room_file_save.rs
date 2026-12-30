@@ -620,6 +620,9 @@ mod tests {
         .unwrap();
         a.remote_profile = Some("fixture-profile".into());
         a.remote_room = Some("fixture-room".into());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        a.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let id = a.id;
         state.add_account(a.clone()).unwrap();
         let mut alias = a.clone();
@@ -1033,6 +1036,101 @@ mod tests {
         });
         assert!(!late.exists());
         idle(cx);
+        let schedule = cx.update(|app| {
+            view.update(app, |v, _| {
+                let account = v.data.account(id).unwrap().clone();
+                let sid = v
+                    .data
+                    .add_schedule(
+                        conclave::schedule::Schedule::new(
+                            account,
+                            "fixture future",
+                            "synthetic",
+                            conclave::now_ms(),
+                            120,
+                            Some(120),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                v.store.save(&v.data).unwrap();
+                sid
+            })
+        });
+        // Actual stock Save review + fixture callback; generic storage 403
+        // and cancelled original never install hold. The matching current
+        // first-party typed challenge pauses the exact future slot.
+        for mode in 0..3 {
+            let destination = dir.path().join(format!("challenge-{mode}.txt"));
+            open(cx, known_button, &destination, "CalpicoFile_fixture");
+            confirm(cx);
+            cx.update(|app| {
+                view.update(app, |v, cx| {
+                    let pending = v.room_file_save_test_pending.take().unwrap();
+                    let before = std::fs::read(v.store.path()).unwrap();
+                    if mode == 1 {
+                        pending.worker.cancellation().store(true, Ordering::Release);
+                    }
+                    v.finish_room_file_save(
+                        pending.worker,
+                        pending.transfer,
+                        Err(if mode == 0 {
+                            Error::Http(403)
+                        } else {
+                            Error::DotChallenge
+                        }),
+                        cx,
+                    );
+                    assert!(v.busy.is_empty() && v.room_file_save_worker.is_none());
+                    assert!(v.dot_saved_preview.is_none() && !destination.exists());
+                    assert!(!v.dot_challenge_holds.blocks_automatic(alias_id));
+                    if mode == 2 {
+                        assert!(v.dot_challenge_holds.blocks_automatic(id));
+                        assert!(!v.dot_challenge_holds.schedule_pause_pending(id));
+                        assert!(
+                            v.data
+                                .schedules
+                                .iter()
+                                .find(|s| s.id == schedule)
+                                .unwrap()
+                                .next_at_ms
+                                .is_none()
+                        );
+                        let disk: Snapshot =
+                            serde_json::from_slice(&std::fs::read(v.store.path()).unwrap())
+                                .unwrap();
+                        assert_eq!(disk.schedules, v.data.schedules);
+                        assert!(v.status.contains("nothing saved or displayed"));
+                    } else {
+                        assert!(!v.dot_challenge_holds.blocks_schedule(id));
+                        assert!(
+                            v.data
+                                .schedules
+                                .iter()
+                                .find(|s| s.id == schedule)
+                                .unwrap()
+                                .next_at_ms
+                                .is_some()
+                        );
+                        assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+                    }
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        }
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials.remove(id);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 
