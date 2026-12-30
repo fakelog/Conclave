@@ -2000,12 +2000,10 @@ impl Store {
         current: bool,
     ) -> Result<Outcome> {
         dispatch.require_exact_claim(state)?;
-        let challenge = current
-            && dispatch.account.provider == Provider::Dot
-            && matches!(&result, Err(Error::DotChallenge))
-            && state
-                .active_account_for(&dispatch.account, RouteUse::Direct)
-                .is_ok();
+        // The original typed Dot marker requires an exact prior even if
+        // its worker is stale and can retire only the old claim Unknown.
+        let reported_challenge = dispatch.account.provider == Provider::Dot
+            && matches!(&result, Err(Error::DotChallenge));
         let mut next = state.clone();
         let outcome = next.finish_schedule(
             dispatch.schedule,
@@ -2020,9 +2018,10 @@ impl Store {
         if !current {
             next.pause_schedule(dispatch.schedule)?;
         }
-        if challenge {
-            // A challenge completion may retire future slots for this
-            // account only after the actual committed prior matches too.
+        if reported_challenge {
+            // Never fall back to an ordinary save after a typed marker.
+            // Stale callbacks cannot pause other same-account slots, nor
+            // overwrite unrelated newer workspace bytes from stale memory.
             self.save_schedule_challenge_exact(state, &next)?;
         } else {
             self.save(&next)?;
