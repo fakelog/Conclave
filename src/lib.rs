@@ -69,6 +69,8 @@ pub mod group_queue_removal;
 pub mod group_queue_resume;
 pub mod group_text_reference;
 pub mod group_timeline;
+#[cfg(feature = "markdown-source")]
+pub mod group_web_links;
 pub mod hark;
 pub mod hermes;
 pub mod local_drafts;

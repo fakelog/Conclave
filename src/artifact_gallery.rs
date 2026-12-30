@@ -486,6 +486,9 @@ impl GroupReplyPin {
     /// Unlike local copy/exports, draft addressing cannot assign an older
     /// or legacy-unproven projection to a later membership.
     pub fn current_dot_author(&self, data: &Snapshot) -> Option<Id> {
+        self.current_dot_source(data).map(|(member, _, _)| member)
+    }
+    fn current_dot_source<'a>(&self, data: &'a Snapshot) -> Option<(Id, &'a Message, &'a Message)> {
         let row = self.resolve(data)?;
         if row.final_deliverable {
             return None;
@@ -519,7 +522,28 @@ impl GroupReplyPin {
         {
             return None;
         }
-        Some(member)
+        Some((member, row, source))
+    }
+    /// Exact public row and a digest of its current matching canonical source.
+    /// Never return the member's retained personal row or its metadata.
+    #[cfg(feature = "markdown-source")]
+    pub(crate) fn current_dot_public_source_revision<'a>(
+        &self,
+        data: &'a Snapshot,
+    ) -> Option<(Id, &'a Message, [u8; 32])> {
+        let (member, public, source) = self.current_dot_source(data)?;
+        // The existing remote-identity check also needs a unique local source
+        // UUID for this exact copy scope, including malformed staged data.
+        if data
+            .messages(member)
+            .iter()
+            .filter(|m| m.id == source.id)
+            .count()
+            != 1
+        {
+            return None;
+        }
+        Some((member, public, source_revision(source)?))
     }
     pub fn final_key(&self, data: &Snapshot) -> Option<Key> {
         let m = self.resolve(data)?;
