@@ -979,4 +979,167 @@ mod tests {
         assert!(!handle_native_cli(&mut state, &store, &["status"]).unwrap());
         assert!(handle_native_cli(&mut state, &store, &["dot-native-unrecognized"]).is_err());
     }
+
+    #[test]
+    fn scoped_cli_native_challenge_exact_prior_or_no_legacy_fallback() {
+        use crate::schedule::Schedule;
+        for mode in [NativeMode::ExistingThread, NativeMode::ExplicitResume] {
+            for case in [
+                "current",
+                "generic403",
+                "stale-disk",
+                "accepted-marker",
+                "event-error-marker",
+            ] {
+                let (_dir, store, mut state, id) = fixture();
+                let account = state.account(id).unwrap().clone();
+                let mut other = account.clone();
+                other.id = Id::new_v4();
+                other.remote_room = Some("other-room-fixture".into());
+                state.add_account(other.clone()).unwrap();
+                let first = state
+                    .add_schedule(
+                        Schedule::new(account.clone(), "first", "prompt", 0, 1, Some(10)).unwrap(),
+                    )
+                    .unwrap();
+                let second = state
+                    .add_schedule(Schedule::new(other, "second", "prompt", 0, 1, Some(10)).unwrap())
+                    .unwrap();
+                store.save(&state).unwrap();
+                let reviewed = review(&state, id, mode);
+                let worker =
+                    NativeCliWorker::capture(&state, &account, "synthetic-native-cli-token")
+                        .unwrap();
+                let mut called = 0;
+                let mut durable_before = Vec::new();
+                let run = execute_turn_scoped(
+                    &mut state,
+                    &store,
+                    &reviewed,
+                    &worker.lease,
+                    Some(&worker),
+                    |_| {},
+                    |actual, claim, cancel, event| {
+                        called += 1;
+                        assert_eq!(actual, &account);
+                        assert_eq!(worker.secret.as_str(), "synthetic-native-cli-token");
+                        assert!(std::ptr::eq(cancel, worker.lease.as_ref()));
+                        assert_eq!(
+                            raw(&store).native_journal.get(claim.id()).unwrap().state(),
+                            NativeState::Claimed
+                        );
+                        if matches!(case, "accepted-marker" | "event-error-marker") {
+                            event(NativeTurnEvent::Accepted {
+                                turn_id: "turn-fixture".into(),
+                            });
+                            event(NativeTurnEvent::Message(NativeMessageObservation {
+                                item_id: "item".into(),
+                                text: "durable evidence".into(),
+                            }));
+                            if case == "event-error-marker" {
+                                event(NativeTurnEvent::Accepted {
+                                    turn_id: "different".into(),
+                                });
+                                assert!(cancel.load(Ordering::Acquire));
+                            }
+                        }
+                        if case == "stale-disk" {
+                            let mut disk = raw(&store);
+                            disk.schedules
+                                .iter_mut()
+                                .find(|s| s.id == first)
+                                .unwrap()
+                                .name = "external fixture".into();
+                            std::fs::write(store.path(), serde_json::to_vec(&disk).unwrap())
+                                .unwrap();
+                        }
+                        durable_before = std::fs::read(store.path()).unwrap();
+                        Err(if case == "generic403" {
+                            Error::Http(403)
+                        } else {
+                            Error::DotChallenge
+                        })
+                    },
+                );
+                assert_eq!(called, 1);
+                match case {
+                    "current" => assert!(matches!(
+                        run.unwrap().remote_error,
+                        Some(Error::DotChallenge)
+                    )),
+                    "generic403" => {
+                        assert!(matches!(run.unwrap().remote_error, Some(Error::Http(403))))
+                    }
+                    _ => {
+                        assert!(matches!(run, Err(Error::Conflict)));
+                        assert_eq!(std::fs::read(store.path()).unwrap(), durable_before);
+                    }
+                }
+                let disk = raw(&store);
+                let row = &disk.native_journal.records()[0];
+                assert_eq!(
+                    row.state(),
+                    match case {
+                        "current" | "generic403" => NativeState::Unknown,
+                        "accepted-marker" | "event-error-marker" => NativeState::Accepted,
+                        _ => NativeState::Claimed,
+                    }
+                );
+                if matches!(case, "accepted-marker" | "event-error-marker") {
+                    assert_eq!(row.messages()[0].text, "durable evidence");
+                }
+                assert_eq!(
+                    disk.schedules
+                        .iter()
+                        .find(|s| s.id == first)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some(),
+                    case != "current"
+                );
+                assert!(
+                    disk.schedules
+                        .iter()
+                        .find(|s| s.id == second)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some()
+                );
+                assert!(disk.messages(id).is_empty());
+                assert!(
+                    !String::from_utf8(std::fs::read(store.path()).unwrap())
+                        .unwrap()
+                        .contains("synthetic-native-cli-token")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_cli_native_foreign_cancel_or_invalid_credential_cannot_claim() {
+        let (_dir, store, mut state, id) = fixture();
+        let account = state.account(id).unwrap().clone();
+        let reviewed = review(&state, id, NativeMode::ExistingThread);
+        let before = std::fs::read(store.path()).unwrap();
+        for invalid in ["", " ", " padded", "token\n"] {
+            assert!(NativeCliWorker::capture(&state, &account, invalid).is_err());
+        }
+        let worker =
+            NativeCliWorker::capture(&state, &account, "synthetic-native-cli-token").unwrap();
+        let false_lease = AtomicBool::new(false);
+        assert!(matches!(
+            execute_turn_scoped(
+                &mut state,
+                &store,
+                &reviewed,
+                &false_lease,
+                Some(&worker),
+                |_| panic!("must not claim"),
+                |_, _, _, _| panic!("must not send"),
+            ),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        assert!(state.native_journal.is_empty());
+    }
 }
