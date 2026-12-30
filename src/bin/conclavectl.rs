@@ -2150,4 +2150,165 @@ mod direct_dot_cli_tests {
             );
         }
     }
+
+    #[test]
+    fn direct_passive_cli_challenge_retains_typed_result_and_exact_local_pause() {
+        for case in [
+            "current",
+            "generic403",
+            "transport",
+            "success",
+            "zero",
+            "stale-disk",
+            "zero-stale",
+            "foreign-lease",
+            "foreign-cancel",
+            "cancelled",
+            "credential",
+            "route",
+        ] {
+            let (dir, store, mut state, id, first, other) = fixture();
+            let mut observed = Message::new(
+                Role::Assistant,
+                "fixture observed history".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            observed.remote_id = Some("fixture-remote-history".into());
+            state.append(id, observed.clone()).unwrap();
+            if case.starts_with("zero") {
+                state.pause_schedule(first).unwrap();
+            }
+            store.save(&state).unwrap();
+            let mut worker =
+                CliDotWorker::capture(&state, id, "synthetic-cli-passive-token").unwrap();
+            let _history_credential = conclave::dot_history_cursor::HistoryCredential::capture(
+                &state,
+                &worker.credentials,
+                id,
+                RouteUse::Direct,
+            )
+            .unwrap();
+            let destination = dir.path().join("fixture-destination.bin");
+            let _pinned = conclave::export::PinnedOutput::prepare(&destination).unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            let mut changed_bytes = Vec::new();
+            match case {
+                "foreign-lease" => {
+                    worker
+                        .leases
+                        .insert(id, std::sync::Arc::new(AtomicBool::new(false)));
+                }
+                "foreign-cancel" => worker.cancel = std::sync::Arc::new(AtomicBool::new(false)),
+                "cancelled" => worker
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release),
+                "credential" => worker
+                    .credentials
+                    .set(id, "fixture-replacement-token".into())
+                    .unwrap(),
+                "route" => {
+                    state.account_mut(id).unwrap().remote_room = Some("fixture-changed-room".into())
+                }
+                "stale-disk" | "zero-stale" => {
+                    let mut disk: Snapshot = serde_json::from_slice(&before).unwrap();
+                    disk.schedules
+                        .iter_mut()
+                        .find(|s| s.id == first)
+                        .unwrap()
+                        .name = "external fixture".into();
+                    changed_bytes = serde_json::to_vec(&disk).unwrap();
+                    std::fs::write(store.path(), &changed_bytes).unwrap();
+                }
+                _ => {}
+            }
+            let result = worker.finish_passive(
+                &store,
+                &mut state,
+                match case {
+                    "generic403" => Err(Error::Http(403)),
+                    "transport" => Err(Error::Transport),
+                    "success" => Ok(b"literal fixture result".to_vec()),
+                    _ => Err(Error::DotChallenge),
+                },
+            );
+            match case {
+                "generic403" => assert!(matches!(result, Err(Error::Http(403)))),
+                "transport" => assert!(matches!(result, Err(Error::Transport))),
+                "success" => assert_eq!(result.unwrap(), b"literal fixture result"),
+                _ => assert!(matches!(result, Err(Error::DotChallenge))),
+            }
+            let bytes = std::fs::read(store.path()).unwrap();
+            if matches!(case, "stale-disk" | "zero-stale") {
+                assert_eq!(bytes, changed_bytes);
+            } else if case != "current" {
+                assert_eq!(bytes, before, "{case}");
+            }
+            let disk: Snapshot = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(disk.messages(id), std::slice::from_ref(&observed));
+            assert_eq!(
+                disk.schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some(),
+                !matches!(case, "current" | "zero" | "zero-stale")
+            );
+            assert!(
+                disk.schedules
+                    .iter()
+                    .find(|s| s.id == other)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+            assert!(disk.native_journal.is_empty());
+            assert!(!destination.exists());
+            assert!(
+                !String::from_utf8(bytes)
+                    .unwrap()
+                    .contains("synthetic-cli-passive-token")
+            );
+        }
+    }
+
+    #[test]
+    fn direct_passive_cli_marker_can_commit_exact_initial_recovery_without_new_delivery() {
+        let (dir, store, mut state, id, first, _) = fixture();
+        let expected = Message::new(
+            Role::User,
+            "previous literal".into(),
+            None,
+            Delivery::Sending,
+        )
+        .unwrap();
+        store
+            .claim_dot_text_message(&mut state, id, expected.clone())
+            .unwrap();
+        drop(store);
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = store.load().unwrap();
+        assert_eq!(state.messages(id)[0].delivery, Delivery::Unknown);
+        let worker = CliDotWorker::capture(&state, id, "synthetic-cli-passive-token").unwrap();
+        let result: conclave::Result<()> =
+            worker.finish_passive(&store, &mut state, Err(Error::DotChallenge));
+        assert!(matches!(result, Err(Error::DotChallenge)));
+        let disk: Snapshot = serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let mut unknown = expected;
+        unknown.delivery = Delivery::Unknown;
+        assert_eq!(disk.messages(id), std::slice::from_ref(&unknown));
+        assert!(
+            disk.schedules
+                .iter()
+                .find(|s| s.id == first)
+                .unwrap()
+                .next_at_ms
+                .is_none()
+        );
+        assert!(disk.native_journal.is_empty());
+    }
 }
