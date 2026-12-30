@@ -3421,4 +3421,201 @@ mod direct_dot_cli_tests {
             );
         }
     }
+
+    #[test]
+    fn interactive_management_marker_never_prompts_or_retries_and_exact_token_still_required() {
+        for token in ["CREATE", "DELETE"] {
+            for case in [
+                "preview-marker",
+                "preview-generic",
+                "preview-stale",
+                "marker",
+                "generic",
+                "stale",
+                "success",
+                "wrong-token",
+                "lowercase",
+                "eof",
+                "wrong-draft",
+                "cancel-after-review",
+                "foreign-lease",
+                "cancelled",
+                "rekey",
+                "zero",
+            ] {
+                let (_dir, store, mut state, id, first, other) = fixture();
+                if case == "zero" {
+                    state.pause_schedule(first).unwrap();
+                    store.save(&state).unwrap();
+                }
+                let mut worker = CliDotWorker::capture_for(
+                    &state,
+                    id,
+                    RouteUse::Management,
+                    "synthetic-interactive-token",
+                )
+                .unwrap();
+                match case {
+                    "foreign-lease" => {
+                        worker
+                            .leases
+                            .insert(id, std::sync::Arc::new(AtomicBool::new(false)));
+                    }
+                    "cancelled" => worker
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Release),
+                    "rekey" => worker
+                        .credentials
+                        .set(id, "different-fixture-token".into())
+                        .unwrap(),
+                    _ => {}
+                }
+                let bytes = std::fs::read(store.path()).unwrap();
+                let stale_bytes = std::cell::RefCell::new(Vec::new());
+                let replace_raw = || {
+                    let mut newer: Snapshot =
+                        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                    newer
+                        .schedules
+                        .iter_mut()
+                        .find(|schedule| schedule.id == other)
+                        .unwrap()
+                        .name = "newer unrelated fixture".into();
+                    let bytes = serde_json::to_vec(&newer).unwrap();
+                    std::fs::write(store.path(), &bytes).unwrap();
+                    *stale_bytes.borrow_mut() = bytes;
+                };
+                let (mut previews, mut reviews, mut mutations) = (0, 0, 0);
+                let mut prompt = Vec::new();
+                let result = execute_cli_interactive_management_change(
+                    &store,
+                    &mut state,
+                    &worker,
+                    || {
+                        previews += 1;
+                        match case {
+                            "preview-marker" => Err(Error::DotChallenge),
+                            "preview-generic" => Err(Error::Http(403)),
+                            "preview-stale" => {
+                                replace_raw();
+                                Err(Error::DotChallenge)
+                            }
+                            "wrong-draft" => Ok((id, token, "changed title")),
+                            _ => Ok((id, token, "exact reviewed title")),
+                        }
+                    },
+                    |state, draft| {
+                        reviews += 1;
+                        assert_eq!(worker.pin.account(), state.account(id).unwrap());
+                        if draft != &(id, token, "exact reviewed title") {
+                            return Err(Error::Conflict);
+                        }
+                        let input = match case {
+                            "wrong-token" => {
+                                if token == "CREATE" {
+                                    "DELETE\n".to_owned()
+                                } else {
+                                    "CREATE\n".to_owned()
+                                }
+                            }
+                            "lowercase" => format!("{}\n", token.to_ascii_lowercase()),
+                            "eof" => String::new(),
+                            _ => format!("  {token}  \n"),
+                        };
+                        exact_cli_review_confirmation(
+                            token,
+                            std::io::Cursor::new(input),
+                            &mut prompt,
+                        )?;
+                        if case == "cancel-after-review" {
+                            worker
+                                .cancel
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        Ok(())
+                    },
+                    |draft| {
+                        mutations += 1;
+                        assert_eq!(draft, (id, token, "exact reviewed title"));
+                        match case {
+                            "marker" | "zero" => Err(Error::DotChallenge),
+                            "generic" => Err(Error::Http(403)),
+                            "stale" => {
+                                replace_raw();
+                                Err(Error::DotChallenge)
+                            }
+                            _ => Ok("exact synthetic receipt"),
+                        }
+                    },
+                );
+                let rejected_worker = matches!(case, "foreign-lease" | "cancelled" | "rekey");
+                let reviewed = !rejected_worker && !case.starts_with("preview-");
+                let prompted = reviewed && case != "wrong-draft";
+                let approved = prompted
+                    && !matches!(
+                        case,
+                        "wrong-token" | "lowercase" | "eof" | "cancel-after-review"
+                    );
+                assert_eq!(previews, usize::from(!rejected_worker));
+                assert_eq!(reviews, usize::from(reviewed));
+                assert_eq!(mutations, usize::from(approved));
+                if prompted {
+                    assert_eq!(
+                        String::from_utf8(prompt).unwrap(),
+                        format!("Type {token} to approve exactly one request: ")
+                    );
+                } else {
+                    assert!(prompt.is_empty());
+                }
+                match case {
+                    "success" => assert_eq!(result.unwrap(), "exact synthetic receipt"),
+                    "preview-marker" | "preview-stale" | "marker" | "stale" | "zero" => {
+                        assert!(matches!(result, Err(Error::DotChallenge)))
+                    }
+                    "preview-generic" | "generic" => {
+                        assert!(matches!(result, Err(Error::Http(403))))
+                    }
+                    "wrong-token" | "lowercase" | "eof" | "cancel-after-review" | "cancelled" => {
+                        assert!(matches!(result, Err(Error::Cancelled)))
+                    }
+                    _ => assert!(matches!(result, Err(Error::Conflict))),
+                }
+                let held = matches!(case, "preview-marker" | "marker" | "zero");
+                assert_eq!(
+                    state
+                        .schedules
+                        .iter()
+                        .find(|schedule| schedule.id == first)
+                        .unwrap()
+                        .next_at_ms
+                        .is_none(),
+                    held
+                );
+                assert!(
+                    state
+                        .schedules
+                        .iter()
+                        .find(|schedule| schedule.id == other)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some()
+                );
+                let disk = std::fs::read(store.path()).unwrap();
+                if matches!(case, "preview-stale" | "stale") {
+                    assert_eq!(disk, *stale_bytes.borrow());
+                } else if !matches!(case, "preview-marker" | "marker") {
+                    assert_eq!(disk, bytes);
+                } else {
+                    let saved: Snapshot = serde_json::from_slice(&disk).unwrap();
+                    assert_eq!(saved.schedules, state.schedules);
+                }
+                assert!(state.messages(id).is_empty() && state.native_journal.is_empty());
+                assert!(
+                    !String::from_utf8(disk)
+                        .unwrap()
+                        .contains("synthetic-interactive-token")
+                );
+            }
+        }
+    }
 }
