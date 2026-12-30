@@ -1111,7 +1111,16 @@ mod tests {
             assert!(cover_focus.contains_focused(w, cx));
             cx.write_to_clipboard(ClipboardItem::new_string("covered-sentinel".into()));
             view.update(cx, |v, cx| {
-                assert!(!v.copy_expanded_reader(reader_id, modal_handle, w, cx))
+                assert!(!v.copy_expanded_reader(reader_id, modal_handle, w, cx));
+                let origin = ReaderExportOrigin {
+                    reader: reader_id,
+                    expanded: Some(modal_handle),
+                    navigation: v.profile_switch_route_generation,
+                    generation: v.direct_reader.as_ref().unwrap().export_generation,
+                };
+                assert!(!v.open_reader_export(origin, w, cx));
+                assert!(v.selected_export_dialog.is_none());
+                assert!(v.direct_reader.as_ref().unwrap().expanded.is_some());
             });
             assert_eq!(
                 cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
@@ -1189,27 +1198,160 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+        let side_origin = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find("expanded-reader").is_none());
+                assert!(w.find("direct-reader-source-body").visible());
+                let r = view.read(cx).direct_reader.as_ref().unwrap();
+                assert!(r.expanded.is_none() && r.mode == ReaderMode::Source);
+                assert_eq!(r.scroll.offset(), side_offset);
+                assert_eq!(
+                    view.read(cx).composer.read(cx).value().as_str(),
+                    "Draft stays local"
+                );
+                cx.write_to_clipboard(ClipboardItem::new_string("sentinel-after-close".into()));
+                view.update(cx, |v, cx| {
+                    assert!(!v.copy_expanded_reader(reader_id, modal_handle, w, cx));
+                    let old_origin = ReaderExportOrigin {
+                        reader: reader_id,
+                        expanded: Some(modal_handle),
+                        navigation: v.profile_switch_route_generation,
+                        generation: v.direct_reader.as_ref().unwrap().export_generation,
+                    };
+                    assert!(!v.open_reader_export(old_origin, w, cx));
+                });
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("sentinel-after-close")
+                );
+                assert!(w.find("direct-reader-export").visible());
+                let side_origin = ReaderExportOrigin {
+                    reader: reader_id,
+                    expanded: None,
+                    navigation: view.read(cx).profile_switch_route_generation,
+                    generation: view
+                        .read(cx)
+                        .direct_reader
+                        .as_ref()
+                        .unwrap()
+                        .export_generation,
+                };
+                w.click("direct-reader-export", cx);
+                side_origin
+            })
+            .unwrap();
+        cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            assert!(w.try_find("expanded-reader").is_none());
-            assert!(w.find("direct-reader-source-body").visible());
             let r = view.read(cx).direct_reader.as_ref().unwrap();
-            assert!(r.expanded.is_none() && r.mode == ReaderMode::Source);
+            assert_eq!(r.id, reader_id);
+            let own = r.exporting.as_ref().unwrap().handle;
+            assert!(view.read(cx).reader_export_fresh_fixture(own, &pin, cx));
+            assert!(w.find("selected-export-dialog-body").visible());
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            assert_eq!(r.scroll.offset(), side_offset);
+            assert!(r.mode == ReaderMode::Source);
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_str(),
+                "Draft stays local"
+            );
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("sentinel-after-close")
+            );
+            w.press("escape", cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let r = view.read(cx).direct_reader.as_ref().unwrap();
+            assert!(r.exporting.is_none());
+            assert_eq!(r.scroll.offset(), side_offset);
+            assert!(w.find("direct-reader-source-body").visible());
+            view.update(cx, |v, cx| {
+                assert_ne!(
+                    v.direct_reader.as_ref().unwrap().export_generation,
+                    side_origin.generation
+                );
+                assert!(!v.open_reader_export(side_origin, w, cx));
+                assert!(v.selected_export_dialog.is_none());
+            });
+            w.click("direct-reader-expand", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let replaced = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let r = view.read(cx).direct_reader.as_ref().unwrap();
+                let expanded = r.expanded.as_ref().unwrap();
+                let origin = ReaderExportOrigin {
+                    reader: reader_id,
+                    expanded: Some(expanded.handle),
+                    navigation: expanded.navigation,
+                    generation: r.export_generation,
+                };
+                // An ambiguous unrelated candidate makes exact candidate
+                // preparation fail. The existing expanded reader must remain.
+                view.update(cx, |v, cx| {
+                    v.data.conversations.get_mut(&account).unwrap().messages[0].id = other;
+                    assert!(!v.open_reader_export(origin, w, cx));
+                    assert!(v.selected_export_dialog.is_none());
+                    assert_eq!(
+                        v.direct_reader
+                            .as_ref()
+                            .unwrap()
+                            .expanded
+                            .as_ref()
+                            .unwrap()
+                            .handle,
+                        origin.expanded.unwrap()
+                    );
+                    v.data.conversations.get_mut(&account).unwrap().messages[0].id = user;
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert!(w.find("expanded-reader-export").visible());
+                w.click("expanded-reader-export", cx);
+                origin
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let r = view.read(cx).direct_reader.as_ref().unwrap();
+            assert!(r.expanded.is_none());
+            let own = r.exporting.as_ref().unwrap().handle;
+            assert!(view.read(cx).reader_export_fresh_fixture(own, &pin, cx));
+            assert!(w.try_find("expanded-reader").is_none());
+            assert_eq!(r.scroll.offset(), side_offset);
+            assert!(r.mode == ReaderMode::Source);
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_str(),
+                "Draft stays local"
+            );
+            view.update(cx, |v, cx| assert!(!v.open_reader_export(replaced, w, cx)));
+            w.press("escape", cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let r = view.read(cx).direct_reader.as_ref().unwrap();
+            assert!(r.exporting.is_none() && r.expanded.is_none());
             assert_eq!(r.scroll.offset(), side_offset);
             assert_eq!(
                 view.read(cx).composer.read(cx).value().as_str(),
                 "Draft stays local"
             );
-            cx.write_to_clipboard(ClipboardItem::new_string("sentinel-after-close".into()));
             view.update(cx, |v, cx| {
-                assert!(!v.copy_expanded_reader(reader_id, modal_handle, w, cx));
                 v.composer
-                    .update(cx, |input, cx| input.set_value("", w, cx));
+                    .update(cx, |input, cx| input.set_value("", w, cx))
             });
-            assert_eq!(
-                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
-                Some("sentinel-after-close")
-            );
         })
         .unwrap();
         cx.run_until_parked();

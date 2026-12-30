@@ -291,6 +291,31 @@ impl View {
     ) {
         self.open_selected_export_inner(pin, None, w, cx);
     }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn reader_export_fresh_fixture(
+        &self,
+        handle: DialogId,
+        pin: &DirectCopyPin,
+        cx: &App,
+    ) -> bool {
+        self.selected_export_dialog.as_ref().is_some_and(|d| {
+            d.handle == handle
+                && d.pin == *pin
+                && d.mode == Mode::Single
+                && d.format == Format::Html
+                && d.chosen()
+                    == Some(ExportSelection::Messages {
+                        ids: vec![pin.message_id()],
+                    })
+                && d.controls_match(cx)
+                && d.source.is_none()
+                && d.destination.is_none()
+                && d.chooser.is_none()
+                && !d.copy_requested
+                && d.preview.read(cx).value().is_empty()
+                && d.path_value.is_empty()
+        })
+    }
     pub(super) fn selected_export_matches_reader(
         &self,
         handle: DialogId,
