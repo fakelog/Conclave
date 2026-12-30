@@ -444,3 +444,633 @@ impl View {
         }
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use serde_json::{Value, json};
+    use std::{
+        cell::RefCell,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        rc::Rc,
+        thread,
+        time::{Duration, Instant},
+    };
+    const SECRET: &str = "synthetic-option-inspect-token";
+    const WORKSPACE: &str = "fixture-option-workspace";
+    fn wire() -> Value {
+        json!({"id":"fixture-question","room_id":"fixture-room","account_id":WORKSPACE,
+            "account_user_id":"fixture-dot-member","created_at":"2026-01-01T00:00:03.000000001Z",
+            "updated_at":"2026-01-01T00:00:04.000000001Z","reply_root_message_id":"question-root-private",
+            "content":{"text":"Choose a shade"},"message_metadata":{"option_picker":{"options":["Blue","Green"],"selected":null}}})
+    }
+    fn server(steps: Vec<(&'static str, Value)>) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            for (path, body) in steps {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing fixture request");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => panic!("{err}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), format!("GET {path} HTTP/1.1"));
+                let mut headers = BTreeMap::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    assert!(
+                        headers
+                            .insert(name.to_ascii_lowercase(), value.trim().to_owned())
+                            .is_none()
+                    );
+                }
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer synthetic-option-inspect-token")
+                );
+                assert_eq!(
+                    headers.get("chatgpt-account-id").map(String::as_str),
+                    Some(WORKSPACE)
+                );
+                assert_eq!(
+                    headers
+                        .get("x-openai-expected-account-id")
+                        .map(String::as_str),
+                    Some(WORKSPACE)
+                );
+                assert!(headers.get("content-length").is_none_or(|v| v == "0"));
+                assert!(!headers.contains_key("cookie"));
+                let raw = serde_json::to_vec(&body).unwrap();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",raw.len()).unwrap();
+                stream.write_all(&raw).unwrap();
+            }
+            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        });
+        (root, worker)
+    }
+    fn transport(kind: &str) -> (url::Url, [thread::JoinHandle<()>; 1]) {
+        const AROUND: &str =
+            "/backend-api/messaging/rooms/fixture-room/messages?limit=32&around=fixture-question";
+        const REPLIES: &str = "/backend-api/messaging/rooms/fixture-room/messages?limit=32&reply_root_message_id=question-root-private";
+        const NEXT: &str = "/backend-api/messaging/rooms/fixture-room/messages?limit=32&reply_root_message_id=question-root-private&before=opaque%2Fnext";
+        let mut card = wire();
+        if kind == "closed" {
+            card["message_metadata"]["option_picker"]["selected"] = json!(-1);
+        }
+        let mut steps = vec![
+            (
+                "/backend-api/tbo/fixture-profile",
+                json!({"id":"fixture-profile","display_name":"Fixture","messaging_room_id":"fixture-room","status":"active"}),
+            ),
+            (
+                "/backend-api/messaging/rooms/fixture-room",
+                json!({"id":"fixture-room","type":"DM","app_source":"chatgpt:messaging","aeon_id":"fixture-profile","members":[{"account_user_id":"fixture-dot-member","aeon_id":"fixture-profile"},{"account_user_id":"fixture-human"}]}),
+            ),
+            (
+                AROUND,
+                json!({"room_id":"fixture-room","account_id":WORKSPACE,"items":[card]}),
+            ),
+        ];
+        if kind == "selection" {
+            steps.push((REPLIES,json!({"items":[{"id":"reply-id-private","room_id":"fixture-room","account_id":WORKSPACE,
+                "account_user_id":"fixture-human","created_at":"2026-01-01T00:00:05Z","reply_root_message_id":"question-root-private",
+                "reply_to":{"message_id":"fixture-question"},"content":{"text":"Green"},"message_metadata":{"option_picker":{"selection":1}}}],"prev_cursor":"opaque/next"})));
+            steps.push((NEXT,json!({"items":[{"id":"other-reply-private","room_id":"fixture-room","account_user_id":"fixture-human",
+                "created_at":"2026-01-01T00:00:06Z","reply_root_message_id":"question-root-private","reply_to":{"message_id":"other-question"},
+                "content":{"text":"NEVER DISCLOSE REPLY BODY"}}],"prev_cursor":null})));
+            steps.push((AROUND, json!({"items":[wire()]})));
+        } else if kind == "negative" {
+            steps.push((REPLIES, json!({"items":[],"prev_cursor":null})));
+            steps.push((AROUND, json!({"items":[wire()]})));
+        } else if kind == "incomplete" {
+            steps.push((REPLIES, json!({"items":[]})));
+        }
+        let (root, worker) = server(steps);
+        (root, [worker])
+    }
+    #[::core::prelude::v1::test]
+    fn native_direct_option_inspect_exact_review_and_cancel_at_both_sizes() {
+        for retained in [false, true] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Question fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        account.dot_account_id = Some(WORKSPACE.into());
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        let other = Account::new(
+            "Other local",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let other_id = other.id;
+        data.add_account(other).unwrap();
+        if retained {
+            for n in 0..600 {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::User,
+                        format!("Earlier local row {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let mut ambiguous = wire();
+        ambiguous["id"] = json!("fixture-terminal-question");
+        ambiguous["content"]["text"] = json!("Terminal question");
+        ambiguous["message_metadata"]["option_picker"]["selected"] = json!(-1);
+        let ambiguous = data
+            .append(
+                aid,
+                conclave::dot::verified_message_for_desktop_fixture(&account, &ambiguous).unwrap(),
+            )
+            .unwrap();
+        let unverified = data
+            .append(
+                aid,
+                Message::new(
+                    Role::Assistant,
+                    "Ordinary assistant".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let row = conclave::dot::verified_message_for_desktop_fixture(&account, &wire()).unwrap();
+        assert!(conclave::dot_option_inspect::option_inspect_candidate(
+            &account, &row
+        ));
+        let row_id = data.append(aid, row).unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(
+                            px(if retained { 1024. } else { 1440. }),
+                            px(if retained { 768. } else { 900. }),
+                        ),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let button = SharedString::from(format!("direct-option-inspect-{row_id}"));
+        let capture_pin = |v: &View, cx: &Context<View>| {
+            v.direct_copy_action(aid, cx)
+                .unwrap()
+                .option_inspect_pin(
+                    v.data
+                        .messages(aid)
+                        .iter()
+                        .find(|m| m.id == row_id)
+                        .unwrap(),
+                    None,
+                )
+                .unwrap()
+        };
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = DotPane::Chat;
+                v.inspector = false;
+                if retained {
+                    v.toggle_direct_search(aid, w, cx);
+                    v.direct_search_query
+                        .update(cx, |i, cx| i.set_value("Choose a shade", w, cx));
+                    v.direct_search_changed(cx);
+                }
+                cx.notify();
+            });
+            w.render_frame(cx);
+            // Credential-less candidate is not actionable.
+            assert_eq!(w.find(button.clone()).disabled(), Some(true));
+            view.update(cx, |v, cx| {
+                v.credentials.set(aid, SECRET.into()).unwrap();
+                v.composer
+                    .update(cx, |input, cx| input.set_value("Unsent local draft", w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        app.run_until_parked();
+        let open = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.update_window(window, |_, w, cx| {
+                w.set_view_retention(false);
+                w.render_frame(cx);
+                if retained && !w.try_find(button.clone()).is_some_and(|b| b.visible()) {
+                    view.update(cx, |v, cx| {
+                        if v.direct_search.is_none() {
+                            v.toggle_direct_search(aid, w, cx);
+                        }
+                        v.direct_search_query
+                            .update(cx, |i, cx| i.set_value("Choose a shade", w, cx));
+                        v.direct_search_changed(cx);
+                        v.scroll_direct_search(None, cx);
+                    });
+                    w.render_frame(cx);
+                }
+                for _ in 0..12 {
+                    if w.try_find(button.clone()).is_some_and(|b| b.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "messages",
+                        ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                        cx,
+                    );
+                    w.render_frame(cx);
+                }
+                assert!(w.find(button.clone()).visible());
+                assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "direct-option-inspect-{ambiguous}"
+                    )))
+                    .is_none()
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "direct-option-inspect-{unverified}"
+                    )))
+                    .is_none()
+                );
+                assert_ne!(w.find(button.clone()).disabled(), Some(true));
+                w.click(button.clone(), cx);
+                let v = view.read(cx);
+                assert!(matches!(
+                    v.direct_option_inspect.as_ref().map(|d| &d.phase),
+                    Some(Phase::Review(_))
+                ));
+                assert!(
+                    v.busy.is_empty()
+                        && v.direct_option_worker.is_none()
+                        && v.direct_option_test_pending.is_none()
+                );
+                w.render_frame(cx);
+                assert!(w.find("option-inspect-confirm").visible());
+                assert!(w.try_find("option-inspect-status").is_none());
+            })
+            .unwrap();
+            app.run_until_parked();
+        };
+        for (kind, expected) in [
+            ("selection", "Selection observed"),
+            (
+                "negative",
+                "No matching selection observed in checked replies",
+            ),
+            ("closed", "Closed (observed on card)"),
+            (
+                "incomplete",
+                "Unable to verify this question or complete the reply check.",
+            ),
+        ] {
+            open(&mut app);
+            let (root, servers) = transport(kind);
+            app.update_window(window, |_, w, cx| {
+                let (draft, scroll_generation) = {
+                    let v = view.read(cx);
+                    (v.composer.read(cx).value(), v.direct_scroll_generation)
+                };
+                view.update(cx, |v, _| v.direct_option_test_root = Some(root));
+                w.click("option-inspect-confirm", cx);
+                w.render_frame(cx);
+                assert!(w.find("option-inspect-close").visible());
+                assert!(w.try_find("option-inspect-status").is_none());
+                view.update(cx, |v, cx| {
+                    assert!(matches!(
+                        v.direct_option_inspect.as_ref().map(|d| &d.phase),
+                        Some(Phase::Loading)
+                    ));
+                    let worker = v.direct_option_worker.as_ref().unwrap();
+                    assert!(Arc::ptr_eq(&worker.cancel, v.busy.get(&aid).unwrap()));
+                    assert!(!worker.cancel.load(Ordering::Acquire));
+                    assert!(v.proxy_locked(aid));
+                    assert!(!v.verified_dot_read_allowed(aid));
+                    assert!(v.clear_credentials_blocked());
+                    assert!(!v.direct_task_inspect_admission(aid));
+                    v.toggle_dot_watch(aid, cx);
+                    assert!(v.dot_watch.is_none());
+                    v.refresh_history(aid, cx);
+                    let pending = v.direct_option_test_pending.take().unwrap();
+                    assert_eq!(pending.result.is_err(), kind == "incomplete");
+                    assert!(!v.confirm_option_inspect(pending.id, w, cx));
+                    v.finish_option_inspect(pending.id, pending.route, pending.result, w, cx);
+                    assert!(v.busy.is_empty() && v.direct_option_worker.is_none());
+                    assert_eq!(v.composer.read(cx).value(), draft);
+                    assert_eq!(v.direct_scroll_generation, scroll_generation);
+                    let phase = &v.direct_option_inspect.as_ref().unwrap().phase;
+                    assert_eq!(matches!(phase, Phase::Failed), kind == "incomplete");
+                });
+                w.render_frame(cx);
+                assert!(w.find("option-inspect-status").visible());
+                let painted = gpui_kit::base::test_support::texts(w);
+                assert!(
+                    painted
+                        .iter()
+                        .any(|text| text.visible() && text.text() == expected)
+                );
+                for private in [
+                    "reply-id-private",
+                    "question-root-private",
+                    "other-reply-private",
+                    "NEVER DISCLOSE REPLY BODY",
+                    "synthetic-option-inspect-token",
+                    "fixture-option-workspace",
+                    "opaque/next",
+                ] {
+                    assert!(
+                        !painted
+                            .iter()
+                            .any(|text| text.visible() && text.text().contains(private))
+                    );
+                }
+                assert!(w.try_find("option-inspect-confirm").is_none());
+                w.click("option-inspect-close", cx);
+            })
+            .unwrap();
+            for worker in servers {
+                worker.join().unwrap();
+            }
+            app.run_until_parked();
+        }
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.composer.read(cx).value().as_ref(), "Unsent local draft");
+                // Navigation correctly refuses an unsent draft. Clear the
+                // fixture explicitly only after proving the read preserves it.
+                v.composer
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        open(&mut app);
+        app.update_window(window, |_, w, cx| {
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic cover before confirm"));
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                let id = v.direct_option_inspect.as_ref().unwrap().id;
+                assert!(!v.confirm_option_inspect(id, w, cx));
+                assert!(
+                    v.busy.is_empty()
+                        && v.direct_option_worker.is_none()
+                        && v.direct_option_test_pending.is_none()
+                );
+                v.close_option_inspect(id, w, cx);
+            });
+            w.close_dialog_by_id(cover, cx);
+        })
+        .unwrap();
+        // Each later confirmation uses the test-only no-roots error path.
+        // The callback remains parked to exercise cancellation before it.
+        for scenario in [
+            "cancel",
+            "settings",
+            "find-filter",
+            "find-query",
+            "navigate",
+            "cover",
+            "stale-row",
+            "stale-credential",
+            "replacement",
+        ] {
+            if scenario.starts_with("find-") {
+                app.update_window(window, |_, w, cx| {
+                    view.update(cx, |v, cx| {
+                        if v.direct_search.is_none() {
+                            v.toggle_direct_search(aid, w, cx);
+                        }
+                        v.direct_search_query
+                            .update(cx, |i, cx| i.set_value("Choose a shade", w, cx));
+                        v.direct_search_changed(cx);
+                    })
+                })
+                .unwrap();
+                app.run_until_parked();
+            }
+            open(&mut app);
+            app.update_window(window, |_, w, cx| {
+                w.click("option-inspect-confirm", cx);
+                let cancel = view
+                    .read(cx)
+                    .direct_option_worker
+                    .as_ref()
+                    .unwrap()
+                    .cancel
+                    .clone();
+                let old = view.read(cx).direct_option_inspect.as_ref().unwrap().id;
+                let mut cover = None;
+                let mut replacement = None;
+                view.update(cx, |v, cx| match scenario {
+                    "cancel" => v.close_option_inspect(old, w, cx),
+                    "settings" => v.open_app_settings(w, cx),
+                    "find-filter" => v.toggle_direct_search_filter(cx),
+                    "find-query" => {
+                        v.direct_search_query
+                            .update(cx, |i, cx| i.set_value("Different search", w, cx));
+                        v.direct_search_changed(cx);
+                    }
+                    "navigate" => v.navigate_inner_with_mode(
+                        Selection::Account(other_id),
+                        false,
+                        NavigationMode::LocalHistory,
+                        w,
+                        cx,
+                    ),
+                    "cover" => {}
+                    "stale-row" => {
+                        v.data
+                            .conversations
+                            .get_mut(&aid)
+                            .unwrap()
+                            .messages
+                            .last_mut()
+                            .unwrap()
+                            .text
+                            .push_str(" different");
+                        v.invalidate_direct_option_scope(w, cx);
+                    }
+                    "stale-credential" => {
+                        v.credentials
+                            .set(aid, "rotated-synthetic-token".into())
+                            .unwrap();
+                        v.invalidate_direct_option_scope(w, cx);
+                    }
+                    "replacement" => {
+                        let token = Arc::new(AtomicBool::new(false));
+                        v.busy.insert(aid, token.clone());
+                        replacement = Some(token);
+                        v.close_option_inspect(old, w, cx);
+                    }
+                    _ => unreachable!(),
+                });
+                if scenario == "cover" {
+                    cover = Some(w.open_dialog(cx, |d, _, _| d.title("Synthetic cover")));
+                    w.render_frame(cx);
+                }
+                assert!(cancel.load(Ordering::Acquire), "scenario {scenario}");
+                view.update(cx, |v, cx| {
+                    let pending = v.direct_option_test_pending.take().unwrap();
+                    v.finish_option_inspect(pending.id, pending.route, pending.result, w, cx);
+                    assert!(v.direct_option_inspect.is_none() && v.direct_option_worker.is_none());
+                    if let Some(token) = replacement {
+                        assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &token));
+                        v.busy.remove(&aid);
+                    }
+                    assert!(v.busy.is_empty());
+                    // Restore only local test fixture mutations, no durable writes.
+                    if scenario == "stale-row" {
+                        let row = v
+                            .data
+                            .conversations
+                            .get_mut(&aid)
+                            .unwrap()
+                            .messages
+                            .last_mut()
+                            .unwrap();
+                        row.text = "Choose a shade".into();
+                    }
+                    if scenario == "stale-credential" {
+                        v.credentials.set(aid, SECRET.into()).unwrap();
+                    }
+                    if scenario == "settings" {
+                        v.leave_app_settings(w, cx);
+                    }
+                    if scenario == "navigate" {
+                        v.navigate_inner_with_mode(
+                            Selection::Account(aid),
+                            false,
+                            NavigationMode::LocalHistory,
+                            w,
+                            cx,
+                        );
+                        v.dot_pane = DotPane::Chat;
+                        v.inspector = false;
+                    }
+                    if v.direct_search.is_some() {
+                        v.toggle_direct_search(aid, w, cx);
+                    }
+                    cx.notify();
+                });
+                if let Some(handle) = cover {
+                    w.close_dialog_by_id(handle, cx);
+                }
+            })
+            .unwrap();
+            app.advance_clock(Duration::from_secs(1));
+            app.run_until_parked();
+        }
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                let pin = capture_pin(v, cx);
+                v.navigate_inner_with_mode(
+                    Selection::Account(other_id),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                assert!(v.selection == Selection::Account(other_id));
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                assert!(v.selection == Selection::Account(aid));
+                v.dot_pane = DotPane::Chat;
+                assert!(!v.open_direct_option_inspect(&pin, w, cx));
+                assert!(
+                    v.direct_option_inspect.is_none()
+                        && v.direct_option_worker.is_none()
+                        && v.busy.is_empty()
+                );
+            })
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
+}
