@@ -268,6 +268,32 @@ impl SignedFileCompletion {
     pub fn diagnostic(&self) -> Option<&FileSendDiagnostic> {
         self.report.diagnostic()
     }
+    /// Current local claim evidence only; caller must also validate the
+    /// original worker route and lease before retiring that worker.
+    pub fn current_dot_challenge_account(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> Option<Id> {
+        let id = self.scope.account.id;
+        (self.report.reported_dot_challenge_for(&self.expected)
+            && self
+                .expected
+                .dot_file_upload
+                .as_ref()
+                .is_some_and(|j| j.botark_signed_request == Some(self.expected.id))
+            && current_file_claim_row(state, id, &self.expected)
+            && self
+                .scope
+                .claimed(state, credentials, &self.expected, &BTreeSet::new())
+            && self.credential_sha.as_ref().is_some_and(|digest| {
+                credentials.get(id).is_some_and(|secret| {
+                    ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()).as_ref()
+                        == digest.as_ref()
+                })
+            }))
+        .then_some(id)
+    }
     pub fn invalidate_route(mut self) -> Self {
         if self.report.result.is_ok() {
             self.report.result = Err(Error::Conflict);

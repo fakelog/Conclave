@@ -372,6 +372,32 @@ pub struct ReplyCompletion {
     claim: ReplyClaim,
     result: Result<SendOutcome>,
 }
+impl ReplyCompletion {
+    /// Current local claim evidence only; the caller must also validate the
+    /// actual original worker route and lease before retiring that worker.
+    pub fn current_dot_challenge_account(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> Option<Id> {
+        let id = self.claim.draft.account_id();
+        (matches!(&self.result, Err(Error::DotChallenge))
+            && self.claim.message.delivery == Delivery::Sending
+            && self.claim.draft.current(state, credentials)
+            && credentials
+                .get(id)
+                .is_some_and(|secret| secret.as_str() == self.claim.secret())
+            && state.conversations.get(&id).is_some_and(|conversation| {
+                conversation.account == id
+                    && conversation
+                        .messages
+                        .iter()
+                        .filter(|row| row.id == self.claim.message.id)
+                        .eq(std::iter::once(&self.claim.message))
+            }))
+        .then_some(id)
+    }
+}
 impl Store {
     /// Review is immutable, text is the literal composer input at the
     /// explicit Send reply click. No provider action before this save.

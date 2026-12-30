@@ -878,6 +878,37 @@ impl ReplyFileCompletion {
     pub fn diagnostic(&self) -> Option<&FileSendDiagnostic> {
         self.report.diagnostic()
     }
+    /// Current local claim evidence only; caller must also validate the
+    /// original worker route and lease before retiring that worker.
+    pub fn current_dot_challenge_account(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> Option<Id> {
+        let id = self.draft.account_id();
+        (self.report.reported_dot_challenge_for(&self.expected)
+            && self
+                .expected
+                .dot_file_upload
+                .as_ref()
+                .is_some_and(|j| j.reply_intent.is_some())
+            && current_file_claim_row(state, id, &self.expected)
+            && reply_file_claim_current(
+                state,
+                credentials,
+                &self.draft,
+                &self.aliases,
+                &self.expected,
+                &BTreeSet::new(),
+            )
+            && self.credential_sha.as_ref().is_some_and(|digest| {
+                credentials.get(id).is_some_and(|secret| {
+                    ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()).as_ref()
+                        == digest.as_ref()
+                })
+            }))
+        .then_some(id)
+    }
     /// A stale/cancelled owner may only downgrade the exact completion.
     /// Never fabricate an ACK or convert an existing failure into success.
     pub fn invalidate_route(mut self) -> Self {
@@ -1090,6 +1121,21 @@ impl FileSendReport {
     pub fn into_result(self) -> Result<SendOutcome> {
         self.result
     }
+    /// Exact private transport error for this original Sending attempt,
+    /// never a diagnostic from persisted history. The caller must also
+    /// prove the current account, original row and worker lease.
+    pub fn reported_dot_challenge_for(&self, expected: &Message) -> bool {
+        matches!(&self.result, Err(Error::DotChallenge))
+            && expected.delivery == Delivery::Sending
+            && self.matches(expected)
+            && expected.dot_file_upload.as_ref().is_some_and(|journal| {
+                self.diagnostic.as_ref().is_some_and(|d| {
+                    d.cause == FileFailureCause::Challenge
+                        && d.phase != FileSendPhase::SignedStoragePut
+                        && d.validate(journal.files.len()).is_ok()
+                })
+            })
+    }
     pub(crate) fn matches(&self, expected: &Message) -> bool {
         self.expected == expected.id
             && expected
@@ -1100,6 +1146,16 @@ impl FileSendReport {
     pub(crate) fn split(self) -> (Result<SendOutcome>, Option<FileSendDiagnostic>) {
         (self.result, self.diagnostic)
     }
+}
+fn current_file_claim_row(state: &Snapshot, id: Id, expected: &Message) -> bool {
+    state.conversations.get(&id).is_some_and(|conversation| {
+        conversation.account == id
+            && conversation
+                .messages
+                .iter()
+                .filter(|row| row.id == expected.id)
+                .eq(std::iter::once(expected))
+    })
 }
 struct FileProgress {
     phase: FileSendPhase,
