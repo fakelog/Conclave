@@ -10562,7 +10562,7 @@ impl View {
         self.close_group_queue_removal(w, cx);
         self.close_group_queue_resume(w, cx);
         self.close_current_group_text_reference(w, cx);
-        self.direct_reader = None;
+        self.discard_direct_reader(w, cx);
         self.direct_article_expanded.clear();
         let changed = self.selection != selection || self.group_management != management;
         self.leave_app_settings(w, cx);

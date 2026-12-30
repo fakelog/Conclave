@@ -4,6 +4,7 @@ use super::direct_copy::DirectCopyPin;
 use super::*;
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
+    dialog::DialogId,
     tab::{Tab, TabBar},
 };
 
@@ -26,6 +27,15 @@ pub(super) struct DirectReader {
     mode: ReaderMode,
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
+    scroll: ScrollHandle,
+    expanded: Option<ExpandedReader>,
+}
+
+struct ExpandedReader {
+    handle: DialogId,
+    navigation: Id,
+    mode: ReaderMode,
+    dialog_focus: FocusHandle,
     scroll: ScrollHandle,
 }
 pub(super) fn title(text: &str) -> String {
@@ -103,6 +113,7 @@ impl View {
             focus: focus.clone(),
             return_focus,
             scroll: ScrollHandle::new(),
+            expanded: None,
         });
         let weak = cx.weak_entity();
         w.defer(cx, move |w, cx| {
@@ -126,10 +137,21 @@ impl View {
                 || (self.direct_reader_compact
                     && self.inspector
                     && !self.compact_reader_allowed(cx))
-                || w.has_active_dialog(cx)
+                || (r.expanded.is_none() && w.has_active_dialog(cx))
                 || w.has_active_sheet(cx)
+                || r.expanded.as_ref().is_some_and(|expanded| {
+                    self.profile_switch_route_generation != expanded.navigation
+                        || self.workbench_page != WorkbenchPage::Chat
+                        || w.has_active_prompt()
+                        || !w.has_active_dialog(cx)
+                })
         }) {
-            self.direct_reader = None;
+            self.discard_direct_reader(w, cx);
+        }
+    }
+    pub(super) fn discard_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(expanded) = self.direct_reader.take().and_then(|r| r.expanded) {
+            w.close_dialog_by_id(expanded.handle, cx);
         }
     }
     pub(super) fn close_current_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -144,6 +166,9 @@ impl View {
         let Some(reader) = self.direct_reader.take() else {
             return;
         };
+        if let Some(expanded) = reader.expanded {
+            w.close_dialog_by_id(expanded.handle, cx);
+        }
         if reader.focus.contains_focused(w, cx) {
             let fallback = self.shortcut_focus.clone();
             let prior = reader.return_focus;
@@ -191,6 +216,281 @@ impl View {
             self.copy_direct_message(&pin, w, cx);
         }
     }
+    fn expanded_reader_current(&self, id: Id, handle: DialogId, cx: &App) -> bool {
+        self.direct_reader.as_ref().is_some_and(|reader| {
+            reader.id == id
+                && reader.expanded.as_ref().is_some_and(|expanded| {
+                    expanded.handle == handle
+                        && expanded.navigation == self.profile_switch_route_generation
+                })
+                && self.workbench_page == WorkbenchPage::Chat
+                && self.resolve_current_direct_row(&reader.pin, cx).is_some()
+        })
+    }
+    fn open_expanded_reader(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+            || self.workbench_page != WorkbenchPage::Chat
+        {
+            return false;
+        }
+        let Some(mode) = self
+            .direct_reader
+            .as_ref()
+            .filter(|r| {
+                r.id == id
+                    && r.expanded.is_none()
+                    && self.resolve_current_direct_row(&r.pin, cx).is_some()
+            })
+            .map(|r| r.mode)
+        else {
+            return false;
+        };
+        let weak = cx.weak_entity();
+        let cell = std::rc::Rc::new(std::cell::Cell::new(None));
+        let dialog_id = cell.clone();
+        let handle = w.open_dialog(cx, move |dialog, window, app| {
+            let Some(handle) = dialog_id.get() else {
+                return dialog;
+            };
+            let height = (window.viewport_size().height - window.rem_size() * 11.).max(px(120.));
+            let body = weak.upgrade().map(|entity| {
+                entity.update(app, |v, cx| {
+                    if !v.expanded_reader_current(id, handle, cx) {
+                        return div().into_any_element();
+                    }
+                    v.expanded_reader_body(id, handle, height, cx)
+                })
+            });
+            let close = weak.clone();
+            dialog
+                .title("Message reader")
+                .width((window.viewport_size().width - window.rem_size() * 4.).max(px(280.)))
+                .max_w(window.rem_size() * 68.)
+                .overlay_closable(false)
+                .child(body.unwrap_or_else(|| div().into_any_element()))
+                .on_close(move |_, _, app| {
+                    let _ = close.update(app, |v, cx| {
+                        if let Some(reader) = v.direct_reader.as_mut().filter(|r| {
+                            r.id == id && r.expanded.as_ref().is_some_and(|e| e.handle == handle)
+                        }) {
+                            reader.expanded = None;
+                            cx.notify();
+                        }
+                    });
+                })
+        });
+        cell.set(Some(handle));
+        // GPUI Kit synchronously focuses this new dialog's container on
+        // open and safely advances its own initial focus only when still
+        // topmost. Never issue an application-deferred focus request.
+        let Some(dialog_focus) = w.focused(cx) else {
+            w.close_dialog_by_id(handle, cx);
+            return false;
+        };
+        self.direct_reader
+            .as_mut()
+            .expect("exact reader validated before opening")
+            .expanded = Some(ExpandedReader {
+            handle,
+            navigation: self.profile_switch_route_generation,
+            mode,
+            dialog_focus,
+            scroll: ScrollHandle::new(),
+        });
+        cx.notify();
+        true
+    }
+    fn expanded_reader_action_ok(
+        &self,
+        id: Id,
+        handle: DialogId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.expanded_reader_current(id, handle, cx)
+            && w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+            && self
+                .direct_reader
+                .as_ref()
+                .and_then(|reader| reader.expanded.as_ref())
+                .is_some_and(|e| e.dialog_focus.contains_focused(w, cx))
+    }
+    fn set_expanded_reader_mode(
+        &mut self,
+        id: Id,
+        handle: DialogId,
+        mode: ReaderMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_reader_action_ok(id, handle, w, cx) {
+            return;
+        }
+        if let Some(expanded) = self
+            .direct_reader
+            .as_mut()
+            .and_then(|r| r.expanded.as_mut())
+        {
+            if expanded.mode != mode {
+                expanded.mode = mode;
+                expanded.scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        }
+    }
+    fn copy_expanded_reader(
+        &mut self,
+        id: Id,
+        handle: DialogId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.expanded_reader_action_ok(id, handle, w, cx) {
+            return false;
+        }
+        let Some(text) = self
+            .direct_reader
+            .as_ref()
+            .and_then(|r| self.resolve_current_direct_row(&r.pin, cx))
+            .map(|m| m.text.clone())
+        else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "Message copied locally".into();
+        cx.notify();
+        true
+    }
+    fn expanded_reader_body(
+        &self,
+        id: Id,
+        handle: DialogId,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(reader) = self.direct_reader.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(expanded) = reader.expanded.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(message) = self.resolve_current_direct_row(&reader.pin, cx) else {
+            return div().into_any_element();
+        };
+        let mode = expanded.mode;
+        let tokens = cx.theme().color_tokens();
+        let body = match mode {
+            ReaderMode::Layout => div()
+                .id("expanded-reader-layout-body")
+                .min_w_0()
+                .child(conclave_markdown::render(
+                    &message.text,
+                    tokens,
+                    tokens.foreground,
+                ))
+                .test_support()
+                .into_any_element(),
+            ReaderMode::Source => div()
+                .id("expanded-reader-source-body")
+                .min_w_0()
+                .font_family("monospace")
+                .text_sm()
+                .whitespace_normal()
+                .child(message.text.clone().test_text(message.text.clone()))
+                .test_support()
+                .into_any_element(),
+        };
+        v_flex()
+            .id("expanded-reader")
+            .h(height)
+            .min_h_0()
+            .min_w_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title(&message.text)),
+                    )
+                    .child(
+                        TabBar::new("expanded-reader-mode")
+                            .segmented()
+                            .small()
+                            .last_empty_space(div())
+                            .selected_index(usize::from(mode == ReaderMode::Source))
+                            .child(
+                                Tab::new().aria_label("Layout").child(
+                                    div()
+                                        .id("expanded-reader-layout")
+                                        .child("Layout")
+                                        .test_support(),
+                                ),
+                            )
+                            .child(
+                                Tab::new().aria_label("Source").child(
+                                    div()
+                                        .id("expanded-reader-source")
+                                        .child("Source")
+                                        .test_support(),
+                                ),
+                            )
+                            .on_click(cx.listener(move |v, index: &usize, w, cx| match index {
+                                0 => v.set_expanded_reader_mode(
+                                    id,
+                                    handle,
+                                    ReaderMode::Layout,
+                                    w,
+                                    cx,
+                                ),
+                                1 => v.set_expanded_reader_mode(
+                                    id,
+                                    handle,
+                                    ReaderMode::Source,
+                                    w,
+                                    cx,
+                                ),
+                                _ => {}
+                            })),
+                    )
+                    .child(
+                        Button::new("expanded-reader-copy")
+                            .small()
+                            .ghost()
+                            .icon(gpui_kit::assets::IconName::Copy)
+                            .tooltip("Copy exact message")
+                            .accessibility_label("Copy exact message")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.copy_expanded_reader(id, handle, w, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("expanded-reader-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&expanded.scroll)
+                    .p_2()
+                    .child(body)
+                    .test_support(),
+            )
+            .test_support()
+            .into_any_element()
+    }
     pub(super) fn direct_reader_panel(
         &self,
         reader: &DirectReader,
@@ -225,11 +525,11 @@ impl View {
             .aria_label("Message reader")
             .track_focus(&reader.focus)
             .key_context("ConclaveDirectReader")
-            .on_action(
-                cx.listener(move |v, _: &CloseDirectReader, w, cx| {
+            .on_action(cx.listener(move |v, _: &CloseDirectReader, w, cx| {
+                if !w.has_active_dialog(cx) && !w.has_active_sheet(cx) {
                     v.close_direct_reader(id, w, cx)
-                }),
-            )
+                }
+            }))
             .w(relative(0.46))
             .min_w(rems(17.))
             .max_w(rems(40.))
@@ -327,6 +627,19 @@ impl View {
                                     })),
                             )
                             .child(
+                                Button::new("direct-reader-expand")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .label("Expand")
+                                    .tooltip("Open in a larger dialog")
+                                    .accessibility_label("Expand message reader")
+                                    .disabled(message.is_none() || reader.expanded.is_some())
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_expanded_reader(id, w, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("direct-reader-close")
                                     .small()
                                     .ghost()
@@ -335,7 +648,9 @@ impl View {
                                     .tooltip("Close reader")
                                     .accessibility_label("Close reader")
                                     .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.close_direct_reader(id, w, cx)
+                                        if !w.has_active_dialog(cx) && !w.has_active_sheet(cx) {
+                                            v.close_direct_reader(id, w, cx)
+                                        }
                                     })),
                             ),
                     )
