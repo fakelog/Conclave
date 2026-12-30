@@ -640,16 +640,26 @@ impl View {
                 .route
                 .require_current_callback(&self.data, &self.credentials, self.busy.get(&id))
                 .is_ok();
-        let proved = if current {
-            completion.current_dot_challenge_account(&self.data, &self.credentials)
+        let challenge = if current {
+            self.finish_typed_file_challenge(
+                &lease.route,
+                message,
+                dot_file_challenge::TypedFileChallenge::Reply(&completion),
+            )
         } else {
-            None
+            dot_file_challenge::FileChallenge::None
         };
-        let challenge = self.record_typed_file_challenge(&lease.route, proved);
-        if challenge.pause_pending() {
-            self.reply_files_lease = Some(lease);
-            self.status =
-                challenge.status("Reply-file claim was not finalized. Do not resend.".into());
+        if challenge != dot_file_challenge::FileChallenge::None {
+            let status = if challenge.pause_pending() {
+                self.reply_files_lease = Some(lease);
+                "Reply-file claim was not finalized. Do not resend.".into()
+            } else {
+                completion.diagnostic().map_or_else(
+                    || "Reply-file delivery Unknown. Do not resend.".into(),
+                    |d| d.label(),
+                )
+            };
+            self.status = challenge.status(status);
             cx.notify();
             return;
         }
@@ -662,8 +672,6 @@ impl View {
             completion.invalidate_route()
         };
         self.settle_reply_files(id, message, completion, cx);
-        self.status = challenge.status(std::mem::take(&mut self.status));
-        cx.notify();
     }
 }
 

@@ -1,7 +1,15 @@
 //! Account-local hold from an exact live immutable file attempt. This
 //! never infers challenge from a stored diagnostic or generic failure.
 use super::*;
-use conclave::{active_route::WorkerRoutePin, dot_upload::FileSendReport};
+use conclave::{
+    active_route::WorkerRoutePin,
+    dot_upload::{FileSendReport, ReplyFileCompletion, SignedFileCompletion},
+};
+
+pub(super) enum TypedFileChallenge<'a> {
+    Reply(&'a ReplyFileCompletion),
+    Signed(&'a SignedFileCompletion),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileChallenge {
@@ -89,28 +97,64 @@ impl View {
         }
     }
 
-    /// A typed completion's current claim getter must already have proved
-    /// actual challenge evidence. Recheck the original worker route and
-    /// registered lease before durable pause; never mint a new route pin
-    /// from the completion's account. On pause failure the caller must not
-    /// perform a legacy ordinary save against the changed prior.
-    pub(super) fn record_typed_file_challenge(
+    /// Complete a verified typed file challenge in one exact durable write.
+    /// The caller has already checked the original typed marker and route
+    /// scope; this helper proves the still-current opaque completion and
+    /// registered worker again. No legacy second write on this branch.
+    pub(super) fn finish_typed_file_challenge(
         &mut self,
         route: &WorkerRoutePin,
-        proved: Option<Id>,
+        message: Id,
+        completion: TypedFileChallenge<'_>,
     ) -> FileChallenge {
         let id = route.account().id;
-        if proved != Some(id) {
-            return FileChallenge::None;
-        }
+        let proved = match &completion {
+            TypedFileChallenge::Reply(value) if value.message().id == message => {
+                value.current_dot_challenge_account(&self.data, &self.credentials)
+            }
+            TypedFileChallenge::Signed(value) if value.message().id == message => {
+                value.current_dot_challenge_account(&self.data, &self.credentials)
+            }
+            _ => None,
+        };
         let lease = self.busy.get(&id).cloned();
-        if !self.record_dot_challenge(route, lease.as_ref(), &Error::DotChallenge) {
+        if proved != Some(id)
+            || !self.dot_challenge_holds.observe_worker(
+                &self.data,
+                &self.credentials,
+                route,
+                lease.as_ref(),
+                &Error::DotChallenge,
+            )
+        {
             return FileChallenge::None;
         }
-        if self.dot_challenge_holds.schedule_pause_pending(id) {
-            FileChallenge::PausePending
-        } else {
-            FileChallenge::Paused
+        self.stop_challenged_observations(id, lease.as_ref());
+        self.schedule_row_action_generation = Id::new_v4();
+        self.invalidate_paused_schedule_run_review();
+        let result = match completion {
+            TypedFileChallenge::Reply(value) => self.store.finish_dot_reply_file_challenge(
+                &mut self.data,
+                &self.credentials,
+                route,
+                lease.as_ref(),
+                value,
+            ),
+            TypedFileChallenge::Signed(value) => self.store.finish_dot_signed_file_challenge(
+                &mut self.data,
+                &self.credentials,
+                route,
+                lease.as_ref(),
+                value,
+            ),
+        };
+        match result {
+            Ok(_) => {
+                self.dot_challenge_holds.schedule_pause_committed(id);
+                let _ = route.retire_callback(&self.data, &self.credentials, &mut self.busy);
+                FileChallenge::Paused
+            }
+            Err(_) => FileChallenge::PausePending,
         }
     }
 }
