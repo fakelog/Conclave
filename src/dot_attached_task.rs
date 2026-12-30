@@ -1085,6 +1085,95 @@ mod tests {
         result
     }
 
+    #[cfg(feature = "desktop-smoke")]
+    #[test]
+    fn desktop_task_fixture_uses_only_exact_synthetic_route_and_real_loopback_parsers() {
+        let (state, credentials, account, row) = fixture();
+        let loop_room = Url::parse("http://127.0.0.1:1/backend-api").unwrap();
+        let loop_task = Url::parse("http://127.0.0.1:1/").unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            worker(&state, &credentials, account.id, row).read_for_desktop_fixture(
+                loop_room.clone(),
+                loop_task.clone(),
+                &cancelled
+            ),
+            Err(Error::Cancelled)
+        ));
+        let cancel = AtomicBool::new(false);
+        // Neither public origin can be substituted, even in a smoke build;
+        // both fail before the first room request.
+        for (bad_room, bad_task) in [
+            (
+                Url::parse("https://chatgpt.com/backend-api").unwrap(),
+                loop_task.clone(),
+            ),
+            (
+                loop_room.clone(),
+                Url::parse("https://codex-cloud-backend.chatgpt.com/").unwrap(),
+            ),
+            (
+                Url::parse("http://localhost:1/backend-api").unwrap(),
+                loop_task.clone(),
+            ),
+            (
+                loop_room.clone(),
+                Url::parse("http://127.0.0.1:1/not-root").unwrap(),
+            ),
+        ] {
+            assert!(
+                worker(&state, &credentials, account.id, row)
+                    .read_for_desktop_fixture(bad_room, bad_task, &cancel)
+                    .is_err()
+            );
+        }
+        let mut other_credentials = credentials.clone();
+        other_credentials
+            .set(account.id, "not-the-fixture-token".into())
+            .unwrap();
+        assert!(
+            worker(&state, &other_credentials, account.id, row)
+                .read_for_desktop_fixture(loop_room.clone(), loop_task.clone(), &cancel)
+                .is_err()
+        );
+        for mutation in 0..3 {
+            let mut changed = state.clone();
+            let changed_account = changed.account_mut(account.id).unwrap();
+            match mutation {
+                0 => changed_account.dot_account_id = Some("other-workspace".into()),
+                1 => changed_account.remote_profile = Some("other-profile".into()),
+                2 => changed_account.proxy = Some("http://127.0.0.1:1".into()),
+                _ => unreachable!(),
+            }
+            assert!(
+                worker(&changed, &credentials, account.id, row)
+                    .read_for_desktop_fixture(loop_room.clone(), loop_task.clone(), &cancel)
+                    .is_err()
+            );
+        }
+        let room_server = Server::start(room_steps(around(message_wire())), false, true);
+        let task_server = Server::start(
+            vec![
+                Step::json(TASK, metadata()),
+                Step::json(TURN, latest_turn()),
+            ],
+            true,
+            false,
+        );
+        let observation = worker(&state, &credentials, account.id, row)
+            .read_for_desktop_fixture(room_server.url.clone(), task_server.url.clone(), &cancel)
+            .unwrap();
+        room_server.finish();
+        task_server.finish();
+        assert_eq!(observation.title(), Some("Build package Ω"));
+        assert_eq!(observation.thread_status(), ThreadStatus::Unknown);
+        assert_eq!(
+            observation.latest_turn_status(),
+            LatestTurnStatus::Completed
+        );
+        assert!(observation.matches_current(&state, &credentials));
+    }
+
     #[test]
     fn attached_task_review_exact_read_only_result_and_stale_acceptance() {
         let (state, credentials, account, row) = fixture();
