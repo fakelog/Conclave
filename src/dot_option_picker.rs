@@ -5,6 +5,7 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const OPTION_PICKER_NOTICE: &str = "[Option picker observed]";
 pub(crate) const OPTION_PICKER_CLEARED_NOTICE: &str = "[Option picker no longer observed]";
@@ -174,14 +175,10 @@ pub(crate) fn merge(
     }
 }
 
-/// Resolve the passive card afresh from the exact active Direct owner and
-/// its currently retained unique row. No lookup in groups/saved sessions,
-/// never expose a legacy guessed actor/date or a remotely deleted row.
-pub fn current_direct_picker(
+fn direct_picker_scope(
     state: &crate::Snapshot,
     account: crate::Id,
-    row: crate::Id,
-) -> Option<&PassiveOptionPicker> {
+) -> Option<(&str, &[crate::Message])> {
     let active = state
         .active_account(account, crate::active_route::RouteUse::Direct)
         .ok()?;
@@ -202,11 +199,14 @@ pub fn current_direct_picker(
     if conversation.account != account {
         return None;
     }
-    let all = &conversation.messages;
-    let mut exact = all.iter().filter(|message| message.id == row);
-    let message = exact.next()?;
-    if exact.next().is_some()
-        || message.role != crate::Role::Assistant
+    Some((room, &conversation.messages))
+}
+
+fn picker_row<'a>(
+    room: &str,
+    message: &'a crate::Message,
+) -> Option<(&'a str, &'a PassiveOptionPicker)> {
+    if message.role != crate::Role::Assistant
         || message.member.is_some()
         || message.delivery != crate::Delivery::Accepted
     {
@@ -224,6 +224,23 @@ pub fn current_direct_picker(
         .remote_id
         .as_deref()
         .filter(|r| crate::dot::valid_id(r))?;
+    crate::dot_observation::verified_created_at_ns(message, room)?;
+    Some((remote, picker))
+}
+
+fn single_picker<'a>(
+    state: &crate::Snapshot,
+    account: crate::Id,
+    room: &str,
+    all: &'a [crate::Message],
+    row: crate::Id,
+) -> Option<&'a PassiveOptionPicker> {
+    let mut exact = all.iter().filter(|message| message.id == row);
+    let message = exact.next()?;
+    if exact.next().is_some() {
+        return None;
+    }
+    let (remote, picker) = picker_row(room, message)?;
     if all
         .iter()
         .filter(|m| m.remote_id.as_deref() == Some(remote))
@@ -233,8 +250,70 @@ pub fn current_direct_picker(
     {
         return None;
     }
-    crate::dot_observation::verified_created_at_ns(message, room)?;
     Some(picker)
+}
+
+/// Resolve the passive card afresh from the exact active Direct owner and
+/// its currently retained unique row. No lookup in groups/saved sessions,
+/// never expose a legacy guessed actor/date or a remotely deleted row.
+pub fn current_direct_picker(
+    state: &crate::Snapshot,
+    account: crate::Id,
+    row: crate::Id,
+) -> Option<&PassiveOptionPicker> {
+    let (room, all) = direct_picker_scope(state, account)?;
+    single_picker(state, account, room, all, row)
+}
+
+/// Display-only eligibility projection for the same immutable Direct
+/// transcript as current_direct_picker. It copies no labels and confers no
+/// authority. Rebuild from the raw current Snapshot, not projected rows:
+/// even an ineligible or masked duplicate invalidates the matching card.
+pub fn current_direct_picker_ids(
+    state: &crate::Snapshot,
+    account: crate::Id,
+) -> BTreeSet<crate::Id> {
+    let Some((room, all)) = direct_picker_scope(state, account) else {
+        return BTreeSet::new();
+    };
+    let mut candidates = all.iter().filter(|message| {
+        message
+            .dot_observation
+            .as_ref()
+            .is_some_and(|metadata| metadata.option_picker.is_some())
+    });
+    let Some(first) = candidates.next() else {
+        return BTreeSet::new();
+    };
+    if candidates.next().is_none() {
+        return single_picker(state, account, room, all, first.id)
+            .map(|_| first.id)
+            .into_iter()
+            .collect();
+    }
+
+    // Count every retained row, not just eligible ones. An unrelated
+    // duplicate does not invalidate other cards; a matching duplicate does.
+    let mut local = BTreeMap::new();
+    let mut remote = BTreeMap::new();
+    for message in all {
+        let count = local.entry(message.id).or_insert(0u8);
+        *count = (*count + 1).min(2);
+        if let Some(id) = message.remote_id.as_deref() {
+            let count = remote.entry(id).or_insert(0u8);
+            *count = (*count + 1).min(2);
+        }
+    }
+    let deleted = state.dot_direct_deletion_index(account);
+    all.iter()
+        .filter_map(|message| {
+            if local.get(&message.id) != Some(&1) {
+                return None;
+            }
+            let (id, _) = picker_row(room, message)?;
+            (remote.get(id) == Some(&1) && !deleted.contains(id)).then_some(message.id)
+        })
+        .collect()
 }
 
 #[cfg(test)]
