@@ -2306,6 +2306,10 @@ struct View {
     direct_task_inspect: Option<direct_task_inspect::TaskDialog>,
     direct_task_worker: Option<direct_task_inspect::TaskWorker>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    direct_task_test_roots: Option<(url::Url, url::Url)>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    direct_task_test_pending: Option<direct_task_inspect::TaskTestCompletion>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     remote_preview_test_transport: Option<(String, Vec<u8>)>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     remote_preview_test_pending: Option<remote_preview::RemotePreviewTestCompletion>,
@@ -3312,6 +3316,10 @@ impl View {
             remote_preview_worker: None,
             direct_task_inspect: None,
             direct_task_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            direct_task_test_roots: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            direct_task_test_pending: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             remote_preview_test_transport: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
