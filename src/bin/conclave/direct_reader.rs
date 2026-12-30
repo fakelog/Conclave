@@ -334,12 +334,11 @@ impl View {
             .direct_reader
             .as_mut()
             .and_then(|r| r.expanded.as_mut())
+            && expanded.mode != mode
         {
-            if expanded.mode != mode {
-                expanded.mode = mode;
-                expanded.scroll.set_offset(point(px(0.), px(0.)));
-                cx.notify();
-            }
+            expanded.mode = mode;
+            expanded.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
         }
     }
     fn copy_expanded_reader(
