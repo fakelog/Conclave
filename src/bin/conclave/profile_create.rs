@@ -367,6 +367,47 @@ impl View {
             form,
             result,
         } = completion;
+        if matches!(&result, Err(Error::DotChallenge)) {
+            // This preview reads the currently authenticated account's
+            // roster; the proposed name/color is not a remote account or
+            // route. Require the exact original pending read and form.
+            let id = scope.account.id;
+            let lease = self.busy.get(&id).cloned();
+            if !worker.owns_lease(lease.as_ref()) {
+                return;
+            }
+            let same = self
+                .profile_create_editor
+                .pending
+                .as_ref()
+                .is_some_and(|p| {
+                    p.id == operation
+                        && p.scope == scope
+                        && worker.owns_lease(Some(&p.cancel))
+                        && p.preview.as_ref() == Some(&form)
+                });
+            if same
+                && worker.account() == &scope.account
+                && form.scope == scope
+                && self.profile_create_form_content_current(&form, cx)
+                && !w.has_active_dialog(cx)
+                && !w.has_active_sheet(cx)
+                && !w.has_active_prompt()
+                && self.record_dot_challenge(&worker, lease.as_ref(), &Error::DotChallenge)
+            {
+                self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                    "Dot challenge reported. New Dot preview unconfirmed; no creation sent. Schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                } else {
+                    "Dot challenge reported. New Dot preview unconfirmed; no creation sent. Automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                };
+            }
+            if same {
+                self.profile_create_editor.pending = None;
+            }
+            let _ = worker.retire_callback(&self.data, &self.credentials, &mut self.busy);
+            cx.notify();
+            return;
+        }
         if !self.retire_profile_create_worker(&worker, &scope, operation, w, cx) {
             return;
         }
