@@ -285,33 +285,41 @@ pub fn current_direct_picker_ids(
     let Some(first) = candidates.next() else {
         return BTreeSet::new();
     };
-    if candidates.next().is_none() {
+    let Some(second) = candidates.next() else {
         return single_picker(state, account, room, all, first.id)
             .map(|_| first.id)
             .into_iter()
             .collect();
-    }
+    };
 
-    // Count every retained row, not just eligible ones. An unrelated
-    // duplicate does not invalidate other cards; a matching duplicate does.
-    let mut local = BTreeMap::new();
-    let mut remote = BTreeMap::new();
+    // Index only eligible candidate identities. An ineligible matching
+    // raw row can still invalidate the card; count against every raw row.
+    let eligible: Vec<_> = std::iter::once(first)
+        .chain(std::iter::once(second))
+        .chain(candidates)
+        .filter_map(|message| picker_row(room, message).map(|(remote, _)| (message.id, remote)))
+        .collect();
+    if eligible.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut local: BTreeMap<_, _> = eligible.iter().map(|(id, _)| (*id, 0u8)).collect();
+    let mut remote: BTreeMap<_, _> = eligible.iter().map(|(_, id)| (*id, 0u8)).collect();
     for message in all {
-        let count = local.entry(message.id).or_insert(0u8);
-        *count = (*count + 1).min(2);
-        if let Some(id) = message.remote_id.as_deref() {
-            let count = remote.entry(id).or_insert(0u8);
+        if let Some(count) = local.get_mut(&message.id) {
+            *count = (*count + 1).min(2);
+        }
+        if let Some(id) = message.remote_id.as_deref()
+            && let Some(count) = remote.get_mut(id)
+        {
             *count = (*count + 1).min(2);
         }
     }
     let deleted = state.dot_direct_deletion_index(account);
-    all.iter()
-        .filter_map(|message| {
-            if local.get(&message.id) != Some(&1) {
-                return None;
-            }
-            let (id, _) = picker_row(room, message)?;
-            (remote.get(id) == Some(&1) && !deleted.contains(id)).then_some(message.id)
+    eligible
+        .into_iter()
+        .filter_map(|(row, id)| {
+            (local.get(&row) == Some(&1) && remote.get(id) == Some(&1) && !deleted.contains(id))
+                .then_some(row)
         })
         .collect()
 }
