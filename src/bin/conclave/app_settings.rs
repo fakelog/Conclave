@@ -1702,3 +1702,131 @@ mod manager_navigation_tests {
         .unwrap();
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod build_info_native_tests {
+    use super::*;
+    use gpui_kit::{
+        Bounds, HeadlessAppContext, WindowBounds, WindowOptions, component::WindowExt as _,
+        test::TestWindowExt as _,
+    };
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    #[::core::prelude::v1::test]
+    fn build_info_copy_is_exact_local_and_scope_fenced() {
+        std::thread::Builder::new()
+            .name("conclave-build-info".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for (width, height) in [(1440., 900.), (1024., 768.)] {
+                    exercise(width, height);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn exercise(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let data = Snapshot::default();
+        store.save(&data).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        app.update_window(handle, |_, w, _cx| {
+            w.activate_window();
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.is_window_active());
+            let open_about = |w: &mut Window, cx: &mut App| {
+                w.click("app-settings-open", cx);
+                click_settings_page(w, "General & Security", cx);
+                let settings = view.read(cx).app_settings_state.clone();
+                settings.update(cx, |state, cx| state.set_query("build info", w, cx));
+                settings.read(cx).focus_handle(cx).focus(w, cx);
+                w.render_frame(cx);
+                assert!(w.find("settings-build-source-value").visible());
+                assert!(w.find("settings-copy-build-info").visible());
+                let source = BuildIdentity::compiled()
+                    .source_sha()
+                    .unwrap_or("unrecorded");
+                assert!(
+                    gpui_kit::base::test_support::texts(w)
+                        .iter()
+                        .any(|t| t.visible() && t.text() == source)
+                );
+            };
+            let copy_value = |cx: &mut App| cx.read_from_clipboard().and_then(|i| i.text());
+            let sentinel = |cx: &mut App| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+            };
+            open_about(w, cx);
+            let identity = BuildIdentity::compiled().line("Conclave");
+            let stale = view.read(cx).app_settings_scope_pin(cx);
+            sentinel(cx);
+            w.click("settings-copy-build-info", cx);
+            assert_eq!(copy_value(cx).as_deref(), Some(identity.as_str()));
+            sentinel(cx);
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic covering dialog"));
+            w.render_frame(cx);
+            view.update(cx, |v, cx| assert!(!v.copy_build_info(&stale, w, cx)));
+            assert_eq!(copy_value(cx).as_deref(), Some("sentinel"));
+            w.close_dialog_by_id(cover, cx);
+            w.render_frame(cx);
+            w.click("app-settings-back", cx);
+            open_about(w, cx);
+            view.update(cx, |v, cx| {
+                assert!(v.app_settings_scope_pin(cx) != stale);
+                assert!(!v.copy_build_info(&stale, w, cx));
+                let now = v.app_settings_scope_pin(cx);
+                v.vault_busy = true;
+                assert!(!v.copy_build_info(&now, w, cx));
+                v.vault_busy = false;
+                cx.notify();
+            });
+            assert_eq!(copy_value(cx).as_deref(), Some("sentinel"));
+            w.render_frame(cx);
+            w.click("settings-copy-build-info", cx);
+            assert_eq!(copy_value(cx).as_deref(), Some(identity.as_str()));
+            let v = view.read(cx);
+            assert!(v.data.accounts.is_empty() && v.busy.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        })
+        .unwrap();
+    }
+}
