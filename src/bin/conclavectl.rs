@@ -3247,4 +3247,89 @@ mod direct_dot_cli_tests {
             }
         }
     }
+
+    #[test]
+    fn cli_scheduled_marker_reports_actual_durable_pause_or_manual_warning_before_return() {
+        use conclave::schedule::Outcome;
+        for case in [
+            "current",
+            "stale-disk",
+            "stale-route",
+            "generic",
+            "accepted",
+        ] {
+            let (_dir, store, mut state, id, first, other) = fixture();
+            let dispatch = store
+                .claim_due(&mut state, first, 60_000, false, true)
+                .unwrap()
+                .unwrap();
+            if case == "stale-route" {
+                state.account_mut(id).unwrap().remote_room = Some("different-room".into());
+                store.save(&state).unwrap();
+            } else if case == "stale-disk" {
+                let mut newer = state.clone();
+                newer
+                    .schedules
+                    .iter_mut()
+                    .find(|schedule| schedule.id == other)
+                    .unwrap()
+                    .name = "newer fixture".into();
+                store.save(&newer).unwrap();
+            }
+            let before = std::fs::read(store.path()).unwrap();
+            let prior = serde_json::to_vec(&state).unwrap();
+            let notice = std::cell::Cell::new(None);
+            let result = complete_cli_scheduled_attempt(
+                &store,
+                &mut state,
+                dispatch,
+                match case {
+                    "generic" => Err(Error::Http(403)),
+                    "accepted" => Ok(SendOutcome::Accepted {
+                        remote_id: Some("synthetic-receipt".into()),
+                    }),
+                    _ => Err(Error::DotChallenge),
+                },
+                60_001,
+                |saved| {
+                    assert!(notice.get().is_none());
+                    notice.set(Some(saved));
+                },
+            );
+            match case {
+                "current" => {
+                    assert_eq!(result.unwrap(), Outcome::Unknown);
+                    assert_eq!(notice.get(), Some(true));
+                }
+                "stale-disk" => {
+                    assert!(result.is_err());
+                    assert_eq!(notice.get(), Some(false));
+                    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+                    assert_eq!(serde_json::to_vec(&state).unwrap(), prior);
+                }
+                "stale-route" => {
+                    assert_eq!(result.unwrap(), Outcome::Unknown);
+                    assert_eq!(notice.get(), Some(false));
+                }
+                "generic" => {
+                    assert_eq!(result.unwrap(), Outcome::Failed);
+                    assert_eq!(notice.get(), None);
+                }
+                "accepted" => {
+                    assert_eq!(result.unwrap(), Outcome::Accepted);
+                    assert_eq!(notice.get(), None);
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                state
+                    .schedules
+                    .iter()
+                    .find(|schedule| schedule.id == other)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+        }
+    }
 }
