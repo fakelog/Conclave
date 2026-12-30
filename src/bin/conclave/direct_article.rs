@@ -305,6 +305,16 @@ mod tests {
                 .unwrap();
         }
     }
+    #[::core::prelude::v1::test]
+    fn native_direct_article_compact960_reader_controls_are_reachable() {
+        std::thread::Builder::new()
+            .name("article-compact960".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| exercise(960., 768., true))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
     fn exercise(width: f32, height: f32, retained: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
@@ -531,6 +541,7 @@ mod tests {
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.find("direct-reader-panel").visible());
+            crate::direct_reader::assert_reader_header_geometry(w);
             w.click("direct-reader-close", cx);
             w.render_frame(cx);
             assert!(view.read(cx).direct_reader.is_none());
@@ -554,6 +565,7 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| {
             assert!(view.read(cx).direct_reader.is_some());
+            crate::direct_reader::assert_reader_header_geometry(w);
             w.click("direct-reader-close", cx);
             view.update(cx, |v, cx| {
                 assert!(v.toggle_direct_article(&pin, false, w, cx));

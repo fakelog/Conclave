@@ -1144,6 +1144,40 @@ impl View {
 }
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+pub(super) fn assert_reader_header_geometry(window: &Window) {
+    use gpui_kit::test::TestWindowExt;
+    let panel = window.find("direct-reader-panel").bounds();
+    let header = window.find("direct-reader-header").bounds();
+    let viewport = Bounds {
+        origin: point(px(0.), px(0.)),
+        size: window.viewport_size(),
+    };
+    for id in [
+        "direct-reader-layout",
+        "direct-reader-source",
+        "direct-reader-links",
+        "direct-reader-copy",
+        "direct-reader-export",
+        "direct-reader-expand",
+        "direct-reader-close",
+    ] {
+        let element = window.find(id);
+        let bounds = element.bounds();
+        assert!(element.visible(), "{id} not visible");
+        assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+        for outer in [header, panel, viewport] {
+            assert!(
+                bounds.left() >= outer.left()
+                    && bounds.right() <= outer.right()
+                    && bounds.top() >= outer.top()
+                    && bounds.bottom() <= outer.bottom(),
+                "reader control {id} escapes actual bounds: {bounds:?} not contained in {outer:?}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod tests {
     use super::*;
     use gpui_kit::{
@@ -1152,6 +1186,207 @@ mod tests {
         test::TestWindowExt,
     };
     use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn reader_header_uses_actual_shell_lanes_and_rem_scale() {
+        let rem = px(16.);
+        assert!(!reader_header_wrap(
+            px(1440.),
+            rem,
+            sidebar_lane_width(false),
+            details_lane_width(false)
+        ));
+        assert!(reader_header_wrap(
+            px(1200.),
+            rem,
+            sidebar_lane_width(false),
+            details_lane_width(false)
+        ));
+        assert!(reader_header_wrap(
+            px(1024.),
+            rem,
+            sidebar_lane_width(false),
+            px(0.)
+        ));
+        assert!(reader_header_wrap(
+            px(960.),
+            rem,
+            sidebar_lane_width(false),
+            px(0.)
+        ));
+        assert!(!reader_header_wrap(
+            px(1024.),
+            rem,
+            sidebar_lane_width(true),
+            px(0.)
+        ));
+        assert!(!reader_header_wrap(
+            px(1320.),
+            rem,
+            sidebar_lane_width(true),
+            details_lane_width(false)
+        ));
+        assert!(reader_header_wrap(
+            px(1320.),
+            rem,
+            sidebar_lane_width(false),
+            details_lane_width(false)
+        ));
+        assert!(reader_header_wrap(
+            px(1440.),
+            px(18.),
+            sidebar_lane_width(false),
+            details_lane_width(false)
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_reader_header_reflow_with_inspector_rail_and_resize() {
+        std::thread::Builder::new()
+            .name("reader-header-reflow".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_header_reflow)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise_header_reflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Reader reflow fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("reflow-profile".into());
+        account.remote_room = Some("reflow-room".into());
+        let aid = account.id;
+        data.add_account(account).unwrap();
+        let row = data
+            .append(
+                aid,
+                Message::new(
+                    Role::Assistant,
+                    "# Local report\n\n[Reference](https://example.invalid/local)".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            Theme::change(ThemeMode::Light, None, cx);
+            bind_navigation_keys(cx);
+        });
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1200.), px(768.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        app.update_window(handle, |_, w, cx| {
+            w.set_view_retention(false);
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{aid}")), cx);
+            w.render_frame(cx);
+            assert!(w.find("workbench-container").visible());
+            w.click(SharedString::from(format!("direct-read-message-{row}")), cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        let reader = app
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("workbench-container").visible());
+                assert_reader_header_geometry(w);
+                assert!(
+                    w.find("direct-reader-close").bounds().bottom()
+                        <= w.find("direct-reader-layout").bounds().top()
+                );
+                let id = view.read(cx).direct_reader.as_ref().unwrap().id;
+                w.click("sidebar-collapse", cx);
+                w.render_frame(cx);
+                assert!(w.find("sidebar-collapsed-rail").visible());
+                assert_reader_header_geometry(w);
+                // The headless platform records bounds; deliver the public
+                // bounds-changed callback just as a compositor would.
+                w.resize(size(px(1320.), px(768.)));
+                w.bounds_changed(cx);
+                w.render_frame(cx);
+                id
+            })
+            .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.viewport_size(), size(px(1320.), px(768.)));
+            assert!(w.find("workbench-container").visible());
+            assert!(w.find("sidebar-collapsed-rail").visible());
+            assert_eq!(view.read(cx).direct_reader.as_ref().unwrap().id, reader);
+            assert_reader_header_geometry(w);
+            // Rail plus the wider viewport restores the original single line.
+            let close = w.find("direct-reader-close").bounds();
+            let tab = w.find("direct-reader-layout").bounds();
+            assert!(close.center().y >= tab.top() && close.center().y <= tab.bottom());
+            w.click("sidebar-expand", cx);
+            w.render_frame(cx);
+            assert_reader_header_geometry(w);
+            assert!(
+                w.find("direct-reader-close").bounds().bottom()
+                    <= w.find("direct-reader-layout").bounds().top()
+            );
+            w.resize(size(px(960.), px(768.)));
+            w.bounds_changed(cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.viewport_size(), size(px(960.), px(768.)));
+            assert!(w.try_find("workbench-container").is_none());
+            assert_eq!(view.read(cx).direct_reader.as_ref().unwrap().id, reader);
+            assert_reader_header_geometry(w);
+            w.click("direct-reader-close", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).direct_reader.is_none());
+            assert!(w.try_find("direct-reader-panel").is_none());
+            assert!(w.find("workbench-container").visible());
+            assert!(view.read(cx).inspector);
+        })
+        .unwrap();
+    }
 
     #[::core::prelude::v1::test]
     fn native_direct_reader_sibling_layout_exact_scope_short_and_retained() {
@@ -1343,6 +1578,7 @@ mod tests {
                 assert!(w.find("direct-reader-panel").visible());
                 assert!(w.find("direct-reader-layout-body").visible());
                 assert!(w.find("direct-reader-close").visible());
+                assert_reader_header_geometry(w);
                 let reader = w.find("direct-reader-panel").bounds();
                 let chat = w.find("conversation-main-chat").bounds();
                 assert!(chat.origin.x + chat.size.width <= reader.origin.x + px(1.));
@@ -1832,6 +2068,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| {
+            assert_reader_header_geometry(w);
             w.click("direct-reader-close", cx);
             w.render_frame(cx);
             assert!(
