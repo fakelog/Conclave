@@ -641,6 +641,11 @@ impl Store {
         Ok(self.instance)
     }
 
+    pub(crate) fn unsent_edit_store_identity(&self) -> Result<Uuid> {
+        self.require_lock()?;
+        Ok(self.instance)
+    }
+
     /// A rare new reservation requires the exact actual prior Snapshot, not
     /// merely a matching journal. This stops a stale local clone overwriting
     /// a newer question or other persisted workspace changes.

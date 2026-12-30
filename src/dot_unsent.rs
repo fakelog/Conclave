@@ -40,6 +40,10 @@ impl UnsentItem {
     pub fn created_at_ms(&self) -> u64 {
         self.created_at_ms
     }
+    /// Bounded painted-row identity for a local edit affordance.
+    pub fn revision(&self) -> Id {
+        self.revision
+    }
     pub fn route_invalidated(&self) -> bool {
         self.route_invalidated
     }
@@ -203,6 +207,31 @@ impl QueueReview {
         self.item.credential_generation != Some(self.generation)
     }
 }
+/// Local, session-only edit of one exact unsent row. This is not a send
+/// review or a credential authorization, and cannot retarget a row.
+pub struct UnsentEditReview {
+    item: UnsentItem,
+    store: Id,
+}
+impl UnsentEditReview {
+    pub fn item(&self) -> &UnsentItem {
+        &self.item
+    }
+    /// Pure in-memory check for display; Save also checks the Store identity
+    /// and complete durable prior snapshot.
+    pub fn matches_current(&self, state: &Snapshot) -> bool {
+        state
+            .active_account_for(&self.item.target, RouteUse::Direct)
+            .is_ok()
+            && !self.item.route_invalidated
+            && state
+                .dot_unsent
+                .items
+                .iter()
+                .filter(|i| i.id == self.item.id)
+                .eq(std::iter::once(&self.item))
+    }
+}
 /// Single durable handoff to caller's existing transport worker. The queue
 /// item is already gone and its same local UUID is Sending in the transcript.
 pub struct QueueClaim {
@@ -332,6 +361,62 @@ impl Store {
         .ok_or(Error::Conflict)?;
         next.dot_unsent.items.swap(indices[pos], indices[other]);
         next.dot_unsent.revise_account(account);
+        self.save_unsent_exact(state, &next, false)?;
+        *state = next;
+        Ok(())
+    }
+    /// Prepare a local text edit of the exact current unsent row. Claimed
+    /// rows and irreversibly invalidated targets have no edit capability.
+    pub fn prepare_dot_unsent_edit(
+        &self,
+        state: &Snapshot,
+        account: Id,
+        id: Id,
+    ) -> Result<UnsentEditReview> {
+        let store = self.unsent_edit_store_identity()?;
+        let current = state.active_account(account, RouteUse::Direct)?.account();
+        exact_dot(current)?;
+        let item = state
+            .dot_unsent
+            .items
+            .iter()
+            .find(|i| i.id == id && i.target.id == account)
+            .ok_or(Error::NotFound)?;
+        let review = UnsentEditReview {
+            item: item.clone(),
+            store,
+        };
+        if !review.matches_current(state) || item.target != *current {
+            return Err(Error::Conflict);
+        }
+        Ok(review)
+    }
+
+    /// Explicit Save of the edited literal, not dispatch. Preserve the row's
+    /// identity, order, target, original creation time and credential pin.
+    /// Every same-account revision changes on an actual edit, just as for
+    /// reorder/remove, invalidating outstanding Send Next reviews.
+    pub fn confirm_dot_unsent_edit(
+        &self,
+        state: &mut Snapshot,
+        review: UnsentEditReview,
+        text: String,
+    ) -> Result<()> {
+        if review.store != self.unsent_edit_store_identity()? || !review.matches_current(state) {
+            return Err(Error::Conflict);
+        }
+        valid_text(&text)?;
+        let mut next = state.clone();
+        if text != review.item.text {
+            let row = next
+                .dot_unsent
+                .items
+                .iter_mut()
+                .find(|i| i.id == review.item.id)
+                .ok_or(Error::Conflict)?;
+            row.text = text;
+            next.dot_unsent.revise_account(review.item.target.id);
+        }
         self.save_unsent_exact(state, &next, false)?;
         *state = next;
         Ok(())
