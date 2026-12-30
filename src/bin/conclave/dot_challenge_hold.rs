@@ -409,3 +409,452 @@ impl View {
             .child(div().id("dot-challenge-scroll").max_h(rems(7.)).overflow_y_scroll().child(rows)))
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conclave::RoomMode;
+    use std::sync::atomic::Ordering;
+
+    fn fixture() -> (Snapshot, Credentials, Id, Id) {
+        let mut state = Snapshot::default();
+        let mut credentials = Credentials::default();
+        let mut ids = Vec::new();
+        for suffix in ["one", "two"] {
+            let mut a =
+                Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("profile-{suffix}"));
+            a.remote_room = Some(format!("room-{suffix}"));
+            ids.push(a.id);
+            credentials.set(a.id, "synthetic-only".into()).unwrap();
+            state.add_account(a).unwrap();
+        }
+        (state, credentials, ids[0], ids[1])
+    }
+
+    #[::core::prelude::v1::test]
+    fn exact_challenge_only_and_explicit_current_allow_no_state_mutation() {
+        let (state, credentials, a, b) = fixture();
+        let baseline = serde_json::to_vec(&state).unwrap();
+        let pin = WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        let mut holds = AccountChallengeHolds::default();
+        for error in [
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(429),
+            Error::Protocol,
+            Error::Transport,
+        ] {
+            assert!(!holds.observe_worker(&state, &credentials, &pin, Some(&lease), &error));
+        }
+        assert!(!holds.blocks_automatic(a));
+        assert!(holds.observe_worker(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            &Error::DotChallenge
+        ));
+        assert!(holds.blocks_automatic(a));
+        assert!(holds.evidence_current(&state, &credentials, a));
+        assert!(!holds.blocks_automatic(b));
+        assert!(holds.review_allow(&state, &credentials, b).is_none());
+        let old = holds.review_allow(&state, &credentials, a).unwrap();
+        assert!(!holds.allow(&state, &credentials, &old, false));
+        // Another positively reported current challenge invalidates an old
+        // painted Allow even if all scope fields and credential are identical.
+        assert!(holds.observe_worker(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            &Error::DotChallenge
+        ));
+        assert!(!holds.allow(&state, &credentials, &old, true));
+        let current = holds.review_allow(&state, &credentials, a).unwrap();
+        assert_eq!(current.account(), a);
+        assert!(holds.allow(&state, &credentials, &current, true));
+        assert!(!holds.allow(&state, &credentials, &current, true));
+        assert!(!holds.blocks_automatic(a) && !holds.blocks_automatic(b));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+    }
+
+    #[::core::prelude::v1::test]
+    fn stale_replaced_cancelled_credential_or_owner_worker_cannot_create_hold() {
+        let (mut state, mut credentials, a, b) = fixture();
+        let mut holds = AccountChallengeHolds::default();
+        let pin = WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        let replaced = Arc::new(AtomicBool::new(false));
+        assert!(!holds.observe_worker(&state, &credentials, &pin, None, &Error::DotChallenge));
+        assert!(!holds.observe_worker(
+            &state,
+            &credentials,
+            &pin,
+            Some(&replaced),
+            &Error::DotChallenge
+        ));
+        lease.store(true, Ordering::Release);
+        assert!(!holds.observe_worker(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            &Error::DotChallenge
+        ));
+        let pin = WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        credentials.set(a, "rotated-synthetic".into()).unwrap();
+        credentials.set(a, "synthetic-only".into()).unwrap();
+        assert!(!holds.observe_worker(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            &Error::DotChallenge
+        ));
+        let pin = WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        let room = state
+            .create_owned_room("Fixture", vec![a, b], RoomMode::Manual)
+            .unwrap();
+        assert!(!holds.observe_worker(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            &Error::DotChallenge
+        ));
+        let group_pin =
+            WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Group(room)).unwrap();
+        let group_lease = group_pin.cancellation();
+        state.remove_owned_member(room, a).unwrap();
+        state.add_owned_member(room, a).unwrap();
+        assert!(!holds.observe_worker(
+            &state,
+            &credentials,
+            &group_pin,
+            Some(&group_lease),
+            &Error::DotChallenge
+        ));
+        assert!(!holds.blocks_automatic(a) && !holds.blocks_automatic(b));
+        let group_pin =
+            WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Group(room)).unwrap();
+        assert!(holds.observe_worker(
+            &state,
+            &credentials,
+            &group_pin,
+            Some(&group_pin.cancellation()),
+            &Error::DotChallenge
+        ));
+        assert!(holds.blocks_automatic(a) && !holds.blocks_automatic(b));
+    }
+
+    #[::core::prelude::v1::test]
+    fn established_hold_stays_across_route_and_credential_change_until_new_explicit_review() {
+        let (mut state, mut credentials, a, b) = fixture();
+        let pin = WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Direct).unwrap();
+        let mut holds = AccountChallengeHolds::default();
+        assert!(holds.observe_worker(
+            &state,
+            &credentials,
+            &pin,
+            Some(&pin.cancellation()),
+            &Error::DotChallenge
+        ));
+        let old = holds.review_allow(&state, &credentials, a).unwrap();
+        credentials.set(a, "rotated-synthetic".into()).unwrap();
+        assert!(holds.blocks_automatic(a));
+        assert!(!holds.evidence_current(&state, &credentials, a));
+        assert!(!holds.allow(&state, &credentials, &old, true));
+        let current = holds.review_allow(&state, &credentials, a).unwrap();
+        state.account_mut(a).unwrap().remote_room = Some("changed-room".into());
+        assert!(holds.blocks_automatic(a));
+        assert!(!holds.allow(&state, &credentials, &current, true));
+        let another = WorkerRoutePin::capture(&state, &credentials, b, RouteUse::Direct).unwrap();
+        assert!(holds.observe_worker(
+            &state,
+            &credentials,
+            &another,
+            Some(&another.cancellation()),
+            &Error::DotChallenge
+        ));
+        let current = holds.review_allow(&state, &credentials, a).unwrap();
+        assert!(holds.allow(&state, &credentials, &current, true));
+        assert!(!holds.blocks_automatic(a) && holds.blocks_automatic(b));
+        holds.retain_accounts(&state);
+        assert!(holds.blocks_automatic(b));
+        // In-memory fixture models a truly removed local account only; no
+        // production mutation or remote request is performed.
+        state.accounts.retain(|account| account.id != b);
+        holds.retain_accounts(&state);
+        assert!(!holds.blocks_automatic(b));
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod native_tests {
+    use super::*;
+    use crate::{DirectWatch, NavigationMode, Store};
+    use conclave::schedule::Schedule;
+    use gpui_kit::{HeadlessAppContext, test::TestWindowExt as _};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_current_challenge_pause_allow_and_failed_schedule_gate_are_account_local() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        // A regression cannot contact a provider; every account uses the
+        // exact private unaccepted loopback proxy, no direct fallback.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let mut data = Snapshot::default();
+        let dot = |name: &str| {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("fixture-profile-{name}"));
+            a.remote_room = Some(format!("fixture-room-{name}"));
+            a.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
+            a
+        };
+        let a = dot("A");
+        let b = dot("B");
+        let aid = a.id;
+        let bid = b.id;
+        data.add_account(a.clone()).unwrap();
+        data.add_account(b.clone()).unwrap();
+        let now = conclave::now_ms();
+        let sid = data
+            .add_schedule(Schedule::new(a, "first", "saved prompt", now, 20, Some(20)).unwrap())
+            .unwrap();
+        let other = data
+            .add_schedule(Schedule::new(b, "other", "other prompt", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let other_before = data
+            .schedules
+            .iter()
+            .find(|s| s.id == other)
+            .unwrap()
+            .clone();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        app.update_window(handle, |_, w, _cx| {
+            w.activate_window();
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.credentials.set(aid, "synthetic-only".into()).unwrap();
+                v.credentials.set(bid, "synthetic-other".into()).unwrap();
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.stop_dot_watch();
+                // Synthetic other-account observer lease must not be stopped
+                // by account A's positively identified challenge.
+                let other_flag = Arc::new(AtomicBool::new(false));
+                v.dot_watch = Some(DirectWatch {
+                    watch: conclave::dot::Watch::new(
+                        v.data.account(bid).unwrap(),
+                        conclave::now_ms(),
+                    )
+                    .unwrap(),
+                    credential_generation: v.credentials.generation(bid).unwrap(),
+                });
+                v.dot_watch_leases.insert(bid, other_flag.clone());
+                let pin = WorkerRoutePin::capture(&v.data, &v.credentials, aid, RouteUse::Direct)
+                    .unwrap();
+                let lease = pin.cancellation();
+                v.busy.insert(aid, lease.clone());
+                assert!(!v.record_dot_challenge(&pin, Some(&lease), &Error::Http(403)));
+                assert!(v.record_dot_challenge(&pin, Some(&lease), &Error::DotChallenge));
+                assert!(v.dot_challenge_holds.blocks_automatic(aid));
+                assert!(v.dot_challenge_holds.blocks_schedule(aid));
+                assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                assert!(!v.dot_challenge_holds.blocks_automatic(bid));
+                assert!(
+                    v.dot_watch
+                        .as_ref()
+                        .is_some_and(|watch| watch.account() == bid)
+                );
+                assert!(!other_flag.load(Ordering::Acquire));
+                assert!(
+                    v.data
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .unwrap()
+                        .next_at_ms
+                        .is_none()
+                );
+                assert_eq!(
+                    v.data.schedules.iter().find(|s| s.id == other).unwrap(),
+                    &other_before
+                );
+                v.busy.remove(&aid);
+                v.dot_watch = None;
+                v.dot_watch_leases.remove(&bid);
+                v.toggle_dot_watch(aid, cx);
+                v.refresh_dot_page(aid, None, true, cx);
+                assert!(v.dot_watch.is_none() && v.busy.is_empty());
+                v.shortcut_focus.focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let key = SharedString::from(format!("dot-challenge-allow-{aid}"));
+            assert!(w.find(key.clone()).visible());
+            w.click(key, cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(!v.dot_challenge_holds.blocks_automatic(aid));
+            assert!(!v.dot_challenge_holds.blocks_schedule(aid));
+            assert!(v.dot_watch.is_none() && v.busy.is_empty());
+            assert!(
+                v.data
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .unwrap()
+                    .next_at_ms
+                    .is_none()
+            );
+        })
+        .unwrap();
+        let after: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            after
+                .schedules
+                .iter()
+                .find(|s| s.id == sid)
+                .unwrap()
+                .next_at_ms
+                .is_none()
+        );
+        assert_eq!(
+            after.schedules.iter().find(|s| s.id == other).unwrap(),
+            &other_before
+        );
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                // Explicit fixture setup: enable a future slot again, then
+                // simulate stale/corrupt durable prior at challenge completion.
+                v.data.resume_schedule(sid, conclave::now_ms()).unwrap();
+                v.store.save(&v.data).unwrap();
+                let raw = std::fs::read(&path).unwrap();
+                std::fs::write(&path, b"invalid synthetic prior").unwrap();
+                let pin = WorkerRoutePin::capture(&v.data, &v.credentials, aid, RouteUse::Direct)
+                    .unwrap();
+                let lease = pin.cancellation();
+                v.busy.insert(aid, lease.clone());
+                assert!(v.record_dot_challenge(&pin, Some(&lease), &Error::DotChallenge));
+                assert!(v.dot_challenge_holds.schedule_pause_pending(aid));
+                assert_eq!(std::fs::read(&path).unwrap(), b"invalid synthetic prior");
+                std::fs::write(&path, raw).unwrap();
+                v.busy.remove(&aid);
+                v.shortcut_focus.focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("dot-challenge-allow-{aid}")), cx);
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                assert!(!v.dot_challenge_holds.blocks_automatic(aid));
+                assert!(v.dot_challenge_holds.blocks_schedule(aid));
+                let raw = std::fs::read(&path).unwrap();
+                let due = v
+                    .data
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .unwrap()
+                    .next_at_ms
+                    .unwrap();
+                assert!(
+                    due < v
+                        .data
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == other)
+                        .unwrap()
+                        .next_at_ms
+                        .unwrap()
+                );
+                v.schedule_tick_with_clock(cx, || due);
+                assert!(v.busy.is_empty() && v.data.messages(aid).is_empty());
+                assert_eq!(std::fs::read(&path).unwrap(), raw);
+                // Real explicit local Pause transaction through the existing
+                // current row action; it alone can release the failure gate.
+                v.navigate(Selection::Schedules, w, cx);
+                let row = v
+                    .data
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .unwrap()
+                    .clone();
+                let action = v.schedule_toggle_pin(&row).unwrap();
+                v.execute_schedule_row_action(&action, w, cx);
+                assert!(!v.dot_challenge_holds.blocks_schedule(aid));
+                assert!(
+                    v.data
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .unwrap()
+                        .next_at_ms
+                        .is_none()
+                );
+                assert!(v.data.messages(aid).is_empty());
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
