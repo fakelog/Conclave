@@ -1191,12 +1191,17 @@ impl View {
                     ),
             )
     }
-    fn settings_general_page(&self, weak: &WeakEntity<View>) -> SettingPage {
+    fn settings_general_page(&self, weak: &WeakEntity<View>, cx: &App) -> SettingPage {
         let prompt_weak = weak.clone();
         let meta_weak = weak.clone();
         let notice_value = weak.clone();
         let notice_set = weak.clone();
         let notice_test = weak.clone();
+        let group_notice_value = weak.clone();
+        let group_notice_set = weak.clone();
+        let group_notice_scope = self.app_settings_scope_pin(cx);
+        let group_notice_previous = self.data.local_settings.dot_group_notifications;
+        let group_notice_nonce = self.group_notice_toggle_nonce;
         let weak = weak.clone();
         SettingPage::new(AppSettingsPage::General.title())
             .resettable(false)
@@ -1264,6 +1269,12 @@ impl View {
                 )).id("settings-dot-notifications").disabled(self.vault_busy)
                     .description("Opt in to generic desktop notices for newly observed assistant messages during explicit live observation, while Conclave is unfocused. No message text, names or account IDs leave Conclave.")
                     .keywords(["General & Security","notifications","desktop","live Dot"]))
+                .item(SettingItem::new("New observed group messages",SettingField::switch(
+                    move |app|group_notice_value.upgrade().is_some_and(|e|e.read(app).data.local_settings.dot_group_notifications),
+                    move|enabled,app|{let _=group_notice_set.update(app,|view,cx|view.set_dot_group_notifications(enabled,&group_notice_scope,group_notice_previous,group_notice_nonce,cx));}
+                )).id("settings-group-notifications").disabled(self.vault_busy)
+                    .description("Generic notices for new public messages on existing group observations while Conclave is unfocused. Does not start observation or include message text, names or IDs. Back up your workspace before enabling if you may return to an older version.")
+                    .keywords(["General & Security","notifications","desktop","group"]))
                 .item(SettingItem::new("Test desktop notification",SettingField::render(move|_,_,app|{
                     let enabled=notice_test.upgrade().is_some_and(|e|{let v=e.read(app);v.data.local_settings.dot_live_notifications&&!v.vault_busy});
                     Button::new("settings-notification-test").small().label("Request test").disabled(!enabled)
@@ -1420,7 +1431,7 @@ impl View {
             .section(
                 SettingSection::new("Preferences")
                     .page(self.settings_vault_page(&weak))
-                    .page(self.settings_general_page(&weak)),
+                    .page(self.settings_general_page(&weak, cx)),
             )
             .section(
                 SettingSection::new("Workspace tools")

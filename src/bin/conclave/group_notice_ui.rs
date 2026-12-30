@@ -1,9 +1,11 @@
-//! Explicit one-shot notices for the already selected, observed public group.
+//! Optional generic and explicit one-shot notices for existing public group observations.
 //! No observer, network request, completion claim, or private preview is added.
 use super::*;
 use conclave::{
     dot_history_cursor::CatchUpReport,
-    group_observed_unread::{CompletedScan, GroupNoticePin, ScanPin},
+    group_observed_unread::{
+        CompletedScan, GroupGlobalNoticePin, GroupNoticePin, GroupNoticePreference, ScanPin,
+    },
 };
 
 #[derive(Clone)]
@@ -25,6 +27,7 @@ pub(super) struct GroupPollEvidence<'a> {
     report: &'a CatchUpReport,
     observed_ids: &'a BTreeSet<String>,
     sampled_ms: u64,
+    global: Option<&'a GroupGlobalNoticePin>,
 }
 impl<'a> GroupPollEvidence<'a> {
     pub(super) fn new(
@@ -38,7 +41,12 @@ impl<'a> GroupPollEvidence<'a> {
             report,
             observed_ids,
             sampled_ms,
+            global: None,
         }
+    }
+    pub(super) fn with_global(mut self, global: Option<&'a GroupGlobalNoticePin>) -> Self {
+        self.global = global;
+        self
     }
 }
 fn group_desktop_notice() -> gpui::SystemNotification {
@@ -54,7 +62,77 @@ fn emit_group_notice(window_inactive: bool, cx: &App) {
         cx.show_system_notification(group_desktop_notice());
     }
 }
+fn request_group_notice(
+    gate: &mut conclave::local_settings::LiveNoticeGate,
+    global: bool,
+    one_shot: bool,
+    window_inactive: bool,
+    cx: &App,
+) {
+    if !window_inactive || (!global && !one_shot) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let allowed = if one_shot {
+        gate.record_explicit(now);
+        true
+    } else {
+        gate.claim(now)
+    };
+    if allowed {
+        emit_group_notice(window_inactive, cx);
+    }
+}
 impl View {
+    pub(super) fn set_dot_group_notifications(
+        &mut self,
+        enabled: bool,
+        scope: &app_settings::SettingsScopePin,
+        previous: bool,
+        nonce: Id,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_busy
+            || !self.app_settings_open
+            || self.app_settings_page(cx) != AppSettingsPage::General
+            || &self.app_settings_scope_pin(cx) != scope
+            || self.group_notice_toggle_nonce != nonce
+            || self.data.local_settings.dot_group_notifications != previous
+            || previous == enabled
+        {
+            return;
+        }
+        let mut next = self.data.local_settings;
+        next.dot_group_notifications = enabled;
+        self.status = match self.store.save_local_settings(&mut self.data, next) {
+            Ok(()) => {
+                self.group_notice_toggle_nonce = Id::new_v4();
+                self.group_notice_preference =
+                    GroupNoticePreference::from_committed(&self.data, conclave::now_ms());
+                format!(
+                    "Local group notifications {}.",
+                    if enabled { "enabled" } else { "disabled" }
+                )
+            }
+            Err(error) => format!("Notification preference unchanged: {error}"),
+        };
+        cx.notify();
+    }
+    /// Capture only from an existing selected group poll, never start one.
+    pub(super) fn capture_group_global_notice(
+        &self,
+        room: Id,
+        watch: Id,
+    ) -> Option<GroupGlobalNoticePin> {
+        if self.selection != Selection::Room(room) || self.group_bell_watch() != Some((room, watch))
+        {
+            return None;
+        }
+        self.group_notice_preference
+            .as_ref()?
+            .capture(&self.data, &self.credentials, (room, watch))
+            .ok()
+    }
     pub(super) fn group_bell_watch(&self) -> Option<(Id, Id)> {
         self.group_watch
             .map(|(room, _, _, generation)| (room, generation))
@@ -196,15 +274,17 @@ impl View {
         }
         let completed_ms = conclave::now_ms();
         let window_inactive = cx.active_window().is_none();
-        let qualified = evidence.is_some_and(|evidence| {
+        let qualified = evidence.map_or_else(Default::default, |evidence| {
             let notice = self
                 .group_bell
                 .as_ref()
                 .filter(|armed| self.group_bell_current(armed))
                 .map(|armed| &armed.pin);
-            self.group_observed_unread.complete_scan_with_notice(
+            let global = evidence.global.zip(self.group_notice_preference.as_ref());
+            let after = if changed_state { &next } else { &self.data };
+            self.group_observed_unread.complete_scan_with_notices(
                 &self.data,
-                &next,
+                after,
                 &self.credentials,
                 CompletedScan {
                     pin: evidence.pin,
@@ -215,20 +295,27 @@ impl View {
                     window_inactive,
                 },
                 notice,
+                global,
             )
         });
         if changed_state {
             self.data = next;
         }
-        if qualified
+        let one_shot = qualified.one_shot
             && self
                 .group_bell
                 .as_ref()
-                .is_some_and(|armed| self.group_bell_current(armed))
-        {
+                .is_some_and(|armed| self.group_bell_current(armed));
+        if one_shot {
             self.clear_group_bell();
-            emit_group_notice(window_inactive, cx);
         }
+        request_group_notice(
+            &mut self.live_notice_gate,
+            qualified.global,
+            one_shot,
+            window_inactive,
+            cx,
+        );
         Ok(())
     }
 }

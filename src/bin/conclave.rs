@@ -2258,6 +2258,8 @@ struct View {
     live_bell_nonce: Id,
     group_bell: Option<group_notice_ui::GroupBell>,
     group_bell_nonce: Id,
+    group_notice_preference: Option<conclave::group_observed_unread::GroupNoticePreference>,
+    group_notice_toggle_nonce: Id,
     observed_unread: conclave::observed_unread::ObservedUnread,
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
@@ -2988,6 +2990,11 @@ impl View {
             cx.notify();
         })
         .detach();
+        let group_notice_preference =
+            conclave::group_observed_unread::GroupNoticePreference::from_committed(
+                &data,
+                conclave::now_ms(),
+            );
         Self {
             shortcut_focus,
             _shortcut_focus_lost: shortcut_focus_lost,
@@ -3282,6 +3289,8 @@ impl View {
             live_bell_nonce: Id::new_v4(),
             group_bell: None,
             group_bell_nonce: Id::new_v4(),
+            group_notice_preference,
+            group_notice_toggle_nonce: Id::new_v4(),
             observed_unread: Default::default(),
             dot_threads_observed: None,
             dot_goal_observed: None,
@@ -8021,6 +8030,7 @@ impl View {
         self.group_overlap.remove(&member);
         let a = scope.account().clone();
         let after = scope.after().map(str::to_owned);
+        let global_notice = self.capture_group_global_notice(room, generation);
         let unread_scan = conclave::group_observed_unread::ScanPin::capture(
             &self.data,
             &self.credentials,
@@ -8077,7 +8087,7 @@ impl View {
                     let changed_state=changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0||pending.newly_pending>0||pending.promoted>0||pending.retired>0;
                     this.commit_group_observation(
                         next, changed_state,
-                        unread_scan.as_ref().map(|pin|group_notice_ui::GroupPollEvidence::new(pin,&report,&observed_ids,sampled_ms)),
+                        unread_scan.as_ref().map(|pin|group_notice_ui::GroupPollEvidence::new(pin,&report,&observed_ids,sampled_ms).with_global(global_notice.as_ref())),
                         cx,
                     )?;
                     Ok((batch,report))
