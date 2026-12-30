@@ -295,12 +295,12 @@ mod tests {
         rows[32].id = ids[8];
         rows[33].remote_id = rows[9].remote_id.clone();
         let (pickers, states) = compare(&state, &creds, account.id);
-        for index in 0..4 {
-            assert!(pickers.contains(&ids[index]));
-            assert!(!states.contains_key(&ids[index]));
+        for id in ids.iter().take(4) {
+            assert!(pickers.contains(id));
+            assert!(!states.contains_key(id));
         }
-        for index in 4..10 {
-            assert!(!pickers.contains(&ids[index]));
+        for id in ids.iter().take(10).skip(4) {
+            assert!(!pickers.contains(id));
         }
         assert_eq!(states.get(&ids[10]), Some(&OptionSendCardState::Available));
 
