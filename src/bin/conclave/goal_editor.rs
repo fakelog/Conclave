@@ -684,3 +684,242 @@ impl View {
             )
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod challenge_tests {
+    use super::*;
+    use conclave::schedule::Schedule;
+    use gpui_kit::{HeadlessAppContext, test::TestWindowExt as _};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_goal_read_exact_current_challenge_or_stale_no_hold() {
+        for mode in 0..9u8 {
+            std::thread::Builder::new()
+                .name(format!("goal-read-challenge-{mode}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(mode))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(mode: u8) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let make = |name: &str| {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("{name}-profile"));
+            a.remote_room = Some(format!("{name}-room"));
+            a
+        };
+        // Goal's fixed App-Server route does not support a proxy. No real
+        // transport is invoked in this local fixture: the exact GUI callback
+        // consumes a synthetic typed result after the actual local admission.
+        let a = make("goal-challenge-fixture");
+        let b = make("other-fixture");
+        let (aid, bid) = (a.id, b.id);
+        let mut data = Snapshot::default();
+        data.add_account(a.clone()).unwrap();
+        data.add_account(b.clone()).unwrap();
+        let now = conclave::now_ms();
+        let sid = data
+            .add_schedule(Schedule::new(a, "future", "literal", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let other = data
+            .add_schedule(Schedule::new(b, "other", "literal", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let schedules_before = data.schedules.clone();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: if mode == 0 {
+                            size(px(1440.), px(900.))
+                        } else {
+                            size(px(1024.), px(768.))
+                        },
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                // No credential before initial navigation; no scheduler/real
+                // provider operation in this synchronous local fixture.
+                v.reply_test_forbid_dispatch = true;
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                v.inspector = true;
+                assert!(v.open_inspector_pane(aid, DotPane::Goals, w, cx));
+                v.credentials
+                    .set(aid, "synthetic-goal-challenge".into())
+                    .unwrap();
+                let scope = v.goal_scope(aid).unwrap();
+                let pin =
+                    WorkerRoutePin::capture(&v.data, &v.credentials, aid, RouteUse::Management)
+                        .unwrap();
+                let flag = pin.cancellation();
+                let operation = v.begin_goal_operation(scope.clone(), &pin);
+                let worker = GoalReadWorker {
+                    scope,
+                    operation,
+                    view: dot_challenge_hold::ManagementReadViewPin::capture(v),
+                };
+                let replacement = Arc::new(AtomicBool::new(false));
+                let mut covering = None;
+                match mode {
+                    3 => {
+                        covering = Some(w.open_dialog(cx, |d, _, _| d.title("fixture cover")));
+                    }
+                    4 => {
+                        v.busy.insert(aid, replacement.clone());
+                    }
+                    5 => {
+                        v.credentials
+                            .set(aid, "synthetic-rekeyed-goal".into())
+                            .unwrap();
+                    }
+                    6 => {
+                        flag.store(true, Ordering::Release);
+                    }
+                    7 => {
+                        v.navigate_inner_with_mode(
+                            Selection::Account(bid),
+                            false,
+                            NavigationMode::LocalHistory,
+                            w,
+                            cx,
+                        );
+                        assert!(v.selection == Selection::Account(bid));
+                    }
+                    8 => {
+                        let mut newer = v.data.clone();
+                        newer
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.id == bid)
+                            .unwrap()
+                            .name = "newer fixture".into();
+                        v.store.save(&newer).unwrap();
+                    }
+                    _ => {}
+                }
+                v.status = "unchanged fixture status".into();
+                let raw = std::fs::read(&path).unwrap();
+                v.finish_goal_read(
+                    &pin,
+                    worker,
+                    Err(if mode == 2 {
+                        Error::Http(403)
+                    } else {
+                        Error::DotChallenge
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(
+                    v.goal_editor.observation.is_none()
+                        && v.goal_editor.review.is_none()
+                        && v.dot_goal_observed.is_none()
+                );
+                assert!(v.data.messages(aid).is_empty() && v.data.messages(bid).is_empty());
+                assert!(!v.dot_challenge_holds.blocks_automatic(bid));
+                assert_eq!(
+                    v.data.schedules.iter().find(|s| s.id == other),
+                    schedules_before.iter().find(|s| s.id == other)
+                );
+                if mode <= 1 {
+                    assert!(v.dot_challenge_holds.blocks_automatic(aid));
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .unwrap()
+                            .next_at_ms
+                            .is_none()
+                    );
+                    let disk: Snapshot =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(disk.schedules, v.data.schedules);
+                    assert!(v.status.contains("No retry"));
+                } else if mode == 8 {
+                    assert!(
+                        v.dot_challenge_holds.blocks_automatic(aid)
+                            && v.dot_challenge_holds.schedule_pause_pending(aid)
+                    );
+                    assert_eq!(v.data.schedules, schedules_before);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                    assert!(v.status.contains("before closing or restarting Conclave"));
+                } else {
+                    assert!(!v.dot_challenge_holds.blocks_schedule(aid));
+                    assert_eq!(v.data.schedules, schedules_before);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                    if mode == 2 {
+                        assert!(v.status.contains("Goal not observed"));
+                    } else {
+                        assert_eq!(v.status, "unchanged fixture status");
+                    }
+                }
+                if mode == 4 {
+                    assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &replacement));
+                    assert!(!replacement.load(Ordering::Acquire));
+                    assert!(
+                        v.goal_editor
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.id == operation && Arc::ptr_eq(&p.cancel, &flag))
+                    );
+                } else {
+                    assert!(v.busy.is_empty() && v.goal_editor.pending.is_none());
+                }
+                if let Some(handle) = covering {
+                    w.close_dialog_by_id(handle, cx);
+                }
+                v.credentials.remove(aid);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                v.invalidate_goal_editor_registration();
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update(|cx| cx.quit());
+        app.run_until_parked();
+    }
+}
