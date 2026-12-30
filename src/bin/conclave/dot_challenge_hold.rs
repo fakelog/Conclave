@@ -200,7 +200,7 @@ impl AccountChallengeHolds {
     }
 }
 
-use super::{Selection, View, WorkbenchPage};
+use super::{DotPane, Selection, View, WorkbenchPage};
 use gpui_kit::{
     base::{Disableable as _, TestSupportExt as _, TestTextExt as _},
     component::{ActiveTheme as _, Sizable, WindowExt as _, button::Button, h_flex, v_flex},
@@ -211,6 +211,45 @@ use std::sync::atomic::Ordering;
 
 const PENDING_PAUSE_STATUS: &str = "Schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave, or reviewing a future run.";
 const HELD_STATUS: &str = "Dot challenge reported. Automatic observation is paused for this account. Complete verification on the official ChatGPT site if requested. No automatic retry.";
+
+/// Session-only painted management context. It is never a transport
+/// capability; exact account/owner/credential proof is the worker pin.
+pub(super) struct ManagementReadViewPin {
+    selection: Selection,
+    pane: DotPane,
+    page: WorkbenchPage,
+    group_management: bool,
+    navigation: Id,
+    settings: Id,
+}
+impl ManagementReadViewPin {
+    pub(super) fn capture(view: &View) -> Self {
+        Self {
+            selection: view.selection,
+            pane: view.dot_pane,
+            page: view.workbench_page,
+            group_management: view.group_management,
+            navigation: view.profile_switch_route_generation,
+            settings: view.app_settings_scope_generation,
+        }
+    }
+    fn visible(&self, view: &View, account: Id) -> bool {
+        self.selection == Selection::Account(account)
+            && view.selection == self.selection
+            && view.dot_pane == self.pane
+            && view.workbench_page == self.page
+            && view.group_management == self.group_management
+            && view.profile_switch_route_generation == self.navigation
+            && view.app_settings_scope_generation == self.settings
+            && !view.app_settings_open
+            && !view.adding
+            && !view.room_creating
+            && !view.vault_busy
+            && view.command_palette.is_none()
+            && view.workbench_tool.is_none()
+            && view.saved_document.is_none()
+    }
+}
 
 impl View {
     /// Admission accepts only an actual typed challenge from the owning live
@@ -266,6 +305,43 @@ impl View {
                 "Dot challenge reported. File operation unconfirmed; nothing saved or displayed. Automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
             },
         )
+    }
+    /// All explicitly requested account management reads share the original
+    /// pin/lease boundary. A typed first-party challenge is handled before
+    /// retiring that lease and never falls into a normal roster/status update.
+    /// The hold belongs to the account, even if the user navigated away;
+    /// only current painted context may replace the visible status.
+    pub(super) fn handle_management_read_challenge<T>(
+        &mut self,
+        pin: &WorkerRoutePin,
+        view_pin: &ManagementReadViewPin,
+        result: &conclave::Result<T>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Err(error @ Error::DotChallenge) = result else {
+            return false;
+        };
+        let id = pin.account().id;
+        let lease = self.busy.get(&id).cloned();
+        if !pin.owns_lease(lease.as_ref()) {
+            return true;
+        }
+        let visible = view_pin.visible(self, id);
+        let previous_status = self.status.clone();
+        if self.record_dot_challenge(pin, lease.as_ref(), error) {
+            if visible {
+                self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                    "Dot challenge reported. Account read unconfirmed; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                } else {
+                    "Dot challenge reported. Account read unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                };
+            } else {
+                self.status = previous_status;
+            }
+        }
+        let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+        cx.notify();
+        true
     }
     pub(super) fn record_current_schedule_challenge(&mut self, scope: HoldScope) -> bool {
         let account = scope.account.id;

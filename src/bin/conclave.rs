@@ -4423,6 +4423,7 @@ impl View {
         if self.selection == Selection::Account(id) {
             self.invalidate_profile_switch_route();
         }
+        let challenge_view = dot_challenge_hold::ManagementReadViewPin::capture(self);
         self.busy.insert(id, pin.cancellation());
         self.status = "Loading available Dot profiles…".into();
         cx.notify();
@@ -4435,6 +4436,9 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let (pin, res) = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if this.handle_management_read_challenge(&pin, &challenge_view, &res, cx) {
+                    return;
+                }
                 let Some(current) =
                     pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
                 else {
@@ -5221,6 +5225,7 @@ impl View {
             cx.notify();
             return;
         };
+        let challenge_view = dot_challenge_hold::ManagementReadViewPin::capture(self);
         self.busy.insert(id, pin.cancellation());
         self.status = "Counting account-wide ChatGPT global memories…".into();
         cx.notify();
@@ -5239,6 +5244,9 @@ impl View {
         cx.spawn(async move |weak,cx| {
             let (pin,result)=task.await;
             let _=weak.update(cx, |this,cx| {
+                if this.handle_management_read_challenge(&pin, &challenge_view, &result, cx) {
+                    return;
+                }
                 let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
                 if current.is_ok() && this.selection==Selection::Account(id) {
                     this.status=match result {
@@ -5289,6 +5297,7 @@ impl View {
             cx.notify();
             return;
         };
+        let challenge_view = dot_challenge_hold::ManagementReadViewPin::capture(self);
         self.busy.insert(id, pin.cancellation());
         self.dot_library_observed = None;
         self.status = "Reading account-wide pages and files…".into();
@@ -5302,6 +5311,9 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let (pin, result) = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if this.handle_management_read_challenge(&pin, &challenge_view, &result, cx) {
+                    return;
+                }
                 let Some(current) =
                     pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
                 else {
@@ -5341,6 +5353,7 @@ impl View {
             cx.notify();
             return;
         };
+        let challenge_view = dot_challenge_hold::ManagementReadViewPin::capture(self);
         self.busy.insert(id, pin.cancellation());
         self.dot_threads_observed = None;
         self.status = "Reading exact Dot thread roster…".into();
@@ -5354,6 +5367,9 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let (pin, result) = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if this.handle_management_read_challenge(&pin, &challenge_view, &result, cx) {
+                    return;
+                }
                 let Some(current) =
                     pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
                 else {
@@ -5409,6 +5425,7 @@ impl View {
             return;
         };
         let route_generation = self.profile_switch_route_generation;
+        let challenge_view = dot_challenge_hold::ManagementReadViewPin::capture(self);
         self.busy.insert(id, pin.cancellation());
         let quota_pin =
             workspace_quota::QuotaAccountPin::capture(&self.data, &self.credentials, id);
@@ -5439,6 +5456,9 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let (pin, result) = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if this.handle_management_read_challenge(&pin, &challenge_view, &result, cx) {
+                    return;
+                }
                 let Some(current) =
                     pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
                 else {
