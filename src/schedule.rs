@@ -2567,6 +2567,344 @@ mod tests {
         ));
     }
 
+    fn challenge_fixture(
+        repeat: Option<u32>,
+    ) -> (
+        tempfile::TempDir,
+        Store,
+        Snapshot,
+        Credentials,
+        Id,
+        Id,
+        Vec<Id>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("challenge.json"))
+            .lock()
+            .unwrap();
+        let dot = |name: &str, profile: &str, room: &str| {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(profile.into());
+            a.remote_room = Some(room.into());
+            a
+        };
+        let a = dot("Fixture", "profile-a", "room-a");
+        let alias = dot("Other local UUID", "profile-a", "room-alias");
+        let independent = dot("Independent", "profile-b", "room-b");
+        let mut state = Snapshot::default();
+        let mut credentials = Credentials::default();
+        for account in [&a, &alias, &independent] {
+            state.add_account(account.clone()).unwrap();
+            credentials
+                .set(account.id, "synthetic-only-token".into())
+                .unwrap();
+        }
+        let first = state
+            .add_schedule(Schedule::new(a.clone(), "first", "first prompt", 0, 1, repeat).unwrap())
+            .unwrap();
+        let mut same = Vec::new();
+        same.push(
+            state
+                .add_schedule(
+                    Schedule::new(a.clone(), "other interval", "next prompt", 0, 1, Some(20))
+                        .unwrap(),
+                )
+                .unwrap(),
+        );
+        same.push(
+            state
+                .add_schedule(
+                    Schedule::new(a.clone(), "relative once", "once", 0, 2, None).unwrap(),
+                )
+                .unwrap(),
+        );
+        let absolute = AbsoluteOnce::parse("once@2027-01-01T00:00:00Z").unwrap();
+        same.push(
+            state
+                .add_schedule(
+                    Schedule::new_absolute_once(
+                        a.clone(),
+                        "absolute",
+                        "absolute prompt",
+                        0,
+                        absolute,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+        );
+        let stale_target = state
+            .add_schedule(
+                Schedule::new(a.clone(), "old route", "old prompt", 0, 4, Some(10)).unwrap(),
+            )
+            .unwrap();
+        state
+            .schedules
+            .iter_mut()
+            .find(|s| s.id == stale_target)
+            .unwrap()
+            .target
+            .remote_room = Some("old-room".into());
+        same.push(stale_target);
+        let already_paused = state
+            .add_schedule(Schedule::new(a.clone(), "paused", "preserve", 0, 5, Some(5)).unwrap())
+            .unwrap();
+        state.pause_schedule(already_paused).unwrap();
+        for other in [alias, independent] {
+            state
+                .add_schedule(
+                    Schedule::new(other, "unaffected", "other prompt", 0, 1, Some(10)).unwrap(),
+                )
+                .unwrap();
+        }
+        store.save(&state).unwrap();
+        (dir, store, state, credentials, first, a.id, same)
+    }
+
+    #[test]
+    fn current_dot_challenge_retires_exact_claim_unknown_and_pauses_only_local_account() {
+        let (_dir, store, mut state, credentials, sid, aid, same) = challenge_fixture(Some(10));
+        let dispatch = store
+            .claim_due(&mut state, sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        let run = dispatch.run;
+        let prior = state.schedules.clone();
+        let mut leases = BTreeMap::new();
+        let worker = store
+            .admit_schedule_worker(&mut state, &credentials, &mut leases, dispatch, MINUTE)
+            .unwrap()
+            .unwrap();
+        let completion = synthetic_completion(worker, Err(Error::DotChallenge));
+        assert_eq!(
+            store
+                .complete_schedule_worker(
+                    &mut state,
+                    &credentials,
+                    &mut leases,
+                    completion,
+                    MINUTE + 1
+                )
+                .unwrap(),
+            Outcome::Unknown
+        );
+        assert!(leases.is_empty());
+        let completed = state.schedules.iter().find(|s| s.id == sid).unwrap();
+        assert!(completed.next_at_ms.is_none());
+        assert_eq!(completed.history.len(), 1);
+        assert_eq!(completed.history[0].id, run);
+        assert_eq!(completed.history[0].outcome, Outcome::Unknown);
+        assert_eq!(state.messages(aid).len(), 1);
+        assert_eq!(state.messages(aid)[0].id, run);
+        assert_eq!(state.messages(aid)[0].delivery, Delivery::Unknown);
+        assert!(state.messages(aid)[0].remote_id.is_none());
+        for old in prior.iter().filter(|s| s.id != sid) {
+            let current = state.schedules.iter().find(|s| s.id == old.id).unwrap();
+            let mut expected = old.clone();
+            if same.contains(&old.id) {
+                expected.pause();
+            }
+            assert_eq!(current, &expected);
+        }
+        for local in state.schedules.iter().filter(|s| s.target.id == aid) {
+            assert!(!local.due(u64::MAX));
+        }
+        drop(store);
+        let store = Store::new(_dir.path().join("challenge.json"))
+            .lock()
+            .unwrap();
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.schedules, state.schedules);
+        assert_eq!(loaded.messages(aid), state.messages(aid));
+        // Explicitly resuming a recurrence seeks a new future slot, never
+        // the challenged run; untouched unconsumed one-shots remain paused.
+        loaded.resume_schedule(sid, MINUTE + 1).unwrap();
+        let resumed = loaded.schedules.iter().find(|s| s.id == sid).unwrap();
+        assert!(resumed.next_at_ms.unwrap() > MINUTE + 1);
+        assert_eq!(resumed.history[0].id, run);
+        assert_eq!(resumed.history[0].outcome, Outcome::Unknown);
+        let relative = same[1];
+        loaded.rearm_once_schedule(relative, MINUTE + 1, 2).unwrap();
+        let absolute = same[2];
+        loaded.resume_schedule(absolute, MINUTE + 1).unwrap();
+        assert_eq!(
+            loaded
+                .schedules
+                .iter()
+                .find(|s| s.id == absolute)
+                .unwrap()
+                .next_at_ms,
+            prior.iter().find(|s| s.id == absolute).unwrap().next_at_ms
+        );
+    }
+
+    #[test]
+    fn stale_dot_challenge_or_generic_http_never_pauses_other_schedules() {
+        for scenario in 0..6 {
+            let (_dir, store, mut state, mut credentials, sid, aid, same) =
+                challenge_fixture(Some(10));
+            let dispatch = store
+                .claim_due(&mut state, sid, MINUTE, false, true)
+                .unwrap()
+                .unwrap();
+            let mut leases = BTreeMap::new();
+            let worker = store
+                .admit_schedule_worker(&mut state, &credentials, &mut leases, dispatch, MINUTE)
+                .unwrap()
+                .unwrap();
+            let other = state
+                .schedules
+                .iter()
+                .filter(|s| same.contains(&s.id))
+                .cloned()
+                .collect::<Vec<_>>();
+            let replacement = Arc::new(AtomicBool::new(false));
+            match scenario {
+                0 => {
+                    credentials.set(aid, "rotated".into()).unwrap();
+                    credentials.set(aid, "synthetic-only-token".into()).unwrap();
+                }
+                1 => {
+                    state.account_mut(aid).unwrap().remote_room = Some("changed-room".into());
+                    store.save(&state).unwrap();
+                }
+                2 => {
+                    leases.insert(aid, replacement.clone());
+                }
+                3 => {
+                    leases.remove(&aid);
+                }
+                4 => worker
+                    .pin
+                    .cancellation()
+                    .store(true, std::sync::atomic::Ordering::Release),
+                _ => {}
+            }
+            let result = if scenario == 5 {
+                Err(Error::Http(403))
+            } else {
+                Err(Error::DotChallenge)
+            };
+            let outcome = store
+                .complete_schedule_worker(
+                    &mut state,
+                    &credentials,
+                    &mut leases,
+                    synthetic_completion(worker, result),
+                    MINUTE + 1,
+                )
+                .unwrap();
+            let current = state.schedules.iter().find(|s| s.id == sid).unwrap();
+            if scenario == 5 {
+                assert_eq!(outcome, Outcome::Failed);
+                assert!(current.next_at_ms.is_some());
+            } else {
+                assert_eq!(outcome, Outcome::Unknown);
+                assert!(current.next_at_ms.is_none());
+            }
+            for old in &other {
+                assert_eq!(
+                    state.schedules.iter().find(|s| s.id == old.id).unwrap(),
+                    old
+                );
+            }
+            if scenario == 2 {
+                assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &replacement));
+            } else {
+                assert!(leases.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn challenge_completion_cannot_cascade_from_stale_disk_prior() {
+        let (_dir, store, mut stale, credentials, sid, aid, _same) = challenge_fixture(Some(10));
+        let dispatch = store
+            .claim_due(&mut stale, sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        let mut leases = BTreeMap::new();
+        let worker = store
+            .admit_schedule_worker(&mut stale, &credentials, &mut leases, dispatch, MINUTE)
+            .unwrap()
+            .unwrap();
+        let own = worker.pin.cancellation();
+        let mut newer = stale.clone();
+        let other = newer.accounts.iter_mut().find(|a| a.id != aid).unwrap();
+        other.name = "newer local change".into();
+        store.save(&newer).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        let previous = serde_json::to_vec(&stale).unwrap();
+        let completion = synthetic_completion(worker, Err(Error::DotChallenge));
+        assert!(
+            store
+                .complete_schedule_worker(
+                    &mut stale,
+                    &credentials,
+                    &mut leases,
+                    completion,
+                    MINUTE + 1
+                )
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(&stale).unwrap(), previous);
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &own));
+        assert_eq!(newer.messages(aid)[0].delivery, Delivery::Sending);
+        assert!(
+            newer
+                .schedules
+                .iter()
+                .find(|s| s.id == sid)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn synchronous_cli_exact_challenge_consumes_once_and_rechecks_frozen_due_rows() {
+        let (_dir, store, mut state, _credentials, sid, aid, same) = challenge_fixture(None);
+        let frozen = state
+            .schedules
+            .iter()
+            .filter(|s| s.target.id == aid && s.due(MINUTE))
+            .map(|s| s.id)
+            .collect::<Vec<_>>();
+        assert!(frozen.contains(&sid));
+        assert!(frozen.contains(&same[0]));
+        let dispatch = store
+            .claim_due(&mut state, sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        let run = dispatch.run;
+        assert_eq!(
+            store
+                .complete_cli_schedule_dispatch(
+                    &mut state,
+                    dispatch,
+                    Err(Error::DotChallenge),
+                    MINUTE + 1
+                )
+                .unwrap(),
+            Outcome::Unknown
+        );
+        assert!(frozen.iter().all(|id| {
+            !state
+                .schedules
+                .iter()
+                .find(|s| s.id == *id)
+                .unwrap()
+                .due(MINUTE + 1)
+        }));
+        assert_eq!(state.messages(aid)[0].id, run);
+        assert_eq!(state.messages(aid)[0].delivery, Delivery::Unknown);
+        assert!(state.rearm_once_schedule(sid, MINUTE + 2, 3).is_err());
+        assert!(state.resume_schedule(sid, MINUTE + 2).is_err());
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.schedules, state.schedules);
+    }
+
     #[test]
     fn schedule_worker_exact_current_callback_preserves_future_slot() {
         let (_dir, store, mut s, credentials, sid, aid) = worker_fixture();
