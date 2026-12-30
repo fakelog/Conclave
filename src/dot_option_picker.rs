@@ -557,3 +557,336 @@ mod tests {
         assert!(crate::model::validate_messages(&[message], &Default::default()).is_err());
     }
 }
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::{Account, Delivery, Id, Provider, Role, Snapshot};
+    use serde_json::json;
+
+    // Exact pre-batch singleton retained as an independent differential oracle.
+    fn original_picker(
+        state: &crate::Snapshot,
+        account: crate::Id,
+        row: crate::Id,
+    ) -> Option<&PassiveOptionPicker> {
+        let active = state
+            .active_account(account, crate::active_route::RouteUse::Direct)
+            .ok()?;
+        let owner = active.account();
+        if owner.provider != crate::Provider::Dot
+            || owner
+                .remote_profile
+                .as_deref()
+                .is_none_or(|p| !crate::dot::valid_id(p))
+        {
+            return None;
+        }
+        let room = owner
+            .remote_room
+            .as_deref()
+            .filter(|room| crate::dot::valid_id(room))?;
+        let conversation = state.conversations.get(&account)?;
+        if conversation.account != account {
+            return None;
+        }
+        let all = &conversation.messages;
+        let mut exact = all.iter().filter(|message| message.id == row);
+        let message = exact.next()?;
+        if exact.next().is_some()
+            || message.role != crate::Role::Assistant
+            || message.member.is_some()
+            || message.delivery != crate::Delivery::Accepted
+        {
+            return None;
+        }
+        let metadata = message.dot_observation.as_ref()?;
+        let picker = metadata.option_picker.as_ref()?;
+        if metadata.option_picker_only
+            || matches!(picker, PassiveOptionPicker::Cleared)
+            || metadata.validate().is_err()
+        {
+            return None;
+        }
+        let remote = message
+            .remote_id
+            .as_deref()
+            .filter(|r| crate::dot::valid_id(r))?;
+        if all
+            .iter()
+            .filter(|m| m.remote_id.as_deref() == Some(remote))
+            .count()
+            != 1
+            || state.dot_message_deleted_at(account, remote).is_some()
+        {
+            return None;
+        }
+        crate::dot_observation::verified_created_at_ns(message, room)?;
+        Some(picker)
+    }
+
+    fn fixture(count: usize, cards: usize) -> (Snapshot, Id) {
+        let mut account =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        account.dot_account_id = Some("fixture-workspace".into());
+        let proof = crate::dot_room_proof::live_fixture(&account);
+        let rows = (0..count)
+            .map(|i| {
+                let mut wire = json!({
+                    "id":format!("picker-{i}"),
+                    "room_id":"fixture-room",
+                    "account_user_id":"fixture-dot-member",
+                    "created_at":"2026-01-01T00:00:00.000000001Z",
+                    "content":{"text":"Exact fixture question"}
+                });
+                if i < cards {
+                    wire["message_metadata"] =
+                        json!({"option_picker":{"options":["Alpha","Beta"],"selected":1}});
+                }
+                crate::dot::verified_live_message(&proof, &wire).unwrap()
+            })
+            .collect();
+        let mut state = Snapshot::default();
+        let id = account.id;
+        state.add_account(account).unwrap();
+        state.conversations.insert(
+            id,
+            crate::Conversation {
+                account: id,
+                messages: rows,
+            },
+        );
+        (state, id)
+    }
+
+    fn mark_deleted(state: &mut Snapshot, account: &Account, remote: &str) {
+        let row = crate::dot_tombstone::RemoteTombstone::from_wire(
+            account,
+            &json!({
+                "id":remote,
+                "room_id":account.remote_room,
+                "deleted_at":"2026-01-01T00:00:01Z"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        state.dot_tombstones.insert(account, row).unwrap();
+    }
+
+    fn baseline(state: &Snapshot, id: Id) -> BTreeSet<Id> {
+        state
+            .messages(id)
+            .iter()
+            .filter(|m| {
+                m.dot_observation
+                    .as_ref()
+                    .is_some_and(|o| o.option_picker.is_some())
+            })
+            .filter_map(|m| original_picker(state, id, m.id).map(|_| m.id))
+            .collect()
+    }
+
+    fn check(state: &Snapshot, id: Id) -> BTreeSet<Id> {
+        let expected = baseline(state, id);
+        let actual = current_direct_picker_ids(state, id);
+        assert_eq!(actual, expected);
+        if let Some(conversation) = state.conversations.get(&id) {
+            for row in &conversation.messages {
+                assert_eq!(
+                    current_direct_picker(state, id, row.id),
+                    original_picker(state, id, row.id)
+                );
+                assert_eq!(
+                    actual.contains(&row.id),
+                    original_picker(state, id, row.id).is_some()
+                );
+            }
+        }
+        assert!(!actual.contains(&Id::new_v4()));
+        actual
+    }
+
+    #[test]
+    fn batch_sparse_dense_exact_and_unmodified() {
+        for (rows, cards) in [
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (128, 0),
+            (128, 1),
+            (128, 2),
+            (128, 16),
+            (128, 128),
+        ] {
+            let (state, id) = fixture(rows, cards);
+            let before = serde_json::to_vec(&state).unwrap();
+            assert_eq!(check(&state, id).len(), cards);
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn batch_matching_duplicates_even_if_ineligible_and_unrelated_malformed() {
+        let (mut state, id) = fixture(8, 5);
+        let rows = &mut state.conversations.get_mut(&id).unwrap().messages;
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        // A duplicate local UUID with no picker suppresses the first card.
+        rows[5].id = ids[0];
+        // A matching remote identity on an ineligible, malformed user row
+        // suppresses the second even though its verified date will not match.
+        rows[6].role = Role::User;
+        rows[6].remote_id = rows[1].remote_id.clone();
+        rows[7].remote_id = Some("invalid/remote".into());
+        let mut unrelated = rows[7].clone();
+        unrelated.role = Role::System;
+        rows.push(unrelated);
+        // Existing singleton accepts a unique nil local ID; do not silently
+        // tighten display eligibility in a performance-only refactor.
+        rows[4].id = Id::nil();
+        assert_eq!(
+            check(&state, id),
+            BTreeSet::from([ids[2], ids[3], Id::nil()])
+        );
+        // Sparse path must also inspect all non-candidate duplicate rows.
+        let (mut sparse, id) = fixture(3, 1);
+        let rows = &mut sparse.conversations.get_mut(&id).unwrap().messages;
+        rows[1].id = rows[0].id;
+        assert!(check(&sparse, id).is_empty());
+    }
+
+    #[test]
+    fn batch_exact_tombstone_scope_and_owner_route() {
+        let (mut state, id) = fixture(8, 5);
+        let account = state.account(id).unwrap().clone();
+        let ids: Vec<_> = state.messages(id).iter().map(|r| r.id).collect();
+        mark_deleted(&mut state, &account, "picker-0");
+        let mut foreign = account.clone();
+        foreign.remote_profile = Some("other-profile".into());
+        mark_deleted(&mut state, &foreign, "picker-1");
+        foreign.remote_profile = account.remote_profile.clone();
+        foreign.dot_account_id = Some("other-workspace".into());
+        mark_deleted(&mut state, &foreign, "picker-2");
+        foreign.dot_account_id = account.dot_account_id.clone();
+        foreign.remote_room = Some("other-room".into());
+        mark_deleted(&mut state, &foreign, "picker-3");
+        assert_eq!(
+            check(&state, id),
+            BTreeSet::from([ids[1], ids[2], ids[3], ids[4]])
+        );
+        // A retained ineligible duplicate still vetoes a matching card.
+        let rows = &mut state.conversations.get_mut(&id).unwrap().messages;
+        rows[5].id = ids[1];
+        rows[5].remote_id = Some("picker-0".into());
+        assert_eq!(check(&state, id), BTreeSet::from([ids[2], ids[3], ids[4]]));
+
+        let mut changed = state.clone();
+        changed.conversations.get_mut(&id).unwrap().account = Id::new_v4();
+        assert!(check(&changed, id).is_empty());
+        let mut changed = state.clone();
+        changed.account_mut(id).unwrap().remote_room = Some("other-room".into());
+        assert!(check(&changed, id).is_empty());
+        let mut changed = state.clone();
+        changed.account_mut(id).unwrap().remote_profile = None;
+        assert!(check(&changed, id).is_empty());
+        let mut changed = state.clone();
+        changed.accounts.push(account.clone());
+        assert!(check(&changed, id).is_empty());
+        let mut changed = state.clone();
+        changed.account_lifecycle.push(
+            serde_json::from_value(json!({
+                "account":id,"revision":Id::new_v4(),"state":"archived"
+            }))
+            .unwrap(),
+        );
+        assert!(check(&changed, id).is_empty());
+        let mut grouped = state.clone();
+        grouped
+            .rooms
+            .push(crate::Room::new("Group", vec![id], crate::RoomMode::Manual).unwrap());
+        assert!(check(&grouped, id).is_empty());
+    }
+
+    #[test]
+    fn batch_mixed_proven_and_malformed_rows() {
+        let (mut state, id) = fixture(128, 128);
+        let rows = &mut state.conversations.get_mut(&id).unwrap().messages;
+        let mut valid = BTreeSet::new();
+        for (i, row) in rows.iter_mut().enumerate() {
+            let metadata = row.dot_observation.as_mut().unwrap();
+            match i % 13 {
+                0 => {
+                    metadata.option_picker = Some(PassiveOptionPicker::Unsupported);
+                    valid.insert(row.id);
+                }
+                1 => metadata.option_picker = Some(PassiveOptionPicker::Cleared),
+                2 => metadata.option_picker_only = true,
+                3 => metadata.verified_created_at = None,
+                4 => row.created_at_ms += 1,
+                5 => row.role = Role::User,
+                6 => row.member = Some(Id::new_v4()),
+                7 => row.delivery = Delivery::Unknown,
+                8 => {
+                    metadata.option_picker = Some(PassiveOptionPicker::Observed {
+                        labels: vec!["Alpha".into()],
+                        selection: ObservedSelection::Answered { index: 7 },
+                    })
+                }
+                9 => row.remote_id = Some("foreign-row".into()),
+                10 => metadata.updated_at_ns = Some(0),
+                11 => {
+                    metadata.option_picker = None;
+                }
+                _ => {
+                    valid.insert(row.id);
+                }
+            }
+        }
+        assert_eq!(check(&state, id), valid);
+    }
+
+    #[test]
+    #[ignore = "paired debug timings on synthetic bounded history; not a release benchmark"]
+    fn benchmark_picker_projection() {
+        use std::{hint::black_box, time::Instant};
+        for tombstones in [0, 4096] {
+            for cards in [0, 1, 2, 16, 256, 10_000] {
+                let (mut state, id) = fixture(10_000, cards);
+                let account = state.account(id).unwrap().clone();
+                for n in 0..tombstones {
+                    mark_deleted(&mut state, &account, &format!("unrelated-deleted-{n}"));
+                }
+                let expected = baseline(&state, id);
+                assert_eq!(expected.len(), cards);
+                assert_eq!(current_direct_picker_ids(&state, id), expected);
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                for sample in 0..3 {
+                    let mut measure = |batch: bool| {
+                        let start = Instant::now();
+                        let output = if batch {
+                            current_direct_picker_ids(black_box(&state), id)
+                        } else {
+                            baseline(black_box(&state), id)
+                        };
+                        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                        assert_eq!(output, expected);
+                        if batch {
+                            new.push(elapsed);
+                        } else {
+                            old.push(elapsed);
+                        }
+                    };
+                    measure(sample % 2 == 1);
+                    measure(sample % 2 == 0);
+                }
+                old.sort_by(f64::total_cmp);
+                new.sort_by(f64::total_cmp);
+                eprintln!(
+                    "cards={cards}, tombstones={tombstones}, original ms={old:?}, batch ms={new:?}"
+                );
+            }
+        }
+    }
+}
