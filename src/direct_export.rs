@@ -560,6 +560,360 @@ mod tests {
     }
 
     #[test]
+    fn selected_json_schema_exact_subset_and_immutable_timestamp() {
+        use serde_json::Value;
+        let (mut state, account, ids) = fixture();
+        let timestamp = 1_700_000_000_001;
+        row_mut(&mut state, account.id, ids[1]).created_at_ms = 1_700_000_000_123;
+        row_mut(&mut state, account.id, ids[3]).created_at_ms = 0;
+        let selected = choose(&[ids[1], ids[3]]);
+        let before = serde_json::to_vec(&state).unwrap();
+        let review = SelectedExportReview::prepare_at(
+            &state,
+            account.id,
+            selected.clone(),
+            Format::Json,
+            timestamp,
+        )
+        .unwrap();
+        assert_eq!(review.summary().format(), Format::Json);
+        assert_eq!(review.summary().selection(), &selected);
+        assert_eq!(review.summary().message_ids(), &[ids[1], ids[3]]);
+        assert_eq!(review.summary().bytes(), review.body().len());
+        assert_eq!(
+            review.summary().body_sha256(),
+            hex(ring::digest::digest(&SHA256, review.body().as_bytes()).as_ref())
+        );
+        let document: Value = serde_json::from_str(review.body()).unwrap();
+        assert_eq!(document["schemaVersion"], 2);
+        assert_eq!(document["kind"], "bot");
+        assert_eq!(document["title"], "Fixture <local> (Dot)");
+        assert_eq!(document["exportedAt"], "2023-11-14T22:13:20.001Z");
+        assert_eq!(
+            document["platform"],
+            serde_json::json!({"id":"dot","name":"Dot"})
+        );
+        assert_eq!(
+            document["participants"],
+            serde_json::json!([
+                {"name":"Me","role":"user"},
+                {"name":"Fixture <local>","role":"bot","platform":"Dot"}
+            ])
+        );
+        let rows = document["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            serde_json::json!({
+                "sender":"Fixture <local>",
+                "role":"assistant",
+                "timestamp":"2023-11-14T22:13:20.123Z",
+                "text":state.messages(account.id)[1].text,
+                "delivery":"accepted",
+                "attachments":[{"kind":"file","name":"<selected metadata>.txt","mimeType":"text/plain"}]
+            })
+        );
+        assert_eq!(
+            rows[1],
+            serde_json::json!({
+                "sender":"Fixture <local>", "role":"assistant", "text":"Last selected row", "delivery":"accepted"
+            })
+        );
+        for hidden in [
+            "PRIVATE preceding prompt",
+            "Explicit range interior",
+            "Unresolved assistant",
+            "Later adjacent answer",
+            "OTHER private account body",
+            "Other private account",
+            "fixture-attachment",
+            "file_fixture-selected",
+            "fixture-profile",
+            "fixture-room",
+            "fixture-row-",
+            "remote_id",
+            "remote_profile",
+            "remote_room",
+            "base_url",
+            "sha256",
+        ] {
+            assert!(!review.body().contains(hidden), "{hidden}");
+        }
+        for id in std::iter::once(account.id).chain(ids.iter().copied()) {
+            assert!(!review.body().contains(&id.to_string()));
+        }
+        assert!(review.body().ends_with('\n'));
+        #[cfg(target_os = "linux")]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let whole = crate::export_json::JsonExportReview::prepare_at(
+                &state,
+                TranscriptTarget::DirectAccount(account.id),
+                &temp.path().join("whole.json"),
+                timestamp,
+            )
+            .unwrap();
+            let mut equivalent: Value = serde_json::from_str(whole.json()).unwrap();
+            let all = equivalent["messages"].as_array().unwrap();
+            equivalent["messages"] = Value::Array(vec![all[1].clone(), all[3].clone()]);
+            assert_eq!(document, equivalent);
+            assert!(!temp.path().join("whole.json").exists());
+        }
+        assert!(review.matches_current(&state));
+        assert_eq!(
+            review
+                .verify(&state, review.summary().approval_sha256())
+                .unwrap(),
+            review.body()
+        );
+        assert!(review.verify(&state, "wrong").is_err());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+
+        // A fresh review may have a new exportedAt. The already reviewed
+        // body can still be verified using its exact frozen timestamp.
+        let renewed = SelectedExportReview::prepare_at(
+            &state,
+            account.id,
+            selected,
+            Format::Json,
+            timestamp + 1,
+        )
+        .unwrap();
+        assert_ne!(renewed.body(), review.body());
+        assert_ne!(
+            renewed.summary().approval_sha256(),
+            review.summary().approval_sha256()
+        );
+        assert!(review.matches_current(&state));
+        let live =
+            SelectedExportReview::prepare(&state, account.id, choose(&[ids[1]]), Format::Json)
+                .unwrap();
+        assert!(live.matches_current(&state));
+    }
+
+    #[test]
+    fn selected_json_range_and_stale_hidden_revision_fail_closed() {
+        let (mut state, account, ids) = fixture();
+        let timestamp = 1_700_000_000_001;
+        let range = Selection::Range {
+            first: ids[1],
+            last: ids[3],
+        };
+        let source = SelectedExportReview::prepare_at(
+            &state,
+            account.id,
+            range.clone(),
+            Format::Json,
+            timestamp,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(source.body()).unwrap();
+        let rows = parsed["messages"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["text"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            state.messages(account.id)[1..=3]
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(source.summary().message_ids(), &ids[1..=3]);
+        let missing = Id::new_v4();
+        for bad in [
+            choose(&[]),
+            choose(&[ids[1], ids[1]]),
+            choose(&[ids[3], ids[1]]),
+            choose(&[missing]),
+            choose(&[ids[4]]),
+            Selection::Range {
+                first: ids[3],
+                last: ids[5],
+            },
+            Selection::Range {
+                first: ids[3],
+                last: ids[1],
+            },
+            Selection::Range {
+                first: ids[1],
+                last: missing,
+            },
+        ] {
+            assert!(
+                SelectedExportReview::prepare_at(&state, account.id, bad, Format::Json, timestamp)
+                    .is_err()
+            );
+        }
+        let mut changed = state.clone();
+        // This private ID change does not alter the JSON body, but the
+        // approval's exact row revision must still become invalid.
+        row_mut(&mut changed, account.id, ids[1]).remote_id = Some("different-private-id".into());
+        let renewed = SelectedExportReview::prepare_at(
+            &changed,
+            account.id,
+            range.clone(),
+            Format::Json,
+            timestamp,
+        )
+        .unwrap();
+        assert_eq!(renewed.body(), source.body());
+        assert_ne!(
+            renewed.summary().approval_sha256(),
+            source.summary().approval_sha256()
+        );
+        assert!(!source.matches_current(&changed));
+        let mut changed = state.clone();
+        changed.account_mut(account.id).unwrap().remote_room = Some("changed-route".into());
+        assert!(!source.matches_current(&changed));
+        let mut changed = state.clone();
+        changed
+            .create_owned_room("Group owner", vec![account.id], crate::RoomMode::Manual)
+            .unwrap();
+        assert!(!source.matches_current(&changed));
+        let mut changed = state.clone();
+        let deletion = RemoteTombstone::from_wire(
+            &account,
+            &serde_json::json!({
+                "id":"fixture-row-1","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        changed.dot_tombstones.insert(&account, deletion).unwrap();
+        assert!(!source.matches_current(&changed));
+        assert!(
+            SelectedExportReview::prepare_at(&changed, account.id, range, Format::Json, timestamp)
+                .is_err()
+        );
+
+        state
+            .append(
+                account.id,
+                Message::new(
+                    Role::Assistant,
+                    "Outside range".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(source.matches_current(&state));
+        state
+            .conversations
+            .get_mut(&account.id)
+            .unwrap()
+            .messages
+            .insert(
+                3,
+                Message::new(
+                    Role::Assistant,
+                    "Inside range".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            );
+        assert!(!source.matches_current(&state));
+    }
+
+    #[test]
+    fn selected_json_bounded_writer_counts_json_escaping() {
+        let (mut state, account, _) = fixture();
+        let escaped = "\u{1}".repeat(crate::MAX_TEXT);
+        // 14 * 256KiB raw is under the cap, but each ASCII control byte
+        // becomes a six-byte JSON escape, so serialization must fail closed.
+        let mut ids = Vec::new();
+        for _ in 0..14 {
+            let row =
+                Message::new(Role::Assistant, escaped.clone(), None, Delivery::Accepted).unwrap();
+            ids.push(state.append(account.id, row).unwrap());
+        }
+        assert!(ids.len() * escaped.len() < crate::export_json::MAX_JSON_BYTES);
+        assert!(ids.len() * escaped.len() * 6 > crate::export_json::MAX_JSON_BYTES);
+        assert!(matches!(
+            SelectedExportReview::prepare(&state, account.id, choose(&ids), Format::Json),
+            Err(Error::Limit)
+        ));
+        let single =
+            SelectedExportReview::prepare(&state, account.id, choose(&ids[..1]), Format::Json)
+                .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(single.body()).unwrap();
+        assert_eq!(
+            parsed["messages"][0]["text"].as_str(),
+            Some(escaped.as_str())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_json_exact_review_timestamp_destination_and_no_writes_on_stale() {
+        let (state, account, ids) = fixture();
+        let timestamp = 1_700_000_000_001;
+        let selection = choose(&[ids[1]]);
+        let source = SelectedExportReview::prepare_at(
+            &state,
+            account.id,
+            selection.clone(),
+            Format::Json,
+            timestamp,
+        )
+        .unwrap();
+        let later = SelectedExportReview::prepare_at(
+            &state,
+            account.id,
+            selection.clone(),
+            Format::Json,
+            timestamp + 99,
+        )
+        .unwrap();
+        let markdown = SelectedExportReview::prepare_at(
+            &state,
+            account.id,
+            selection,
+            Format::Markdown,
+            timestamp,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("точный.json");
+        for bad in [
+            dir.path().join("wrong.md"),
+            dir.path().join("bad.JSON"),
+            PathBuf::from(format!("{}/./alias.json", dir.path().display())),
+            PathBuf::from("relative.json"),
+        ] {
+            assert!(
+                DestinationReview::prepare(
+                    &state,
+                    &source,
+                    source.summary().approval_sha256(),
+                    &bad
+                )
+                .is_err()
+            );
+        }
+        let review = reviewed_destination(&state, &source, &path);
+        assert!(!path.exists());
+        assert!(confirm_destination(review, &state, &later, &path).is_err());
+        let review = reviewed_destination(&state, &source, &path);
+        assert!(confirm_destination(review, &state, &markdown, &path).is_err());
+        let mut changed = state.clone();
+        row_mut(&mut changed, account.id, ids[1]).created_at_ms += 1;
+        let review = reviewed_destination(&state, &source, &path);
+        assert!(confirm_destination(review, &changed, &source, &path).is_err());
+        assert!(!path.exists());
+        let review = reviewed_destination(&state, &source, &path);
+        let summary = confirm_destination(review, &state, &source, &path).unwrap();
+        assert_eq!(summary.source(), source.summary());
+        assert_eq!(std::fs::read(&path).unwrap(), source.body().as_bytes());
+        assert!(
+            DestinationReview::prepare(&state, &source, source.summary().approval_sha256(), &path)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn exact_order_and_inclusive_range_no_silent_gaps() {
         let (mut state, account, ids) = fixture();
         assert_eq!(
@@ -797,7 +1151,11 @@ mod tests {
         use std::{fs, os::unix::fs::PermissionsExt};
         let (state, account, ids) = fixture();
         let dir = tempfile::tempdir().unwrap();
-        for (format, ext) in [(Format::Html, "html"), (Format::Markdown, "md")] {
+        for (format, ext) in [
+            (Format::Html, "html"),
+            (Format::Markdown, "md"),
+            (Format::Json, "json"),
+        ] {
             let source = SelectedExportReview::prepare(
                 &state,
                 account.id,

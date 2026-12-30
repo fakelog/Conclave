@@ -81,6 +81,113 @@ fn fixture() -> (Snapshot, conclave::Id, conclave::Id, conclave::Id) {
     (state, direct, member, group)
 }
 #[test]
+fn whole_v2_direct_and_group_literal_bytes_remain_exact() {
+    let (mut state, direct, _, group) = fixture();
+    state
+        .rooms
+        .iter_mut()
+        .find(|room| room.id == group)
+        .unwrap()
+        .messages[0]
+        .created_at_ms = 1_700_000_000_123;
+    let dir = tempfile::tempdir().unwrap();
+    let timestamp = 1_700_000_000_001;
+    let direct_json = JsonExportReview::prepare_at(
+        &state,
+        TranscriptTarget::DirectAccount(direct),
+        &dir.path().join("direct.json"),
+        timestamp,
+    )
+    .unwrap();
+    assert_eq!(
+        direct_json.json(),
+        r#"{
+  "schemaVersion": 2,
+  "kind": "bot",
+  "title": "Direct bot (Dot)",
+  "exportedAt": "2023-11-14T22:13:20.001Z",
+  "platform": {
+    "id": "dot",
+    "name": "Dot"
+  },
+  "participants": [
+    {
+      "name": "Me",
+      "role": "user"
+    },
+    {
+      "name": "Direct bot",
+      "role": "bot",
+      "platform": "Dot"
+    }
+  ],
+  "messages": [
+    {
+      "sender": "Me",
+      "role": "user",
+      "timestamp": "2023-11-14T22:13:20.123Z",
+      "text": "Visible JSON text: https://example.invalid ordinary text\nUnicode: Привет",
+      "delivery": "unknown"
+    },
+    {
+      "sender": "Direct bot",
+      "role": "assistant",
+      "text": "[FINAL] Visible final answer",
+      "delivery": "accepted",
+      "attachments": [
+        {
+          "kind": "file",
+          "name": "report.pdf",
+          "mimeType": "application/pdf"
+        }
+      ],
+      "final": true
+    }
+  ]
+}
+"#
+    );
+    let group_json = JsonExportReview::prepare_at(
+        &state,
+        TranscriptTarget::Group(group),
+        &dir.path().join("group.json"),
+        timestamp,
+    )
+    .unwrap();
+    assert_eq!(
+        group_json.json(),
+        r#"{
+  "schemaVersion": 2,
+  "kind": "room",
+  "title": "Group fixture",
+  "exportedAt": "2023-11-14T22:13:20.001Z",
+  "participants": [
+    {
+      "name": "Me",
+      "role": "user"
+    },
+    {
+      "name": "Group bot",
+      "role": "bot",
+      "platform": "Dot"
+    }
+  ],
+  "messages": [
+    {
+      "sender": "Group bot",
+      "role": "assistant",
+      "timestamp": "2023-11-14T22:13:20.123Z",
+      "text": "GROUP visible text",
+      "delivery": "accepted"
+    }
+  ]
+}
+"#
+    );
+    assert!(!dir.path().join("direct.json").exists() && !dir.path().join("group.json").exists());
+}
+
+#[test]
 fn exact_v2_document_and_private_exclusive_output() {
     let (state, direct, member, group) = fixture();
     let dir = tempfile::tempdir().unwrap();
