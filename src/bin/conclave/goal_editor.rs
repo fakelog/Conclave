@@ -54,6 +54,11 @@ struct GoalReadWorker {
     view: dot_challenge_hold::ManagementReadViewPin,
 }
 
+struct GoalApplyWorker {
+    review: GoalReviewUiPin,
+    operation: Id,
+}
+
 struct GoalOperation {
     scope: GoalScope,
     id: Id,
@@ -499,9 +504,10 @@ impl View {
         let Some((_, change)) = self.dot_goal_change.take() else {
             return;
         };
-        let desired = expected.desired.clone();
-        let before = expected.preview.observed.prior.clone();
-        let operation = self.begin_goal_operation(scope.clone(), &pin);
+        let worker = GoalApplyWorker {
+            review: expected.clone(),
+            operation: self.begin_goal_operation(scope, &pin),
+        };
         self.dot_goal_draft
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.goal_editor_form_changed(cx);
@@ -512,7 +518,10 @@ impl View {
         #[cfg(test)]
         {
             self.goal_editor_fixture_attempts += 1;
-            self.goal_editor_fixture_last = Some((before.clone(), desired.clone()));
+            self.goal_editor_fixture_last = Some((
+                worker.review.preview.observed.prior.clone(),
+                worker.review.desired.clone(),
+            ));
         }
         let task = cx.background_executor().spawn(async move {
             #[cfg(test)]
@@ -530,24 +539,80 @@ impl View {
             });
             (pin, result)
         });
-        cx.spawn_in(w,async move|weak,cx|{
-            let (pin,result)=task.await;
-            let _=weak.update_in(cx,|this,w,cx|{
-                if !this.retire_goal_operation(&pin,&scope,operation,w,cx){return;}
-                this.status=match result{
-                    Ok(observed) if observed.profile==before.profile&&observed.room==before.room
-                        && observed.thread==before.thread&&observed.goal==desired=>{
-                        match this.goal_install_observation(scope,observed){
-                            Ok(())=>"Goal change confirmed by exact read-back".into(),
-                            Err(e)=>format!("Goal read-back not adopted: {e}. Read again; no retry."),
-                        }
-                    }
-                    Ok(_)=>"Goal change not confirmed by exact read-back. Read again; no retry.".into(),
-                    Err(e)=>format!("Goal change not confirmed: {e}. Read goal before another change; no automatic retry."),
-                };
-                cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let (pin, result) = task.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                this.finish_goal_apply(&pin, worker, result, w, cx);
             });
-        }).detach();
+        })
+        .detach();
+    }
+
+    fn finish_goal_apply(
+        &mut self,
+        pin: &WorkerRoutePin,
+        worker: GoalApplyWorker,
+        result: conclave::Result<GoalObservation>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = &worker.review.preview.observed.scope;
+        let id = scope.account.id;
+        if let Err(error @ Error::DotChallenge) = &result {
+            let lease = self.busy.get(&id).cloned();
+            if !pin.owns_lease(lease.as_ref()) {
+                return;
+            }
+            let same_operation = self.goal_editor.pending.as_ref().is_some_and(|pending| {
+                pending.id == worker.operation
+                    && pending.scope == *scope
+                    && pin.owns_lease(Some(&pending.cancel))
+            });
+            let current = same_operation
+                && self.goal_editor.operation == worker.operation
+                && self.goal_scope(id).as_ref() == Some(scope)
+                && !w.has_active_dialog(cx)
+                && !w.has_active_sheet(cx)
+                && !w.has_active_prompt();
+            if current && self.record_dot_challenge(pin, lease.as_ref(), error) {
+                // The write may already have happened before read-back
+                // challenged. Never claim the old or desired goal is current.
+                self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                    "Dot challenge reported. Goal change unconfirmed; read goal before another manual change. Schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                } else {
+                    "Dot challenge reported. Goal change unconfirmed; read goal before another manual change. Automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                };
+            }
+            let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+            if same_operation {
+                self.goal_editor.pending = None;
+            }
+            cx.notify();
+            return;
+        }
+        if !self.retire_goal_operation(pin, scope, worker.operation, w, cx) {
+            return;
+        }
+        let before = &worker.review.preview.observed.prior;
+        let desired = worker.review.desired;
+        self.status = match result {
+            Ok(observed)
+                if observed.profile == before.profile
+                    && observed.room == before.room
+                    && observed.thread == before.thread
+                    && observed.goal == desired =>
+            {
+                match self.goal_install_observation(scope.clone(), observed) {
+                    Ok(()) => "Goal change confirmed by exact read-back".into(),
+                    Err(e) => format!("Goal read-back not adopted: {e}. Read again; no retry."),
+                }
+            }
+            Ok(_) => "Goal change not confirmed by exact read-back. Read again; no retry.".into(),
+            Err(e) => format!(
+                "Goal change not confirmed: {e}. Read goal before another change; no automatic retry."
+            ),
+        };
+        cx.notify();
     }
 
     pub(super) fn goal_editor_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
