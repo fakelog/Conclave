@@ -14254,6 +14254,213 @@ mod reply_send_tests {
         });
         (root, worker)
     }
+    fn reply_challenge_server(marker: bool) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(8) =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut tcp);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), PROFILE);
+            let mut auth = false;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                auth |= line.trim() == "authorization: Bearer fixture-reply-token"
+                    || line.trim() == "Authorization: Bearer fixture-reply-token";
+            }
+            assert!(auth);
+            let header = if marker {
+                "cf-mitigated: challenge\r\n"
+            } else {
+                ""
+            };
+            write!(
+                tcp,
+                "HTTP/1.1 403 Forbidden\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(tcp);
+            let until = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < until {
+                assert!(listener.accept().is_err(), "unexpected retry/fallback");
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        (root, worker)
+    }
+
+    #[test]
+    fn atomic_plain_reply_challenge_exact_current_or_no_write() {
+        use crate::active_route::{RouteUse, WorkerRoutePin};
+        for mode in [
+            "current",
+            "generic403",
+            "stale-target",
+            "stale-row",
+            "credential",
+            "foreign-lease",
+            "cancelled",
+            "stale-disk",
+        ] {
+            let (_dir, store, mut state, mut creds, a, target) = fixture();
+            let mut other = a.clone();
+            other.id = Id::new_v4();
+            other.remote_room = Some("other-fixture-room".into());
+            state.add_account(other.clone()).unwrap();
+            let first = state
+                .add_schedule(
+                    crate::schedule::Schedule::new(a.clone(), "first", "prompt", 0, 1, Some(10))
+                        .unwrap(),
+                )
+                .unwrap();
+            let second = state
+                .add_schedule(
+                    crate::schedule::Schedule::new(other, "other", "prompt", 0, 1, Some(10))
+                        .unwrap(),
+                )
+                .unwrap();
+            store.save(&state).unwrap();
+            let pin = WorkerRoutePin::capture(&state, &creds, a.id, RouteUse::Direct).unwrap();
+            let lease = pin.cancellation();
+            let draft = ReplyDraft::prepare(&state, &creds, a.id, target).unwrap();
+            let claim = store
+                .claim_dot_reply(&mut state, &creds, draft, "Literal reply".into(), false)
+                .unwrap();
+            let expected = claim.message().clone();
+            let (root, witness) = reply_challenge_server(mode != "generic403");
+            let adapter = Adapter::for_account(&a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("fixture-reply-token"),
+                root,
+            };
+            let result = http.send_reply(&claim, &lease);
+            witness.join().unwrap();
+            if mode == "generic403" {
+                assert!(matches!(&result, Err(Error::Http(403))));
+            } else {
+                assert!(matches!(&result, Err(Error::DotChallenge)));
+            }
+            let completion = claim.complete_fixture(result);
+            if mode == "credential" {
+                creds.set(a.id, "replacement-token".into()).unwrap();
+            }
+            if mode == "cancelled" {
+                lease.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if mode == "stale-target" {
+                state.conversations.get_mut(&a.id).unwrap().messages[0]
+                    .text
+                    .push('!');
+            }
+            if mode == "stale-row" {
+                state
+                    .conversations
+                    .get_mut(&a.id)
+                    .unwrap()
+                    .messages
+                    .last_mut()
+                    .unwrap()
+                    .text
+                    .push('!');
+            }
+            if mode == "stale-disk" {
+                let mut disk: Snapshot =
+                    serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                disk.schedules
+                    .iter_mut()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .name = "external fixture".into();
+                std::fs::write(store.path(), serde_json::to_vec(&disk).unwrap()).unwrap();
+            }
+            let foreign = std::sync::Arc::new(AtomicBool::new(false));
+            let current_lease = if mode == "foreign-lease" {
+                &foreign
+            } else {
+                &lease
+            };
+            let before = std::fs::read(store.path()).unwrap();
+            let finish = |state: &mut Snapshot| {
+                store.finish_dot_reply_challenge(
+                    state,
+                    &creds,
+                    &pin,
+                    Some(current_lease),
+                    &completion,
+                )
+            };
+            let result = finish(&mut state);
+            if mode == "current" {
+                assert_eq!(result.unwrap(), 1);
+                let mut unknown = expected.clone();
+                unknown.delivery = Delivery::Unknown;
+                assert_eq!(state.messages(a.id).last(), Some(&unknown));
+                assert!(
+                    state
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == first)
+                        .unwrap()
+                        .next_at_ms
+                        .is_none()
+                );
+                let committed = std::fs::read(store.path()).unwrap();
+                let disk: Snapshot = serde_json::from_slice(&committed).unwrap();
+                assert_eq!(disk.messages(a.id), state.messages(a.id));
+                assert_eq!(disk.schedules, state.schedules);
+                assert!(finish(&mut state).is_err());
+                assert_eq!(std::fs::read(store.path()).unwrap(), committed);
+            } else {
+                assert!(result.is_err(), "{mode}");
+                assert_eq!(std::fs::read(store.path()).unwrap(), before);
+                assert!(
+                    state
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == first)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some()
+                );
+            }
+            assert!(
+                state
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == second)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+        }
+    }
+
     #[test]
     fn exact_reply_send_one_post_and_missing_or_wrong_echo_unknown() {
         for mode in ["exact", "missing", "wrong"] {
