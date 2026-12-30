@@ -2,6 +2,7 @@
 //! separate exact public-group and direct part-only typed source witnesses.
 //! Reuses exact Save source/idle/lease gates without a path or picker.
 use super::*;
+use crate::saved_document::{PictureClipboardPin, PictureCopyOwner};
 use conclave::{
     dot::{DirectHistoryPartPreview, GroupHistoryPreview},
     download_preview::SavedPreview,
@@ -33,7 +34,14 @@ pub(crate) struct GroupPreviewDialog {
     handle: DialogId,
     scope: PartScope,
     direct_focus: Option<FocusHandle>,
+    picture_owner: Option<PictureCopyOwner>,
     phase: Phase,
+}
+struct HistoryPictureAction {
+    handle: DialogId,
+    id: Id,
+    owner: Id,
+    picture: PictureClipboardPin,
 }
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 pub(crate) struct GroupPreviewTestCompletion {
@@ -319,6 +327,13 @@ impl View {
                                     .on_click(move|_,w,app|{let _=copy.update(app,|v,cx|v.copy_group_preview(handle,id,&sha,w,cx));}));
                             }
                             (SavedPreview::Image(snapshot),Some(image))=>{
+                                if let Some(owner)=open.picture_owner.as_ref(){
+                                    let pin=HistoryPictureAction{handle,id,owner:owner.nonce(),picture:PictureClipboardPin::new(snapshot,image)};
+                                    let copy=weak.clone();
+                                    footer=footer.child(Button::new(eid("copy-picture")).label(if *copy_requested{"Copy requested"}else{"Copy picture"})
+                                        .tooltip("Copy the normalized image as PNG; no original file or path")
+                                        .on_click(move|_,w,app|{let _=copy.update(app,|v,cx|v.copy_history_picture(&pin,w,cx));}));
+                                }
                                 let (width,height)=snapshot.dimensions();
                                 let image=if *actual{img(image.clone()).w(px(width as f32)).h(px(height as f32)).flex_shrink_0().object_fit(ObjectFit::Contain).into_any_element()}
                                     else{img(image.clone()).w_full().h(window.viewport_size().height*0.48).object_fit(ObjectFit::Contain).into_any_element()};
@@ -340,8 +355,9 @@ impl View {
         opening.set(Some(handle));
         // Native dialog shell focus is captured only for the new Direct path.
         // A replaced/nested shell may not launch the old review or copy it.
+        let focused = w.focused(cx).filter(|f| prior_focus.as_ref() != Some(f));
         let direct_focus = if scope.group().is_none() {
-            let Some(focus) = w.focused(cx).filter(|f| prior_focus.as_ref() != Some(f)) else {
+            let Some(focus) = focused.clone() else {
                 w.close_dialog_by_id(handle, cx);
                 return;
             };
@@ -349,11 +365,13 @@ impl View {
         } else {
             None
         };
+        let picture_owner = focused.map(|focus| PictureCopyOwner::capture(self, focus));
         self.group_preview_dialog = Some(GroupPreviewDialog {
             id,
             handle,
             scope: scope.clone(),
             direct_focus,
+            picture_owner,
             phase: Phase::Review(plan),
         });
         cx.notify();
@@ -375,6 +393,47 @@ impl View {
                 && self.group_preview_current(d, cx)
                 && matches!(&d.phase,Phase::Ready{snapshot,..} if snapshot.sha256()==sha)
         })
+    }
+    fn copy_history_picture(
+        &mut self,
+        pin: &HistoryPictureAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(open) = self
+            .group_preview_dialog
+            .as_ref()
+            .filter(|d| d.handle == pin.handle && d.id == pin.id)
+        else {
+            return false;
+        };
+        if !self.group_preview_current(open, cx)
+            || !open
+                .picture_owner
+                .as_ref()
+                .is_some_and(|owner| owner.current(self, pin.owner, w, cx))
+        {
+            return false;
+        }
+        let Phase::Ready {
+            snapshot: SavedPreview::Image(snapshot),
+            image: Some(image),
+            ..
+        } = &open.phase
+        else {
+            return false;
+        };
+        let Some(item) = pin.picture.clipboard(snapshot, image) else {
+            return false;
+        };
+        cx.write_to_clipboard(item);
+        if let Some(open) = self.group_preview_dialog.as_mut()
+            && let Phase::Ready { copy_requested, .. } = &mut open.phase
+        {
+            *copy_requested = true;
+        }
+        cx.notify();
+        true
     }
     fn copy_group_preview(
         &mut self,

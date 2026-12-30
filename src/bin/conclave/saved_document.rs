@@ -72,6 +72,82 @@ impl ImageZoom {
         )
     }
 }
+/// Copy may export only an already-painted, normalized PNG from an exact
+/// viewer. The weak image witness never keeps pixels alive after close.
+pub(crate) struct PictureClipboardPin {
+    source_sha256: String,
+    preview_sha256: String,
+    image: std::sync::Weak<Image>,
+}
+impl PictureClipboardPin {
+    pub(crate) fn new(
+        snapshot: &conclave::download_preview::SavedImagePreview,
+        image: &Arc<Image>,
+    ) -> Self {
+        Self {
+            source_sha256: snapshot.sha256().to_owned(),
+            preview_sha256: snapshot.preview_sha256().to_owned(),
+            image: Arc::downgrade(image),
+        }
+    }
+    pub(crate) fn clipboard(
+        &self,
+        snapshot: &conclave::download_preview::SavedImagePreview,
+        image: &Arc<Image>,
+    ) -> Option<ClipboardItem> {
+        let painted = self.image.upgrade()?;
+        if !Arc::ptr_eq(&painted, image)
+            || snapshot.sha256() != self.source_sha256
+            || snapshot.preview_sha256() != self.preview_sha256
+            || image.format() != ImageFormat::Png
+            || snapshot.png().is_empty()
+            || snapshot.png().len() > conclave::attachment::MAX_OUTPUT
+            || image.bytes() != snapshot.png()
+        {
+            return None;
+        }
+        Some(ClipboardItem::new_image(image))
+    }
+}
+/// Independent owning picture affordance, not a change to existing text or zoom.
+pub(crate) struct PictureCopyOwner {
+    nonce: Id,
+    navigation: Id,
+    settings: Id,
+    management: Id,
+    focus: FocusHandle,
+}
+impl PictureCopyOwner {
+    pub(crate) fn capture(view: &View, focus: FocusHandle) -> Self {
+        Self {
+            nonce: Id::new_v4(),
+            navigation: view.profile_switch_route_generation,
+            settings: view.app_settings_scope_generation,
+            management: view.account_fact_scope_generation,
+            focus,
+        }
+    }
+    pub(crate) fn nonce(&self) -> Id {
+        self.nonce
+    }
+    pub(crate) fn current(&self, view: &View, nonce: Id, w: &mut Window, cx: &mut App) -> bool {
+        self.nonce == nonce
+            && self.navigation == view.profile_switch_route_generation
+            && self.settings == view.app_settings_scope_generation
+            && self.management == view.account_fact_scope_generation
+            && w.is_window_active()
+            && w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+            && self.focus.contains_focused(w, cx)
+    }
+}
+pub(crate) struct SavedPictureAction {
+    handle: DialogId,
+    snapshot: Id,
+    owner: Id,
+    picture: PictureClipboardPin,
+}
 struct SavedImageView {
     image: Arc<Image>,
     zoom: ImageZoom,
@@ -188,6 +264,7 @@ pub(super) struct SavedDocumentDialog {
     pin: Pin,
     view: SavedView,
     copy_requested: bool,
+    picture_owner: Option<PictureCopyOwner>,
 }
 
 impl View {
@@ -331,6 +408,7 @@ impl View {
         let weak = cx.weak_entity();
         let opening_id = std::rc::Rc::new(std::cell::Cell::new(None));
         let dialog_id = opening_id.clone();
+        let prior_focus = w.focused(cx);
         let handle = w.open_dialog(cx, move |dialog, window, app| {
             let body = weak.upgrade().map(|entity| {
                 entity.update(app, |view, cx| {
@@ -453,6 +531,8 @@ impl View {
                             )
                         })
                         .map(|open| open.handle);
+                    let picture = view.saved_document.as_ref().filter(|open|Some(open.handle)==id)
+                        .and_then(|open|view.saved_picture_action(open));
                     h_flex()
                         .gap_2()
                         .items_center()
@@ -473,6 +553,12 @@ impl View {
                                     })),
                             )
                         })
+                        .when_some(picture, |footer,(pin,requested)| footer.child(
+                            Button::new("dot-saved-image-copy-picture")
+                                .label(if requested {"Copy requested"} else {"Copy picture"})
+                                .tooltip("Copy the normalized image as PNG; no original file or path")
+                                .on_click(cx.listener(move|this,_,w,cx|{this.copy_saved_picture(&pin,w,cx);})),
+                        ))
                         .child(
                             Button::new("dot-saved-document-close")
                                 .label("Close")
@@ -515,13 +601,78 @@ impl View {
                 })
         });
         opening_id.set(Some(handle));
+        let picture_owner = if matches!(&view, SavedView::Image(_)) {
+            w.focused(cx)
+                .filter(|focus| prior_focus.as_ref() != Some(focus))
+                .map(|focus| PictureCopyOwner::capture(self, focus))
+        } else {
+            None
+        };
         self.saved_document = Some(SavedDocumentDialog {
             handle,
             pin,
             view,
             copy_requested: false,
+            picture_owner,
         });
         cx.notify();
+    }
+    fn saved_picture_action(
+        &self,
+        open: &SavedDocumentDialog,
+    ) -> Option<(SavedPictureAction, bool)> {
+        let owner = open.picture_owner.as_ref()?;
+        let SavedView::Image(view) = &open.view else {
+            return None;
+        };
+        let SavedPreview::Image(snapshot) = self.pinned_saved_preview(&open.pin)? else {
+            return None;
+        };
+        Some((
+            SavedPictureAction {
+                handle: open.handle,
+                snapshot: open.pin.snapshot_id,
+                owner: owner.nonce(),
+                picture: PictureClipboardPin::new(snapshot, &view.image),
+            },
+            open.copy_requested,
+        ))
+    }
+    fn copy_saved_picture(
+        &mut self,
+        pin: &SavedPictureAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(open) = self
+            .saved_document
+            .as_ref()
+            .filter(|open| open.handle == pin.handle && open.pin.snapshot_id == pin.snapshot)
+        else {
+            return false;
+        };
+        if !open
+            .picture_owner
+            .as_ref()
+            .is_some_and(|owner| owner.current(self, pin.owner, w, cx))
+        {
+            return false;
+        }
+        let SavedView::Image(view) = &open.view else {
+            return false;
+        };
+        let Some(SavedPreview::Image(snapshot)) = self.pinned_saved_preview(&open.pin) else {
+            return false;
+        };
+        let Some(item) = pin.picture.clipboard(snapshot, &view.image) else {
+            return false;
+        };
+        cx.write_to_clipboard(item);
+        if let Some(open) = self.saved_document.as_mut() {
+            open.copy_requested = true;
+        }
+        cx.notify();
+        true
     }
     /// Explicit action on the exact currently painted document. Never read
     /// the clipboard or saved path; copy the immutable allowlisted source.
