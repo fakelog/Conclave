@@ -1031,4 +1031,88 @@ mod tests {
         ]);
         assert!(run(&s, &c, a.id, id, steps, None).is_err());
     }
+    #[cfg(feature = "desktop-smoke")]
+    #[test]
+    fn option_desktop_fixture_guards_exact_route_and_loopback_origin() {
+        let (s, c, a, id) = fixture();
+        let cancel = AtomicBool::new(false);
+        let local = url::Url::parse("http://127.0.0.1:1/backend-api").unwrap();
+        // None of these rejected URLs is contacted: the exact origin
+        // guard returns Invalid before the first transport call.
+        for root in [
+            "https://invalid.invalid/backend-api",
+            "http://localhost:1/backend-api",
+            "http://127.0.0.1/backend-api",
+            "http://127.0.0.1:1/",
+            "http://127.0.0.1:1/backend-api/",
+            "http://fixture:secret@127.0.0.1:1/backend-api",
+            "http://127.0.0.1:1/backend-api?fixture=1",
+            "http://127.0.0.1:1/backend-api#fixture",
+        ] {
+            assert!(matches!(
+                prepare(&s, &c, a.id, id)
+                    .read_for_desktop_fixture(url::Url::parse(root).unwrap(), &cancel),
+                Err(Error::Invalid("local option inspection fixture endpoint"))
+            ));
+        }
+        for change in 0..=5 {
+            let mut worker = prepare(&s, &c, a.id, id);
+            match change {
+                0 => worker.secret = Zeroizing::new("wrong-fixture-token".into()),
+                1 => worker.pin.account.dot_account_id = Some("other-workspace".into()),
+                2 => worker.pin.account.remote_profile = Some("other-profile".into()),
+                3 => worker.pin.account.remote_room = Some("other-room".into()),
+                4 => worker.pin.account.proxy = Some("http://127.0.0.1:1".into()),
+                _ => worker.pin.credential_hash = [0; 32],
+            }
+            assert!(matches!(
+                worker.read_for_desktop_fixture(local.clone(), &cancel),
+                Err(Error::Conflict)
+            ));
+        }
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            prepare(&s, &c, a.id, id).read_for_desktop_fixture(local, &cancel),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[cfg(feature = "desktop-smoke")]
+    #[test]
+    fn option_desktop_fixture_valid_worker_uses_actual_parser_and_cancel_guard() {
+        let (s, c, a, id) = fixture();
+        let before = serde_json::to_vec(&s).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut steps = prefix();
+        steps.extend([
+            (
+                REPLIES,
+                json!({"items":[reply("answer",1,"Green")],"prev_cursor":"opaque/next"}),
+            ),
+            (BEFORE, json!({"items":[],"prev_cursor":null})),
+            (AROUND, json!({"items":[card()]})),
+        ]);
+        let (root, worker) = server(steps, None, cancel.clone());
+        let result = prepare(&s, &c, a.id, id)
+            .read_for_desktop_fixture(root, &cancel)
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(result.status(), QuestionObservation::SelectionObserved);
+        assert_eq!(result.account_id(), a.id);
+        assert_eq!(result.message_id(), id);
+        assert!(result.matches_current(&s, &c));
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+        let mut steps = prefix();
+        steps.push((
+            REPLIES,
+            json!({"items":[reply("answer",1,"Green")],"prev_cursor":"opaque/next"}),
+        ));
+        let (root, worker) = server(steps, Some(3), cancel.clone());
+        assert!(matches!(
+            prepare(&s, &c, a.id, id).read_for_desktop_fixture(root, &cancel),
+            Err(Error::Cancelled)
+        ));
+        worker.join().unwrap();
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+    }
 }
