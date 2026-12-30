@@ -862,6 +862,149 @@ mod tests {
         );
     }
     #[::core::prelude::v1::test]
+    fn native_notification_test_group_only_and_painted_preference_fences() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let mut cx = gpui_kit::TestAppContext::build(
+                        gpui_kit::TestDispatcher::new(0),
+                        Some("notification-settings-test"),
+                    );
+                    exercise_notification_settings(&mut cx, width, height);
+                    cx.quit();
+                    cx.run_until_parked();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise_notification_settings(cx: &mut gpui_kit::TestAppContext, width: f32, height: f32) {
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let data = Snapshot::default();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        cx.update(|app| app.set_app_identity(APP_ID, "Conclave"));
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let settings = |w: &mut Window, app: &mut App| {
+            w.render_frame(app);
+            w.click("app-settings-open", app);
+            crate::app_settings::click_settings_page(w, "General & Security", app);
+            let state = view.read(app).app_settings_state.clone();
+            state.update(app, |state, cx| state.set_query("notifications", w, cx));
+            w.render_frame(app);
+        };
+        cx.update_window(handle, |_, w, app| {
+            settings(w, app);
+            assert_eq!(w.find("settings-notification-test").disabled(), Some(true));
+            assert!(view.read(app).notification_test_pin(app).is_none());
+            w.within("settings-group-notifications").click("check", app);
+            w.render_frame(app);
+            assert!(view.read(app).data.local_settings.dot_group_notifications);
+            assert!(!view.read(app).data.local_settings.dot_live_notifications);
+            assert_ne!(w.find("settings-notification-test").disabled(), Some(true));
+            let before = std::fs::read(&path).unwrap();
+            w.click("settings-notification-test", app);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(view.read(app).status.contains("desktop controls delivery"));
+        })
+        .unwrap();
+        assert_eq!(cx.shown_system_notifications(), vec![desktop_notice(true)]);
+        cx.update_window(handle, |_, w, app| {
+            let old_test = view.read(app).notification_test_pin(app).unwrap();
+            let old_scope = view.read(app).app_settings_scope_pin(app);
+            let direct_nonce = view.read(app).live_notice_toggle_nonce;
+            // A real Direct on/off ABA invalidates both old painted actions;
+            // the current group-only setting remains independently enabled.
+            w.within("settings-dot-notifications").click("check", app);
+            w.render_frame(app);
+            assert!(view.read(app).data.local_settings.dot_live_notifications);
+            w.within("settings-dot-notifications").click("check", app);
+            w.render_frame(app);
+            assert!(!view.read(app).data.local_settings.dot_live_notifications);
+            let before = std::fs::read(&path).unwrap();
+            view.update(app, |v, cx| {
+                assert_ne!(v.live_notice_toggle_nonce, direct_nonce);
+                v.set_dot_live_notifications(true, &old_scope, false, direct_nonce, cx);
+                v.test_dot_notification(&old_test, w, cx);
+                assert!(!v.data.local_settings.dot_live_notifications);
+                assert!(v.data.local_settings.dot_group_notifications);
+            });
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let exact = view.read(app).notification_test_pin(app).unwrap();
+            let cover = w.open_dialog(app, |d, _, _| d.title("fixture cover"));
+            view.update(app, |v, cx| v.test_dot_notification(&exact, w, cx));
+            w.close_dialog_by_id(cover, app);
+            w.render_frame(app);
+            w.click("app-settings-back", app);
+            settings(w, app);
+            view.update(app, |v, cx| v.test_dot_notification(&exact, w, cx));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        })
+        .unwrap();
+        assert_eq!(cx.shown_system_notifications(), vec![desktop_notice(true)]);
+        cx.update_window(handle, |_, w, app| {
+            // Group off, Direct on: still supports the original test.
+            w.within("settings-group-notifications").click("check", app);
+            w.render_frame(app);
+            assert_eq!(w.find("settings-notification-test").disabled(), Some(true));
+            w.within("settings-dot-notifications").click("check", app);
+            w.render_frame(app);
+            assert!(!view.read(app).data.local_settings.dot_group_notifications);
+            assert!(view.read(app).data.local_settings.dot_live_notifications);
+            assert_ne!(w.find("settings-notification-test").disabled(), Some(true));
+            let before = std::fs::read(&path).unwrap();
+            w.click("settings-notification-test", app);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            w.within("settings-dot-notifications").click("check", app);
+            w.render_frame(app);
+            assert_eq!(w.find("settings-notification-test").disabled(), Some(true));
+            let v = view.read(app);
+            assert!(v.data.accounts.is_empty());
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+            assert!(v.dot_watch.is_none() && v.dot_live.is_none() && v.group_watch.is_none());
+            let raw: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(!raw.local_settings.dot_live_notifications);
+            assert!(!raw.local_settings.dot_group_notifications);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.shown_system_notifications(),
+            vec![desktop_notice(true), desktop_notice(true)]
+        );
+    }
+
+    #[::core::prelude::v1::test]
     fn desktop_notice_backend_receives_generic_only() {
         let cx = gpui::TestAppContext::single();
         cx.update(|app| {
