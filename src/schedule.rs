@@ -1711,6 +1711,55 @@ pub struct ScheduleCompletion {
     pin: WorkerRoutePin,
     result: Result<SendOutcome>,
 }
+/// Durable completion report. A challenge account is present only after
+/// the exact current callback and its complete local transaction succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleCompletionReport {
+    pub outcome: Outcome,
+    pub challenge_account: Option<Id>,
+}
+
+impl ScheduleCompletion {
+    fn current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        leases: &BTreeMap<Id, Arc<AtomicBool>>,
+    ) -> bool {
+        state
+            .schedules
+            .iter()
+            .any(|s| s.id == self.dispatch.schedule && s.calendar_available())
+            && self.pin.account() == &self.dispatch.account
+            && self
+                .pin
+                .require_current_callback(state, credentials, leases.get(&self.dispatch.account.id))
+                .is_ok()
+    }
+
+    fn challenge_account_if_current(&self, current: bool) -> Option<Id> {
+        (current
+            && self.dispatch.account.provider == Provider::Dot
+            && matches!(&self.result, Err(Error::DotChallenge)))
+        .then_some(self.dispatch.account.id)
+    }
+
+    /// Session-only evidence for the UI to stop automatic admission before
+    /// retiring the worker, even if the subsequent save fails. It is not a
+    /// receipt or proof of durable schedule pausing.
+    pub fn current_dot_challenge_account(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        leases: &BTreeMap<Id, Arc<AtomicBool>>,
+    ) -> Option<Id> {
+        let account =
+            self.challenge_account_if_current(self.current(state, credentials, leases))?;
+        self.dispatch.require_exact_claim(state).ok()?;
+        Some(account)
+    }
+}
+
 impl ScheduleWorker {
     pub fn send(self) -> ScheduleCompletion {
         let Self {
@@ -1859,6 +1908,20 @@ impl Store {
         completion: ScheduleCompletion,
         now: u64,
     ) -> Result<Outcome> {
+        self.complete_schedule_worker_report(state, credentials, leases, completion, now)
+            .map(|report| report.outcome)
+    }
+
+    pub fn complete_schedule_worker_report(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        leases: &mut BTreeMap<Id, Arc<AtomicBool>>,
+        completion: ScheduleCompletion,
+        now: u64,
+    ) -> Result<ScheduleCompletionReport> {
+        let current = completion.current(state, credentials, leases);
+        let challenge_account = completion.challenge_account_if_current(current);
         let ScheduleCompletion {
             dispatch,
             pin,
@@ -1866,20 +1929,15 @@ impl Store {
         } = completion;
         let id = dispatch.account.id;
         let owns = pin.owns_lease(leases.get(&id));
-        let current = state
-            .schedules
-            .iter()
-            .any(|s| s.id == dispatch.schedule && s.calendar_available())
-            && pin.account() == &dispatch.account
-            && pin
-                .require_current_callback(state, credentials, leases.get(&id))
-                .is_ok();
         let outcome =
             self.finish_exact_schedule_dispatch(state, &dispatch, result, now, current)?;
         if owns {
             leases.remove(&id);
         }
-        Ok(outcome)
+        Ok(ScheduleCompletionReport {
+            outcome,
+            challenge_account,
+        })
     }
     /// Synchronous CLI completion of the exact claim from this locked
     /// workspace. The CLI holds the captured account and credential for the
@@ -1900,6 +1958,37 @@ impl Store {
                 .active_account_for(&dispatch.account, RouteUse::Direct)
                 .is_ok();
         self.finish_exact_schedule_dispatch(state, &dispatch, result, now, current)
+    }
+
+    /// Retire only future automatic slots after an exact current Dot
+    /// challenge callback from an admitted worker. Keep every in-flight
+    /// claim, message, or run history intact. A stale account, ownership,
+    /// credential, lease, or durable prior cannot pause another route.
+    pub fn pause_dot_challenge_schedules(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        error: &Error,
+    ) -> Result<usize> {
+        let account = pin.account();
+        if !matches!(error, Error::DotChallenge)
+            || account.provider != Provider::Dot
+            || !credentials.contains(account.id)
+        {
+            return Err(Error::Conflict);
+        }
+        pin.require_current_callback(state, credentials, lease)?;
+        let mut next = state.clone();
+        let count = next.pause_enabled_dot_schedules(account);
+        if count == 0 {
+            self.require_challenge_prior(state)?;
+        } else {
+            self.save_dot_challenge_pause_exact(state, &next)?;
+            *state = next;
+        }
+        Ok(count)
     }
 
     fn finish_exact_schedule_dispatch(

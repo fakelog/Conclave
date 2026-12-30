@@ -99,14 +99,14 @@ fn prior_metadata(raw: &[u8]) -> Result<PriorMetadata<'_>> {
 fn exact_snapshot(
     raw: &[u8],
     expected: &Snapshot,
-    loaded: Option<&QueueLoadedPrior>,
+    loaded: Option<&InitialLoadedPrior>,
 ) -> Result<Snapshot> {
     let persisted: Snapshot = serde_json::from_slice(raw).map_err(|_| Error::Local)?;
     persisted.validate()?;
     crate::room_projected_provenance::validate_persisted_contents(&persisted)?;
-    // A queue transaction after an initial load must compare the exact
-    // normalized prior, not the pre-recovery raw Snapshot. Other CAS
-    // operations require the exact persisted Snapshot as before.
+    // Queue and challenge transactions may compare the exact normalized
+    // prior from the initial locked load. Other CAS operations require the
+    // exact persisted Snapshot as before.
     let expected = serde_json::to_vec(expected).map_err(|_| Error::Local)?;
     let matches = if let Some(prior) = loaded {
         prior.raw == sha256(raw) && prior.normalized == sha256(&expected)
@@ -126,9 +126,38 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-struct QueueLoadedPrior {
+struct InitialLoadedPrior {
     raw: [u8; 32],
     normalized: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+struct ExactPrior<'a> {
+    snapshot: &'a Snapshot,
+    append_options: bool,
+    allow_initial_loaded: bool,
+}
+
+impl<'a> ExactPrior<'a> {
+    fn plain(snapshot: &'a Snapshot) -> Self {
+        Self {
+            snapshot,
+            append_options: false,
+            allow_initial_loaded: false,
+        }
+    }
+    fn option_append(snapshot: &'a Snapshot) -> Self {
+        Self {
+            append_options: true,
+            ..Self::plain(snapshot)
+        }
+    }
+    fn challenge(snapshot: &'a Snapshot) -> Self {
+        Self {
+            allow_initial_loaded: true,
+            ..Self::plain(snapshot)
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,7 +176,7 @@ enum OptionAdmissionState {
 struct MetadataCommit {
     option_admissions: BTreeMap<Uuid, OptionAdmissionState>,
     has_written: bool,
-    queue_loaded_prior: Option<QueueLoadedPrior>,
+    initial_loaded_prior: Option<InitialLoadedPrior>,
 }
 
 /// Private, non-cloneable session lease. The mirrored Store is private and
@@ -471,10 +500,10 @@ impl Store {
         s.native_journal.recover_after_restart(crate::now_ms());
         s.option_send_journal.recover_after_restart();
         // A freshly locked Store can admit one exact normalized prior for
-        // a queue operation. Never create this witness after a local write:
+        // a queue or challenge operation. Never create it after a local write:
         // a same-process load cannot retire an active claim as crash recovery.
         if !commit.has_written {
-            commit.queue_loaded_prior = Some(QueueLoadedPrior {
+            commit.initial_loaded_prior = Some(InitialLoadedPrior {
                 raw: sha256(&b),
                 normalized: sha256(&serde_json::to_vec(&s).map_err(|_| Error::Local)?),
             });
@@ -624,7 +653,7 @@ impl Store {
         }
         self.save_metadata_locked(
             s,
-            Some((prior, false)),
+            Some(ExactPrior::plain(prior)),
             &mut commit,
             Some(worker.request),
             crate::account_avatar::AvatarWrite::Keep,
@@ -650,15 +679,15 @@ impl Store {
     /// merely a matching journal. This stops a stale local clone overwriting
     /// a newer question or other persisted workspace changes.
     pub(crate) fn save_option_claim(&self, prior: &Snapshot, s: &Snapshot) -> Result<()> {
-        self.save_metadata(s, Some((prior, true)))
+        self.save_metadata(s, Some(ExactPrior::option_append(prior)))
     }
 
     /// The consumed completion cannot publish a stale whole workspace.
     pub(crate) fn save_option_finish(&self, prior: &Snapshot, s: &Snapshot) -> Result<()> {
-        self.save_metadata(s, Some((prior, false)))
+        self.save_metadata(s, Some(ExactPrior::plain(prior)))
     }
 
-    fn save_metadata(&self, s: &Snapshot, expected: Option<(&Snapshot, bool)>) -> Result<()> {
+    fn save_metadata(&self, s: &Snapshot, expected: Option<ExactPrior<'_>>) -> Result<()> {
         let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
         self.save_metadata_locked(
             s,
@@ -678,7 +707,29 @@ impl Store {
         prior: &Snapshot,
         s: &Snapshot,
     ) -> Result<()> {
-        self.save_metadata(s, Some((prior, false)))
+        self.save_metadata(s, Some(ExactPrior::plain(prior)))
+    }
+
+    /// A passive/manual challenge may be the first write after initial
+    /// recovery. Accept only that exact locked-load normalized witness.
+    pub(crate) fn save_dot_challenge_pause_exact(
+        &self,
+        prior: &Snapshot,
+        s: &Snapshot,
+    ) -> Result<()> {
+        self.save_metadata(s, Some(ExactPrior::challenge(prior)))
+    }
+
+    /// A zero-count pause must compare the actual durable prior too;
+    /// stale memory with no enabled slots is not evidence of no work.
+    /// This read does not write or consume the initial witness.
+    pub(crate) fn require_challenge_prior(&self, prior: &Snapshot) -> Result<()> {
+        let commit = self.commit.lock().map_err(|_| Error::Local)?;
+        let raw = self
+            .read_locked_bytes(MAX_STORE_BYTES)?
+            .ok_or(Error::Conflict)?;
+        exact_snapshot(&raw, prior, commit.initial_loaded_prior.as_ref())?;
+        self.require_lock()
     }
 
     /// Each explicit queue transaction compares the exact durable prior.
@@ -692,7 +743,7 @@ impl Store {
         let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
         self.save_metadata_locked(
             s,
-            Some((prior, false)),
+            Some(ExactPrior::plain(prior)),
             &mut commit,
             None,
             crate::account_avatar::AvatarWrite::Keep,
@@ -718,7 +769,7 @@ impl Store {
         let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
         self.save_metadata_locked(
             s,
-            Some((prior, false)),
+            Some(ExactPrior::plain(prior)),
             &mut commit,
             None,
             avatar,
@@ -729,7 +780,7 @@ impl Store {
     fn save_metadata_locked(
         &self,
         s: &Snapshot,
-        expected: Option<(&Snapshot, bool)>,
+        expected: Option<ExactPrior<'_>>,
         commit: &mut MetadataCommit,
         finishing: Option<Uuid>,
         avatar: crate::account_avatar::AvatarWrite,
@@ -744,13 +795,13 @@ impl Store {
         }
         let prior = self.read_locked_bytes(MAX_STORE_BYTES)?;
         let old = match (prior, expected) {
-            (Some(raw), Some((expected, _))) => {
-                let loaded = if queue == QueueWrite::Keep {
-                    None
+            (Some(raw), Some(expected)) => {
+                let loaded = if queue != QueueWrite::Keep || expected.allow_initial_loaded {
+                    commit.initial_loaded_prior.as_ref()
                 } else {
-                    commit.queue_loaded_prior.as_ref()
+                    None
                 };
-                let persisted = exact_snapshot(&raw, expected, loaded)?;
+                let persisted = exact_snapshot(&raw, expected.snapshot, loaded)?;
                 if queue == QueueWrite::Keep {
                     persisted.dot_unsent.require_ordinary_successor(s)?;
                 }
@@ -769,12 +820,12 @@ impl Store {
                 }
                 prior.journal
             }
-            (None, Some((expected, append)))
-                if (!append && queue != QueueWrite::Enqueue)
-                    || !expected.option_send_journal.is_empty()
-                    || !expected.dot_unsent.is_empty()
+            (None, Some(expected))
+                if (!expected.append_options && queue != QueueWrite::Enqueue)
+                    || !expected.snapshot.option_send_journal.is_empty()
+                    || !expected.snapshot.dot_unsent.is_empty()
                     || (queue == QueueWrite::Enqueue
-                        && (commit.has_written || commit.queue_loaded_prior.is_some())) =>
+                        && (commit.has_written || commit.initial_loaded_prior.is_some())) =>
             {
                 return Err(Error::Conflict);
             }
@@ -790,7 +841,7 @@ impl Store {
         };
         old.require_successor(
             &s.option_send_journal,
-            expected.is_some_and(|(_, append)| append),
+            expected.is_some_and(|prior| prior.append_options),
         )?;
         // A live worker owns its exact Claimed record until completion or
         // drop. Even a valid recovered Snapshot cannot retire it in a
@@ -813,7 +864,7 @@ impl Store {
         }
         self.replace_locked_bytes(&b)?;
         commit.has_written = true;
-        commit.queue_loaded_prior = None;
+        commit.initial_loaded_prior = None;
         Ok(())
     }
 
