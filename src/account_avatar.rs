@@ -943,4 +943,121 @@ mod tests {
             assert!(!old.matches_current(&state));
         }
     }
+    #[test]
+    fn batch_photos_exact_singleton_including_malformed_duplicates() {
+        let mut state = Snapshot::default();
+        assert!(state.account_avatar_photos().is_empty());
+        let photo = photo([20, 70, 100, 255]);
+        let mut ids = Vec::new();
+        for i in 0..64 {
+            let account = Account::new(
+                &format!("Synthetic {i}"),
+                Provider::Dot,
+                Provider::Dot.default_url(),
+                "",
+            )
+            .unwrap();
+            let id = account.id;
+            ids.push(id);
+            state.add_account(account).unwrap();
+            if i % 3 != 0 {
+                state.account_avatars.insert(
+                    id,
+                    AccountAvatarRecord {
+                        revision: Id::new_v4(),
+                        photo: (i % 3 == 1).then(|| photo.clone()),
+                    },
+                );
+            }
+        }
+        let assert_exact = |state: &Snapshot| {
+            let expected: BTreeMap<_, _> = state
+                .accounts
+                .iter()
+                .filter_map(|account| {
+                    state
+                        .account_avatar(account.id)
+                        .map(|value| (account.id, value))
+                })
+                .collect();
+            assert_eq!(state.account_avatar_photos(), expected);
+        };
+        assert_exact(&state);
+        let copy = state.accounts[1].clone();
+        state.accounts.push(copy);
+        let mut invalid_duplicate = state.accounts[4].clone();
+        invalid_duplicate.provider = Provider::Hermes;
+        state.accounts.push(invalid_duplicate);
+        let mut nil = state.accounts[7].clone();
+        nil.id = Id::nil();
+        state.accounts.push(nil);
+        state.account_avatars.insert(
+            Id::nil(),
+            AccountAvatarRecord {
+                revision: Id::new_v4(),
+                photo: Some(photo.clone()),
+            },
+        );
+        state.account_avatars.insert(
+            Id::new_v4(),
+            AccountAvatarRecord {
+                revision: Id::new_v4(),
+                photo: Some(photo),
+            },
+        );
+        assert_exact(&state);
+        assert!(!state.account_avatar_photos().contains_key(&ids[1]));
+        assert!(!state.account_avatar_photos().contains_key(&ids[4]));
+        assert!(!state.account_avatar_photos().contains_key(&Id::nil()));
+    }
+    #[test]
+    fn batch_photos_include_grouped_and_archived_without_route_authority() {
+        use crate::account_lifecycle::{LifecycleReview, LifecycleState};
+        let (mut state, grouped) = fixture();
+        let account = Account::new(
+            "Synthetic archive",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let archived = account.id;
+        state.add_account(account).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        set(&store, &mut state, grouped, photo([0, 255, 0, 255]));
+        set(&store, &mut state, archived, photo([0, 0, 255, 255]));
+        let before = AccountAvatarScope::capture(&state, grouped).unwrap();
+        let room = state
+            .create_owned_room("Synthetic group", vec![grouped], crate::RoomMode::Manual)
+            .unwrap();
+        store.save(&state).unwrap();
+        assert!(!before.matches_current(&state));
+        assert_eq!(
+            AccountAvatarScope::capture(&state, grouped).unwrap().owner,
+            RoomOwner::Group(room)
+        );
+        let keys = Credentials::default();
+        let protected = BTreeSet::new();
+        let review = LifecycleReview::prepare(
+            &state,
+            &keys,
+            archived,
+            LifecycleState::Archived,
+            &protected,
+        )
+        .unwrap();
+        let nonce = review.id();
+        store
+            .confirm_account_lifecycle(&mut state, &keys, review, nonce, &protected)
+            .unwrap();
+        assert!(AccountAvatarScope::capture(&state, archived).is_err());
+        let photos = state.account_avatar_photos();
+        assert_eq!(photos.len(), 2);
+        assert_eq!(photos[&grouped], state.account_avatar(grouped).unwrap());
+        assert_eq!(photos[&archived], state.account_avatar(archived).unwrap());
+    }
 }
