@@ -598,7 +598,6 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-runtime-change", id, profile, expected, desired] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
             let expected = match *expected {
                 "running" => false,
                 "paused" => true,
@@ -609,18 +608,23 @@ fn run() -> conclave::Result<()> {
                 "resume" => false,
                 _ => return Err(conclave::Error::Invalid("runtime change")),
             };
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
-            let status = adapter.dot_runtime_status(a, secret)?;
-            if status.profile != *profile || status.paused != expected {
-                return Err(conclave::Error::Conflict);
-            }
-            let change = conclave::dot::RuntimeChange::new(a, status, paused)?;
-            let confirmed =
-                adapter.dot_change_runtime(a, secret, change, &AtomicBool::new(false))?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let a = worker.pin.account();
+            let secret = Some(worker.secret.as_str());
+            let adapter = worker.pin.adapter()?;
+            let confirmed = execute_cli_reviewed_management_change(
+                &store,
+                &mut data,
+                &worker,
+                || adapter.dot_runtime_status(a, secret),
+                |status| {
+                    if status.profile != *profile || status.paused != expected {
+                        return Err(conclave::Error::Conflict);
+                    }
+                    let change = conclave::dot::RuntimeChange::new(a, status, paused)?;
+                    adapter.dot_change_runtime(a, secret, change, &worker.cancel)
+                },
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&confirmed).map_err(|_| conclave::Error::Local)?
@@ -642,24 +646,18 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-page-create", id, layout, title] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
             let layout = match *layout {
                 "document" => conclave::dot::PageLayout::Document,
                 "spatial" => conclave::dot::PageLayout::Spatial,
                 _ => return Err(conclave::Error::Invalid("page layout")),
             };
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let a = worker.pin.account();
             let draft = conclave::dot::PageDraft::new(a, title, layout)?;
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let receipt = data
-                .adapter_for_active(a, RouteUse::Management)?
-                .dot_create_page(
-                    a,
-                    secret.as_ref().map(|s| s.as_str()),
-                    draft,
-                    &AtomicBool::new(false),
-                )?;
+            let adapter = worker.pin.adapter()?;
+            let receipt = execute_cli_management_mutation(&store, &mut data, &worker, || {
+                adapter.dot_create_page(a, Some(worker.secret.as_str()), draft, &worker.cancel)
+            })?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&receipt).map_err(|_| conclave::Error::Local)?
@@ -704,23 +702,27 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-goal-set", id, thread, sha, _] | ["dot-goal-clear", id, thread, sha] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
-            let cancel = AtomicBool::new(false);
-            let prior = adapter.dot_goal(a, secret, &cancel)?;
-            if prior.thread != *thread || prior.fingerprint()? != *sha {
-                return Err(conclave::Error::Conflict);
-            }
-            let change = if let Some(desired) = args.get(4) {
-                conclave::dot_goal::GoalChange::set(prior, desired)?
-            } else {
-                conclave::dot_goal::GoalChange::clear(prior)?
-            };
-            let goal = adapter.dot_change_goal(a, secret, &change, &cancel)?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let a = worker.pin.account();
+            let secret = Some(worker.secret.as_str());
+            let adapter = worker.pin.adapter()?;
+            let goal = execute_cli_reviewed_management_change(
+                &store,
+                &mut data,
+                &worker,
+                || adapter.dot_goal(a, secret, &worker.cancel),
+                |prior| {
+                    if prior.thread != *thread || prior.fingerprint()? != *sha {
+                        return Err(conclave::Error::Conflict);
+                    }
+                    let change = if let Some(desired) = args.get(4) {
+                        conclave::dot_goal::GoalChange::set(prior, desired)?
+                    } else {
+                        conclave::dot_goal::GoalChange::clear(prior)?
+                    };
+                    adapter.dot_change_goal(a, secret, &change, &worker.cancel)
+                },
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(
@@ -1827,6 +1829,39 @@ impl CliDotWorker {
             .require_current_callback(state, &self.credentials, lease)?;
         store.finish_dot_image_message(state, id, expected, result)
     }
+}
+
+/// One explicitly reviewed mutation for the known current local account.
+/// The actual core operation retains its exact existing review and wire
+/// semantics; a challenge does not establish whether a remote write occurred.
+fn execute_cli_management_mutation<T>(
+    store: &Store,
+    state: &mut conclave::Snapshot,
+    worker: &CliDotWorker,
+    mutate: impl FnOnce() -> conclave::Result<T>,
+) -> conclave::Result<T> {
+    worker.require_current(state)?;
+    let result = mutate();
+    if matches!(&result, Err(conclave::Error::DotChallenge)) {
+        eprintln!(
+            "Remote change unconfirmed. Read the exact target before another manual change. No retry."
+        );
+    }
+    worker.finish_passive(store, state, result)
+}
+
+/// Runtime and Goal preserve the original exact user review of the prior
+/// state. A first read error cannot advance to the approved mutation.
+fn execute_cli_reviewed_management_change<P, T>(
+    store: &Store,
+    state: &mut conclave::Snapshot,
+    worker: &CliDotWorker,
+    read: impl FnOnce() -> conclave::Result<P>,
+    mutate: impl FnOnce(P) -> conclave::Result<T>,
+) -> conclave::Result<T> {
+    worker.require_current(state)?;
+    let prior = worker.finish_passive(store, state, read())?;
+    execute_cli_management_mutation(store, state, worker, || mutate(prior))
 }
 
 /// Library download is one explicit two-step workflow under the same
