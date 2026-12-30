@@ -253,13 +253,16 @@ fn run() -> conclave::Result<()> {
                 conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
             let secret = data
                 .active_account_for(a, RouteUse::Direct)?
-                .cli_credential();
-            let downloaded = data.adapter_for_active(a, RouteUse::Direct)?.dot_download(
-                a,
-                secret.as_ref().map(|s| s.as_str()),
+                .cli_credential()
+                .ok_or(conclave::Error::MissingCredential)?;
+            let worker = CliDotWorker::capture(&data, id, secret.as_str())?;
+            let result = worker.pin.adapter()?.dot_download(
+                worker.pin.account(),
+                Some(worker.secret.as_str()),
                 &target,
-                &AtomicBool::new(false),
-            )?;
+                &worker.cancel,
+            );
+            let downloaded = worker.finish_passive(&store, &mut data, result)?;
             downloaded.save_pinned(&destination)?;
             println!(
                 "{}",
@@ -709,11 +712,13 @@ fn run() -> conclave::Result<()> {
             let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?
-                .cli_credential();
-            let n = data.adapter_for_active(&a, RouteUse::Direct)?.dot_celsius(
-                &a,
-                secret.as_ref().map(|s| s.as_str()),
-                &AtomicBool::new(false),
+                .cli_credential()
+                .ok_or(conclave::Error::MissingCredential)?;
+            let worker = CliDotWorker::capture(&data, id, secret.as_str())?;
+            let result = worker.pin.adapter()?.dot_celsius(
+                worker.pin.account(),
+                Some(worker.secret.as_str()),
+                &worker.cancel,
                 |event| {
                     if let conclave::dot_celsius::CelsiusEvent::Activity { busy, label } =
                         &event.event
@@ -738,7 +743,8 @@ fn run() -> conclave::Result<()> {
                     }
                     Ok(())
                 },
-            )?;
+            );
+            let n = worker.finish_passive(&store, &mut data, result)?;
             println!("{}", serde_json::json!({"observed":n,"stream":"closed"}));
         }
         ["dot-live", id] => {
@@ -747,11 +753,13 @@ fn run() -> conclave::Result<()> {
             let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?
-                .cli_credential();
-            let n = data.adapter_for_active(&a, RouteUse::Direct)?.dot_live(
-                &a,
-                secret.as_ref().map(|s| s.as_str()),
-                &AtomicBool::new(false),
+                .cli_credential()
+                .ok_or(conclave::Error::MissingCredential)?;
+            let worker = CliDotWorker::capture(&data, id, secret.as_str())?;
+            let result = worker.pin.adapter()?.dot_live(
+                worker.pin.account(),
+                Some(worker.secret.as_str()),
+                &worker.cancel,
                 |event| {
                     match event {
                         conclave::dot::LiveObservation::Message(page) => {
@@ -772,7 +780,8 @@ fn run() -> conclave::Result<()> {
                     }
                     Ok(())
                 },
-            )?;
+            );
+            let n = worker.finish_passive(&store, &mut data, result)?;
             println!("{}", serde_json::json!({"observed":n,"stream":"closed"}));
         }
         ["dot-history", id] | ["dot-history", id, _] => {
@@ -793,21 +802,24 @@ fn run() -> conclave::Result<()> {
                 .active_account_for(&a, RouteUse::Direct)?
                 .cli_credential()
                 .ok_or(conclave::Error::MissingCredential)?;
-            let mut credentials = conclave::Credentials::default();
-            credentials.set(id, secret.to_string())?;
+            let worker = CliDotWorker::capture(&data, id, secret.as_str())?;
             let credential = conclave::dot_history_cursor::HistoryCredential::capture(
                 &data,
-                &credentials,
+                &worker.credentials,
                 id,
                 RouteUse::Direct,
             )?;
-            let scan = data
-                .adapter_for_active(&a, RouteUse::Direct)?
-                .dot_history_catch_up(&a, &credential, after, &AtomicBool::new(false))?;
+            let scan_result = worker.pin.adapter()?.dot_history_catch_up(
+                worker.pin.account(),
+                &credential,
+                after,
+                &worker.cancel,
+            );
+            let scan = worker.finish_passive(&store, &mut data, scan_result)?;
             let report = scan.report().clone();
             let observed = scan.observed_ids().clone();
             let tombstones = scan.observed_deletions();
-            let result = scan.merge_direct(&mut data, &credentials)?;
+            let result = scan.merge_direct(&mut data, &worker.credentials)?;
             // Return only currently visible observed rows in canonical local
             // order; never print stale deleted content or opaque cursor tokens.
             let messages = data
@@ -1432,7 +1444,7 @@ fn run() -> conclave::Result<()> {
             {
                 return Err(conclave::Error::Invalid("credential"));
             }
-            let worker = CliDotAttachmentWorker::capture(&data, id, secret.as_str())?;
+            let worker = CliDotWorker::capture(&data, id, secret.as_str())?;
             let msg = Message::new_dot_file(&a, (*prompt).into(), journal.clone())?;
             let approved = prepared.approve(&a, &msg, &journal.files, true)?;
             store.claim_dot_file_message(&mut data, id, msg.clone())?;
@@ -1486,7 +1498,7 @@ fn run() -> conclave::Result<()> {
             )?;
             let approval = image.approve(sha)?;
             if a.provider == Provider::Dot {
-                let worker = CliDotAttachmentWorker::capture(&data, id, secret.as_str())?;
+                let worker = CliDotWorker::capture(&data, id, secret.as_str())?;
                 let adapter = worker.pin.adapter()?;
                 let message =
                     Message::new_dot_image(&a, (*prompt).into(), image.receipt().clone())?;
@@ -1619,9 +1631,9 @@ fn run() -> conclave::Result<()> {
     Ok(())
 }
 
-/// A single synchronous Direct attachment worker, captured before its
-/// actual local claim. No credential or lease is persisted.
-struct CliDotAttachmentWorker {
+/// A single synchronous Direct Dot worker, captured before its actual
+/// operation or local claim. No credential or lease is persisted.
+struct CliDotWorker {
     credentials: conclave::Credentials,
     pin: conclave::active_route::WorkerRoutePin,
     secret: zeroize::Zeroizing<String>,
@@ -1629,7 +1641,7 @@ struct CliDotAttachmentWorker {
     leases: std::collections::BTreeMap<Uuid, std::sync::Arc<AtomicBool>>,
 }
 
-impl CliDotAttachmentWorker {
+impl CliDotWorker {
     fn capture(state: &conclave::Snapshot, id: Uuid, secret: &str) -> conclave::Result<Self> {
         use conclave::{Credentials, Error, active_route::WorkerRoutePin};
         if secret.trim().is_empty() {
@@ -1656,6 +1668,40 @@ impl CliDotAttachmentWorker {
             cancel,
             leases,
         })
+    }
+
+    /// Only an actual typed first-party challenge can pause this account's
+    /// future schedules. Preserve every original result (including the
+    /// challenge itself if its durable local pause fails).
+    fn finish_passive<T>(
+        &self,
+        store: &Store,
+        state: &mut conclave::Snapshot,
+        result: conclave::Result<T>,
+    ) -> conclave::Result<T> {
+        if let Err(error @ conclave::Error::DotChallenge) = &result {
+            let lease = self.leases.get(&self.pin.account().id);
+            let completion = if lease
+                .is_some_and(|registered| std::sync::Arc::ptr_eq(registered, &self.cancel))
+            {
+                store.pause_dot_challenge_schedules(
+                    state,
+                    &self.credentials,
+                    &self.pin,
+                    lease,
+                    error,
+                )
+            } else {
+                Err(conclave::Error::Conflict)
+            };
+            match completion {
+                Ok(0) => eprintln!(
+                    "Dot challenge reported; this account has no enabled future schedules. No retry."
+                ),
+                completion => report_cli_challenge_pause(completion.is_ok()),
+            }
+        }
+        result
     }
 
     fn finish_file(
@@ -2018,8 +2064,7 @@ mod direct_dot_cli_tests {
     fn cli_dot_image_challenge_atomic_unknown_and_exact_same_account_pause() {
         for mode in ["challenge", "generic-403", "accepted", "stale-disk"] {
             let (_dir, store, mut state, id, first, other) = fixture();
-            let worker =
-                CliDotAttachmentWorker::capture(&state, id, "synthetic-cli-token").unwrap();
+            let worker = CliDotWorker::capture(&state, id, "synthetic-cli-token").unwrap();
             let mut bytes = std::io::Cursor::new(Vec::new());
             image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
                 .write_to(&mut bytes, image::ImageFormat::Png)
