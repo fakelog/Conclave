@@ -2,15 +2,19 @@
 //! is committed before turn/start and after each observed event. No Calpico
 //! transcript, implicit thread creation/resume, retry, or credential storage.
 use crate::{
-    Account, Adapter, Error, Id, Provider, Result, Snapshot, Store,
-    active_route::RouteUse,
+    Account, Adapter, Credentials, Error, Id, Provider, Result, Snapshot, Store,
+    active_route::{RouteUse, WorkerRoutePin},
     dot_native::{NativeThreadTarget, NativeTurnDraft, NativeTurnEvent, NativeTurnObservation},
+    dot_native_commit::NativeChallengeFinish,
     dot_native_journal::{NativeClaim, NativeMode},
     now_ms,
 };
 use std::{
     io::{BufRead, IsTerminal, Read, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use zeroize::Zeroizing;
 
@@ -136,9 +140,59 @@ fn commit_candidate(state: &mut Snapshot, store: &Store, candidate: Snapshot) ->
     Ok(())
 }
 
+/// One synchronous native CLI turn owns one exact in-memory worker lease.
+/// Capture literal credential and route before the durable claim.
+struct NativeCliWorker {
+    credentials: Credentials,
+    pin: WorkerRoutePin,
+    lease: Arc<AtomicBool>,
+    secret: Zeroizing<String>,
+}
+
+impl NativeCliWorker {
+    fn capture(state: &Snapshot, account: &Account, secret: &str) -> Result<Self> {
+        if secret.trim().is_empty() {
+            return Err(Error::MissingCredential);
+        }
+        if secret.trim() != secret {
+            return Err(Error::Invalid("credential"));
+        }
+        let mut credentials = Credentials::default();
+        credentials.set(account.id, secret.to_owned())?;
+        let pin = WorkerRoutePin::capture(state, &credentials, account.id, RouteUse::Direct)?;
+        if pin.account() != account {
+            return Err(Error::Conflict);
+        }
+        let secret = pin
+            .credential(state, &credentials)?
+            .ok_or(Error::MissingCredential)?;
+        let lease = pin.cancellation();
+        Ok(Self {
+            credentials,
+            pin,
+            lease,
+            secret,
+        })
+    }
+
+    fn require_current(
+        &self,
+        state: &Snapshot,
+        account: &Account,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        if self.pin.account() != account || !std::ptr::eq(cancel, self.lease.as_ref()) {
+            return Err(Error::Conflict);
+        }
+        self.pin
+            .require_current_callback(state, &self.credentials, Some(&self.lease))
+    }
+}
+
 /// Generic boundary for fixture tests: production supplies only the exact
 /// native adapter methods passed to this one-shot dispatcher. Never exports
 /// a reusable send callback or reloads an old claim.
+#[cfg(test)]
 fn execute_turn(
     state: &mut Snapshot,
     store: &Store,
@@ -152,11 +206,35 @@ fn execute_turn(
         &mut dyn FnMut(NativeTurnEvent),
     ) -> Result<NativeTurnObservation>,
 ) -> Result<TurnExecution> {
+    execute_turn_scoped(state, store, reviewed, cancel, None, on_claim, invoke)
+}
+
+fn execute_turn_scoped(
+    state: &mut Snapshot,
+    store: &Store,
+    reviewed: &ReviewedTurn<'_>,
+    cancel: &AtomicBool,
+    worker: Option<&NativeCliWorker>,
+    on_claim: impl FnOnce(Id),
+    invoke: impl FnOnce(
+        &Account,
+        &NativeClaim,
+        &AtomicBool,
+        &mut dyn FnMut(NativeTurnEvent),
+    ) -> Result<NativeTurnObservation>,
+) -> Result<TurnExecution> {
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
     if account_for_native(state, reviewed.account.id)? != reviewed.account {
         return Err(Error::Conflict);
+    }
+    #[cfg(not(test))]
+    if worker.is_none() {
+        return Err(Error::Conflict);
+    }
+    if let Some(worker) = worker {
+        worker.require_current(state, &reviewed.account, cancel)?;
     }
     // No transport if this atomic claim fails.
     let claim = store.claim_native_turn(
@@ -188,6 +266,44 @@ fn execute_turn(
             cancel.store(true, Ordering::Release);
         }
     });
+    if matches!(&result, Err(Error::DotChallenge)) {
+        // A first-party HTTP upgrade challenge can only precede all events.
+        // Do not route this actual marker through the generic completion or
+        // recovery save, including after a failed exact durable prior check.
+        let completion = (|| -> Result<()> {
+            if let Some(error) = persistence_error.take() {
+                return Err(error);
+            }
+            let worker = worker.ok_or(Error::Conflict)?;
+            worker.require_current(state, &reviewed.account, cancel)?;
+            store.commit_native_challenge_finish(
+                state,
+                &worker.credentials,
+                &worker.pin,
+                Some(&worker.lease),
+                NativeChallengeFinish {
+                    claim: &claim,
+                    result: &result,
+                    now: now_ms(),
+                },
+            )?;
+            Ok(())
+        })();
+        if completion.is_ok() {
+            eprintln!(
+                "Dot challenge reported; future enabled schedules for this account were paused. No retry."
+            );
+        } else {
+            eprintln!(
+                "Dot challenge reported; schedule pause not saved. Manually pause this account's enabled schedules before running scheduled work. Complete verification on the official ChatGPT site if requested. No retry."
+            );
+        }
+        completion?;
+        return Ok(TurnExecution {
+            id,
+            remote_error: result.err(),
+        });
+    }
     if let Some(e) = persistence_error {
         // Preserve any last durable evidence, classify remaining active
         // claim unknown if possible. A failed save still leaves restart
@@ -325,24 +441,26 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
             reviewed.review()?;
             let active = state.active_account_for(&reviewed.account, RouteUse::Direct)?;
             let secret = credential(&active)?;
-            let adapter = state.adapter_for_active(&reviewed.account, RouteUse::Direct)?;
-            let run = execute_turn(
+            let worker = NativeCliWorker::capture(state, &reviewed.account, secret.as_str())?;
+            let adapter = worker.pin.adapter()?;
+            let run = execute_turn_scoped(
                 state,
                 store,
                 &reviewed,
-                &cancel,
+                &worker.lease,
+                Some(&worker),
                 |id| eprintln!("Durable native claim {id}; no automatic retry."),
                 |a, claim, cancel, event| match claim.mode() {
                     NativeMode::ExistingThread => adapter.dot_native_turn(
                         a,
-                        Some(secret.as_str()),
+                        Some(worker.secret.as_str()),
                         claim.draft(),
                         cancel,
                         event,
                     ),
                     NativeMode::ExplicitResume => adapter.dot_native_turn_resumed(
                         a,
-                        Some(secret.as_str()),
+                        Some(worker.secret.as_str()),
                         claim.draft(),
                         cancel,
                         event,
