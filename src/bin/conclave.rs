@@ -5617,6 +5617,8 @@ impl View {
         self.dot_live = Some((a.clone(), flag.clone()));
         self.dot_live_mode = mode;
         let activity_pin = self.live_bell_pin(id);
+        let challenge_view =
+            dot_challenge_hold::ObservationChallengeViewPin::capture_live(self, id);
         let live_started_ms = conclave::now_ms();
         self.status = format!(
             "Verifying selected Dot room and opening one bounded {} subscription…",
@@ -5746,21 +5748,20 @@ impl View {
                     .as_ref()
                     .is_some_and(|(_, current)| Arc::ptr_eq(current, &flag))
                 {
-                    let reported_challenge = result.as_ref().err().is_some_and(|e| {
-                        this.record_dot_challenge(&pin, Some(&flag), e)
-                    });
+                    let marker = matches!(&result, Err(Error::DotChallenge));
+                    if marker {
+                        this.record_observation_challenge(&pin, &flag, &Error::DotChallenge, &challenge_view);
+                    }
                     this.dot_live = None;
                     this.live_activity = None;
                     this.clear_live_bell();
-                    if this.selection == Selection::Account(id)
+                    if !marker && this.selection == Selection::Account(id)
                         && this.data.active_account_for(&expected, conclave::active_route::RouteUse::Direct).is_ok()
                         && !this.busy.contains_key(&id)
                         && this.dot_pane == DotPane::Chat
                         && this.credentials.generation(id) == Some(generation)
                     {
-                        this.status = if reported_challenge {
-                            "Dot challenge reported; automatic observation paused. Complete verification in the official ChatGPT site if requested. No automatic retry.".into()
-                        } else if let Some(e) = merge_error {
+                        this.status = if let Some(e) = merge_error {
                             format!(
                                 "{} merge stopped: {e}. Refresh history to reconcile.",
                                 mode.label()
@@ -6077,6 +6078,8 @@ impl View {
                 "Reading selected Dot room (verified participants, bounded catch-up)…".into();
         }
         cx.notify();
+        let challenge_view =
+            dot_challenge_hold::ObservationChallengeViewPin::capture(self, Selection::Account(id));
         let expected = a.clone();
         let worker_flag = flag.clone();
         let task = cx.background_executor().spawn(async move {
@@ -6105,12 +6108,13 @@ impl View {
                         && !this.app_settings_open && !this.group_management && !this.adding && !this.room_creating
                         && this.dot_watch.as_ref().is_some_and(|w| w.matches(&expected)
                             && this.credentials.generation(id) == Some(w.credential_generation))));
-                let reported_challenge = callback_current && result.as_ref().err().is_some_and(|e| {
-                    this.record_dot_challenge(&challenge_pin, Some(&flag), e)
-                });
+                let marker = matches!(&result, Err(Error::DotChallenge));
+                if callback_current && marker {
+                    this.record_observation_challenge(&challenge_pin, &flag, &Error::DotChallenge, &challenge_view);
+                }
                 this.busy.remove(&id);
                 if auto && auto_lease_current { this.dot_watch_leases.remove(&id); }
-                if !callback_current {
+                if !callback_current || marker {
                     cx.notify();
                     return;
                 }
@@ -6143,14 +6147,8 @@ impl View {
                         }
                     ),
                     Err(e) => {
-                        if reported_challenge {
-                            "Dot history unchanged; automatic observation paused. Complete verification in the official ChatGPT site if requested. No automatic retry.".into()
-                        } else if matches!(&e, Error::DotChallenge) {
-                            "Stale Dot challenge observation discarded; no new account pause.".into()
-                        } else {
-                            this.stop_dot_watch();
-                            format!("Dot history unchanged; auto-refresh stopped: {e}")
-                        }
+                        this.stop_dot_watch();
+                        format!("Dot history unchanged; auto-refresh stopped: {e}")
                     }
                 };
                 cx.notify();
@@ -8252,6 +8250,8 @@ impl View {
                 flag: flag.clone(),
             },
         );
+        let challenge_view =
+            dot_challenge_hold::ObservationChallengeViewPin::capture(self, Selection::Room(room));
         let worker_flag = flag.clone();
         let task = cx.background_executor().spawn(async move {
             Adapter::for_account(&a)?.dot_history_catch_up(
@@ -8268,9 +8268,12 @@ impl View {
                 this.group_observation_leases.remove(&member);
                 if !this.busy.get(&member).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
                 let callback_current=!flag.load(Ordering::Acquire) && this.selection==Selection::Room(room) && this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation);
-                let reported_challenge=callback_current && result.as_ref().err().is_some_and(|e|this.record_dot_challenge(&challenge_pin,Some(&flag),e));
+                let marker=matches!(&result,Err(Error::DotChallenge));
+                if callback_current && marker {
+                    this.record_observation_challenge(&challenge_pin,&flag,&Error::DotChallenge,&challenge_view);
+                }
                 this.busy.remove(&member);
-                if !callback_current {this.group_observed_unread.discard_member_baseline(room,member,generation);cx.notify();return;}
+                if !callback_current || marker {this.group_observed_unread.discard_member_baseline(room,member,generation);cx.notify();return;}
                 let merged=(||->conclave::Result<_>{
                     let mut next=this.data.clone();
                     let scan=result?;
@@ -8306,15 +8309,7 @@ impl View {
                         }
                     },
                     Err(e)=>{
-                        if reported_challenge {
-                            this.group_observed_unread.discard_member_baseline(room,member,generation);
-                            this.status="Dot member challenge reported; automatic observation paused for this member only. No automatic retry.".into();
-                        } else if matches!(&e,Error::DotChallenge) {
-                            this.group_observed_unread.discard_member_baseline(room,member,generation);
-                            this.status="Stale Dot challenge observation discarded; no new account pause.".into();
-                        } else {
-                            this.status=format!("Group member observation stopped: {e}");this.set_group_watch(None);
-                        }
+                        this.status=format!("Group member observation stopped: {e}");this.set_group_watch(None);
                     },
                 }
                 cx.notify();

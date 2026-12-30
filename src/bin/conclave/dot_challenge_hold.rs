@@ -251,6 +251,52 @@ impl ManagementReadViewPin {
     }
 }
 
+/// Captured original presentation scope only. Ownership/credential/lease
+/// evidence remains the actual observation worker, not this UI token.
+pub(super) struct ObservationChallengeViewPin {
+    view: ManagementReadViewPin,
+    expected_selection: Selection,
+    live_subscription: bool,
+}
+impl ObservationChallengeViewPin {
+    pub(super) fn capture(view: &View, expected_selection: Selection) -> Self {
+        Self {
+            view: ManagementReadViewPin::capture(view),
+            expected_selection,
+            live_subscription: false,
+        }
+    }
+    pub(super) fn capture_live(view: &View, account: Id) -> Self {
+        Self {
+            live_subscription: true,
+            ..Self::capture(view, Selection::Account(account))
+        }
+    }
+    fn visible(&self, view: &View) -> bool {
+        let original = &self.view;
+        original.selection == self.expected_selection
+            && view.selection == original.selection
+            && view.dot_pane == original.pane
+            && view.workbench_page == original.page
+            && view.workbench_page == WorkbenchPage::Chat
+            && view.workbench_section_closed.is_none()
+            && view.group_management == original.group_management
+            && view.profile_switch_route_generation == original.navigation
+            && view.app_settings_scope_generation == original.settings
+            && !view.app_settings_open
+            && !view.adding
+            && !view.room_creating
+            && !view.vault_busy
+            && view.command_palette.is_none()
+            && view.workbench_tool.is_none()
+            && view.saved_document.is_none()
+            && view.direct_reader.is_none()
+            && view.memory_migration_dialog.is_none()
+            && (!self.live_subscription
+                || matches!(self.expected_selection, Selection::Account(id) if !view.busy.contains_key(&id)))
+    }
+}
+
 impl View {
     /// Admission accepts only an actual typed challenge from the owning live
     /// worker. This session-only hold is independent of durable run history.
@@ -284,6 +330,33 @@ impl View {
         self.invalidate_paused_schedule_run_review();
         self.status = HELD_STATUS.into();
         true
+    }
+    /// Existing automatic/manual observation callback owns its original
+    /// lease and route. A hidden result may still hold that local account,
+    /// but cannot replace another view's status. No claim that a failed
+    /// durable pause survives restart.
+    pub(super) fn record_observation_challenge(
+        &mut self,
+        pin: &WorkerRoutePin,
+        lease: &Arc<AtomicBool>,
+        error: &Error,
+        view: &ObservationChallengeViewPin,
+    ) {
+        let prior_status = self.status.clone();
+        let visible = view.visible(self);
+        if !self.record_dot_challenge(pin, Some(lease), error) {
+            return;
+        }
+        self.status = if !visible {
+            prior_status
+        } else if self
+            .dot_challenge_holds
+            .schedule_pause_pending(pin.account().id)
+        {
+            "Dot challenge reported. Observation stopped; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No automatic retry.".into()
+        } else {
+            "Dot challenge reported. Automatic observation and schedules paused for this account only. Complete verification on the official ChatGPT site if requested. No automatic retry.".into()
+        };
     }
     /// The caller has proved the exact current read operation and still owns
     /// its registered worker. Only a typed first-party challenge is evidence;
