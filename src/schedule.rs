@@ -2751,6 +2751,374 @@ mod tests {
     }
 
     #[test]
+    fn typed_challenge_pause_preserves_live_claim_and_requires_exact_callback() {
+        let (_dir, store, mut state, credentials, sid, aid, _same) = challenge_fixture(Some(10));
+        let dispatch = store
+            .claim_due(&mut state, sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        let mut leases = BTreeMap::new();
+        let worker = store
+            .admit_schedule_worker(&mut state, &credentials, &mut leases, dispatch, MINUTE)
+            .unwrap()
+            .unwrap();
+        let original = state.clone();
+        let bytes = std::fs::read(store.path()).unwrap();
+        let actual = worker.pin.cancellation();
+        let replacement = Arc::new(AtomicBool::new(false));
+        for e in [
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(429),
+            Error::Protocol,
+            Error::Transport,
+        ] {
+            assert!(
+                store
+                    .pause_dot_challenge_schedules(
+                        &mut state,
+                        &credentials,
+                        &worker.pin,
+                        leases.get(&aid),
+                        &e
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut state,
+                    &credentials,
+                    &worker.pin,
+                    Some(&replacement),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut state,
+                    &credentials,
+                    &worker.pin,
+                    None,
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        let mut changed_credentials = credentials.clone();
+        changed_credentials.set(aid, "changed".into()).unwrap();
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut state,
+                    &changed_credentials,
+                    &worker.pin,
+                    leases.get(&aid),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        let count = store
+            .pause_dot_challenge_schedules(
+                &mut state,
+                &credentials,
+                &worker.pin,
+                leases.get(&aid),
+                &Error::DotChallenge,
+            )
+            .unwrap();
+        assert_eq!(count, 5);
+        for old in &original.schedules {
+            let mut expected = old.clone();
+            if old.target.id == aid {
+                expected.pause();
+            }
+            assert_eq!(
+                state.schedules.iter().find(|s| s.id == old.id).unwrap(),
+                &expected
+            );
+        }
+        assert_eq!(state.messages(aid), original.messages(aid));
+        assert_eq!(state.messages(aid)[0].delivery, Delivery::Sending);
+        assert!(
+            state
+                .schedules
+                .iter()
+                .find(|s| s.id == sid)
+                .unwrap()
+                .pending()
+        );
+        assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &actual));
+        assert!(!actual.load(std::sync::atomic::Ordering::Acquire));
+        // Original active worker's actual completion remains authoritative.
+        let completion = synthetic_completion(worker, Err(Error::DotChallenge));
+        assert_eq!(
+            completion.current_dot_challenge_account(&state, &credentials, &leases),
+            Some(aid)
+        );
+        let report = store
+            .complete_schedule_worker_report(
+                &mut state,
+                &credentials,
+                &mut leases,
+                completion,
+                MINUTE + 1,
+            )
+            .unwrap();
+        assert_eq!(
+            report,
+            ScheduleCompletionReport {
+                outcome: Outcome::Unknown,
+                challenge_account: Some(aid)
+            }
+        );
+        assert_eq!(state.messages(aid)[0].delivery, Delivery::Unknown);
+        assert!(leases.is_empty());
+    }
+
+    #[test]
+    fn schedule_challenge_report_distinguishes_current_evidence_stale_and_save_failure() {
+        for scenario in 0..4 {
+            let (_dir, store, mut state, mut credentials, sid, aid, _same) =
+                challenge_fixture(Some(10));
+            let dispatch = store
+                .claim_due(&mut state, sid, MINUTE, false, true)
+                .unwrap()
+                .unwrap();
+            let mut leases = BTreeMap::new();
+            let worker = store
+                .admit_schedule_worker(&mut state, &credentials, &mut leases, dispatch, MINUTE)
+                .unwrap()
+                .unwrap();
+            let own = worker.pin.cancellation();
+            let mut completion = synthetic_completion(
+                worker,
+                if scenario == 1 {
+                    Err(Error::Http(403))
+                } else {
+                    Err(Error::DotChallenge)
+                },
+            );
+            match scenario {
+                0 => credentials.set(aid, "new-generation".into()).unwrap(),
+                2 => completion.dispatch.message.text = "forged claim".into(),
+                3 => {
+                    let mut newer = state.clone();
+                    newer
+                        .accounts
+                        .iter_mut()
+                        .find(|a| a.id != aid)
+                        .unwrap()
+                        .name = "newer".into();
+                    store.save(&newer).unwrap();
+                }
+                _ => {}
+            }
+            let bytes = std::fs::read(store.path()).unwrap();
+            assert_eq!(
+                completion.current_dot_challenge_account(&state, &credentials, &leases),
+                (scenario == 3).then_some(aid)
+            );
+            let report = store.complete_schedule_worker_report(
+                &mut state,
+                &credentials,
+                &mut leases,
+                completion,
+                MINUTE + 1,
+            );
+            if scenario >= 2 {
+                assert!(report.is_err());
+                assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+                assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &own));
+            } else {
+                assert_eq!(
+                    report.unwrap(),
+                    ScheduleCompletionReport {
+                        outcome: if scenario == 0 {
+                            Outcome::Unknown
+                        } else {
+                            Outcome::Failed
+                        },
+                        challenge_account: None
+                    }
+                );
+                assert!(leases.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn initial_loaded_prior_challenge_pause_and_zero_count_do_not_rewrite_stale_disk() {
+        let (_dir, store, mut state, credentials, sid, aid, _same) = challenge_fixture(Some(10));
+        let dispatch = store
+            .claim_due(&mut state, sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        let raw_state = state;
+        drop(dispatch);
+        let path = store.path().to_owned();
+        drop(store);
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut recovered = store.load().unwrap();
+        assert_eq!(recovered.messages(aid)[0].delivery, Delivery::Unknown);
+        let pin = WorkerRoutePin::capture(&recovered, &credentials, aid, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        let before = std::fs::read(&path).unwrap();
+        let mut stale = raw_state;
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut stale,
+                    &credentials,
+                    &pin,
+                    Some(&lease),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let count = store
+            .pause_dot_challenge_schedules(
+                &mut recovered,
+                &credentials,
+                &pin,
+                Some(&lease),
+                &Error::DotChallenge,
+            )
+            .unwrap();
+        assert_eq!(count, 5);
+        assert_eq!(recovered.messages(aid)[0].delivery, Delivery::Unknown);
+        assert_eq!(
+            recovered
+                .schedules
+                .iter()
+                .find(|s| s.id == sid)
+                .unwrap()
+                .history[0]
+                .outcome,
+            Outcome::Unknown
+        );
+        let now = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut recovered,
+                    &credentials,
+                    &pin,
+                    Some(&lease),
+                    &Error::DotChallenge
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), now);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+        let mut newer = recovered.clone();
+        newer.resume_schedule(sid, MINUTE + 1).unwrap();
+        store.save(&newer).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut recovered,
+                    &credentials,
+                    &pin,
+                    Some(&lease),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), after);
+        assert!(
+            newer
+                .schedules
+                .iter()
+                .find(|s| s.id == sid)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn typed_challenge_pause_rejects_wrong_provider_missing_credentials_and_changed_route() {
+        let (_dir, store, mut state, credentials, _sid, aid, _same) = challenge_fixture(Some(10));
+        let without = Credentials::default();
+        let pin = WorkerRoutePin::capture(&state, &without, aid, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        let bytes = std::fs::read(store.path()).unwrap();
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut state,
+                    &without,
+                    &pin,
+                    Some(&lease),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        let canceled =
+            WorkerRoutePin::capture(&state, &credentials, aid, RouteUse::Direct).unwrap();
+        let canceled_lease = canceled.cancellation();
+        canceled_lease.store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut state,
+                    &credentials,
+                    &canceled,
+                    Some(&canceled_lease),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        let pin = WorkerRoutePin::capture(&state, &credentials, aid, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        state.account_mut(aid).unwrap().remote_room = Some("changed-route".into());
+        store.save(&state).unwrap();
+        let bytes = std::fs::read(store.path()).unwrap();
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut state,
+                    &credentials,
+                    &pin,
+                    Some(&lease),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        let (_dir, store, mut state, credentials, _sid, aid) = worker_fixture();
+        let pin = WorkerRoutePin::capture(&state, &credentials, aid, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        let bytes = std::fs::read(store.path()).unwrap();
+        assert!(
+            store
+                .pause_dot_challenge_schedules(
+                    &mut state,
+                    &credentials,
+                    &pin,
+                    Some(&lease),
+                    &Error::DotChallenge
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+    }
+
+    #[test]
     fn current_dot_challenge_retires_exact_claim_unknown_and_pauses_only_local_account() {
         let (_dir, store, mut state, credentials, sid, aid, same) = challenge_fixture(Some(10));
         let dispatch = store
