@@ -569,6 +569,8 @@ mod tests {
                 alias.account(b.id).unwrap()
             ));
             assert!(!allowed(&alias, &a));
+            // Persist the actual invalidation before the later queue CAS.
+            store.save(&alias).unwrap();
             // Isolate stale schedule rejection from stale queue rejection.
             let mut scheduled_only = alias.clone();
             store

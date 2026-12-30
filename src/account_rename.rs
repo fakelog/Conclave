@@ -433,6 +433,10 @@ label",
         let q = title_dot(&mut queue_only, "Queued", "q");
         let other = title_dot(&mut queue_only, "Other", "other");
         keys.set(q, "synthetic-queue".into()).unwrap();
+        let queue_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(queue_dir.path().join("queue.json"))
+            .lock()
+            .unwrap();
         store.save(&queue_only).unwrap();
         store
             .enqueue_dot_unsent(&mut queue_only, q, &keys, "parked".into())

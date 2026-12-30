@@ -996,6 +996,400 @@ mod tests {
         assert_eq!(state.dot_unsent.items()[0].text(), "private unsent");
     }
     #[test]
+    fn exact_queue_mutations_and_ordinary_save_reject_stale_clones() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let empty = state.clone();
+        let first = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "first".into())
+            .unwrap();
+        let mut stale_empty = empty;
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.save(&stale_empty).is_err());
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut stale_empty, b, &credentials, "stale append".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let second = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "second".into())
+            .unwrap();
+        let mut stale = state.clone();
+        let old_review = stale.preview_dot_unsent(a, &credentials).unwrap();
+        store
+            .move_dot_unsent(&mut state, a, second, QueueMove::Up)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.save(&stale).is_err());
+        assert!(
+            store
+                .move_dot_unsent(&mut stale, a, second, QueueMove::Up)
+                .is_err()
+        );
+        assert!(store.cancel_dot_unsent(&mut stale, a, first, true).is_err());
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut stale,
+                    &credentials,
+                    &old_review,
+                    old_review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        assert!(stale.messages(a).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // No ordinary mechanism can rewrite text/revision, even if the
+        // replacement remains structurally valid.
+        for mutation in 0..3 {
+            let mut changed = state.clone();
+            match mutation {
+                0 => changed.dot_unsent.items[0].text = "edited outside queue".into(),
+                1 => changed.dot_unsent.items[0].revision = Id::new_v4(),
+                _ => {
+                    changed.dot_unsent.items[0].route_invalidated = true;
+                    changed.dot_unsent.items[0].revision = Id::new_v4();
+                }
+            }
+            assert!(store.save(&changed).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        // Unrelated regular persistence stays legal.
+        state.account_mut(b).unwrap().name = "Other renamed".into();
+        store.save(&state).unwrap();
+        let mut stale_claim = state.clone();
+        let second_review = state.preview_dot_unsent(a, &credentials).unwrap();
+        let claim = store
+            .claim_dot_unsent(
+                &mut state,
+                &credentials,
+                &second_review,
+                second_review.approval_sha256(),
+                false,
+            )
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(claim.message_id(), second);
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut stale_claim,
+                    &credentials,
+                    &second_review,
+                    second_review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        assert!(store.save(&stale_claim).is_err());
+        assert!(stale_claim.messages(a).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut stale_finish = state.clone();
+        let still_sending = QueueClaim {
+            target: claim.target.clone(),
+            message: claim.message.clone(),
+            generation: claim.generation,
+        };
+        store
+            .finish_dot_unsent_claim(&mut state, &credentials, claim, Err(Error::Local))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .finish_dot_unsent_claim(
+                    &mut stale_finish,
+                    &credentials,
+                    still_sending,
+                    Err(Error::Local)
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let stale_cancel = state.clone();
+        store.cancel_dot_unsent(&mut state, a, first, true).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.save(&stale_cancel).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(state.dot_unsent.is_empty());
+    }
+
+    #[test]
+    fn ordinary_route_invalidation_is_exact_irreversible_and_never_reorders() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("queue.json")).lock().unwrap();
+        let first = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "first".into())
+            .unwrap();
+        let other = store
+            .enqueue_dot_unsent(&mut state, b, &credentials, "other".into())
+            .unwrap();
+        let stale = state.clone();
+        let room = state
+            .create_owned_room("Group", vec![a, b], crate::RoomMode::Manual)
+            .unwrap();
+        for mutation in 0..4 {
+            let mut invalid = state.clone();
+            match mutation {
+                0 => invalid.dot_unsent.items[0].text = "altered".into(),
+                1 => invalid.dot_unsent.items[0].credential_generation = None,
+                2 => invalid.dot_unsent.items[0].revision = stale.dot_unsent.items[0].revision,
+                _ => invalid.dot_unsent.items.swap(0, 1),
+            }
+            assert!(store.save(&invalid).is_err());
+        }
+        store.save(&state).unwrap();
+        assert_eq!(items(&state, a), vec![first]);
+        assert_eq!(items(&state, b), vec![other]);
+        assert!(state.dot_unsent.items.iter().all(|i| i.route_invalidated));
+        state.remove_owned_member(room, a).unwrap();
+        store.save(&state).unwrap();
+        assert!(store.save(&stale).is_err());
+        let mut rearmed = state.clone();
+        rearmed.dot_unsent.items[0].route_invalidated = false;
+        rearmed.dot_unsent.items[0].revision = Id::new_v4();
+        assert!(store.save(&rearmed).is_err());
+        assert!(state.preview_dot_unsent(a, &credentials).is_err());
+    }
+
+    #[test]
+    fn initial_load_queue_recovery_witness_consumed_and_never_reissued_after_write() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let first = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "possibly sent".into())
+            .unwrap();
+        let second = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "remaining".into())
+            .unwrap();
+        let review = state.preview_dot_unsent(a, &credentials).unwrap();
+        let _claim = store
+            .claim_dot_unsent(
+                &mut state,
+                &credentials,
+                &review,
+                review.approval_sha256(),
+                false,
+            )
+            .unwrap();
+        let mut same_store_recovered = store.load().unwrap();
+        assert_eq!(
+            same_store_recovered.messages(a)[0].delivery,
+            Delivery::Unknown
+        );
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .cancel_dot_unsent(&mut same_store_recovered, a, second, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(store);
+
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut old_raw = state;
+        let mut recovered = store.load().unwrap();
+        assert_eq!(recovered.messages(a)[0].id, first);
+        assert_eq!(recovered.messages(a)[0].delivery, Delivery::Unknown);
+        assert!(
+            store
+                .cancel_dot_unsent(&mut old_raw, a, second, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut stale_recovered = recovered.clone();
+        store
+            .cancel_dot_unsent(&mut recovered, a, second, true)
+            .unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut stale_recovered, b, &credentials, "stale".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), after);
+        assert!(recovered.dot_unsent.is_empty());
+
+        // Initial load from a file with no queue also permits first enqueue
+        // after crash recovery of a Sending row; not only queue removals.
+        let mut pending = recovered.clone();
+        pending
+            .append(
+                b,
+                Message::new(
+                    Role::User,
+                    "other uncertain".into(),
+                    None,
+                    Delivery::Sending,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store.save(&pending).unwrap();
+        drop(store);
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.messages(b)[0].delivery, Delivery::Unknown);
+        assert!(loaded.dot_unsent.is_empty());
+        store
+            .enqueue_dot_unsent(&mut loaded, b, &credentials, "fresh".into())
+            .unwrap();
+        assert_eq!(loaded.messages(b)[0].delivery, Delivery::Unknown);
+        assert_eq!(loaded.dot_unsent.items.len(), 1);
+    }
+
+    #[test]
+    fn initial_recovery_witness_never_accepts_changed_raw_or_intervening_save() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        state
+            .append(
+                a,
+                Message::new(Role::User, "uncertain".into(), None, Delivery::Sending).unwrap(),
+            )
+            .unwrap();
+        store.save(&state).unwrap();
+        drop(store);
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut recovered = store.load().unwrap();
+        let mut changed_raw = state.clone();
+        changed_raw.account_mut(b).unwrap().name = "changed".into();
+        // Deliberate test-only external file mutation. No digest fallback
+        // is allowed when initial raw bytes no longer match.
+        std::fs::write(&path, serde_json::to_vec_pretty(&changed_raw).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut recovered, b, &credentials, "blocked".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Explicit ordinary save of the exact currently recovered queue
+        // clears the witness; even raw byte ABA can't reactivate it.
+        store.save(&changed_raw).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut recovered, b, &credentials, "blocked again".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn first_enqueue_bootstrap_only_for_genuinely_absent_workspace() {
+        let (mut state, credentials, a, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&state).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut state, a, &credentials, "must not recreate".into())
+                .is_err()
+        );
+        assert!(!path.exists());
+        assert!(state.dot_unsent.is_empty());
+        store.save(&state).unwrap();
+        drop(store);
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut loaded = store.load().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            store
+                .enqueue_dot_unsent(
+                    &mut loaded,
+                    a,
+                    &credentials,
+                    "must not recreate loaded".into()
+                )
+                .is_err()
+        );
+        assert!(!path.exists());
+        assert!(loaded.dot_unsent.is_empty());
+        drop(store);
+        let store = Store::new(path.clone()).lock().unwrap();
+        store
+            .enqueue_dot_unsent(&mut loaded, a, &credentials, "genuine bootstrap".into())
+            .unwrap();
+        assert_eq!(loaded.dot_unsent.items.len(), 1);
+    }
+
+    #[test]
+    fn ordinary_save_rejects_duplicate_and_malformed_raw_queue_witnesses() {
+        let (mut state, credentials, a, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "fixture".into())
+            .unwrap();
+        let valid = std::fs::read(&path).unwrap();
+        let mut duplicate = String::from_utf8(valid.clone()).unwrap();
+        assert_eq!(duplicate.pop(), Some('}'));
+        duplicate.push_str(r#","dot_unsent":{"items":[]}}"#);
+        let mut malformed: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        malformed["dot_unsent"]["items"][0]["revision"] = serde_json::json!(Id::nil());
+        let malformed = serde_json::to_vec(&malformed).unwrap();
+        for bytes in [duplicate.into_bytes(), malformed] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(store.save(&state).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::write(&path, &valid).unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+    }
+
+    #[test]
+    fn concurrent_exact_claim_admits_only_one_stale_snapshot() {
+        let (mut state, credentials, a, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("queue.json")).lock().unwrap();
+        let id = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "one claim".into())
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (x, y) = std::thread::scope(|scope| {
+            let race = || {
+                let mut state = state.clone();
+                let review = state.preview_dot_unsent(a, &credentials).unwrap();
+                barrier.wait();
+                store
+                    .claim_dot_unsent(
+                        &mut state,
+                        &credentials,
+                        &review,
+                        review.approval_sha256(),
+                        false,
+                    )
+                    .is_ok()
+            };
+            let x = scope.spawn(race);
+            let y = scope.spawn(race);
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert_ne!(x, y);
+        // Read the literal persisted bytes, not the recovered load view.
+        let persisted: Snapshot =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        assert!(persisted.dot_unsent.is_empty());
+        assert_eq!(persisted.messages(a).len(), 1);
+        assert_eq!(persisted.messages(a)[0].id, id);
+        assert_eq!(persisted.messages(a)[0].delivery, Delivery::Sending);
+    }
+
+    #[test]
     fn credential_fence_rebases_old_cloned_generation() {
         let (mut state, mut credentials, a, _) = fixture();
         let stale = credentials.clone();
