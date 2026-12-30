@@ -46,6 +46,7 @@ impl PageReview {
 
 struct PagePending {
     id: Id,
+    review: Id,
     scope: PageScope,
     cancel: Arc<AtomicBool>,
 }
@@ -271,6 +272,7 @@ impl View {
         let Some(review) = self.dot_page_draft.take() else {
             return;
         };
+        let review_id = review.pin.id;
         self.clear_page_review();
         self.dot_library_observed = None;
         self.dot_page_title
@@ -281,6 +283,7 @@ impl View {
         self.busy.insert(id, cancel.clone());
         self.page_editor.pending = Some(PagePending {
             id: operation,
+            review: review_id,
             scope: scope.clone(),
             cancel: cancel.clone(),
         });
@@ -306,27 +309,87 @@ impl View {
             });
             (pin, result)
         });
-        cx.spawn_in(w,async move|weak,cx|{
-            let (pin,result)=task.await;
-            let _=weak.update_in(cx,|this,w,cx|{
-                let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
-                if !this.page_editor.pending.as_ref().is_some_and(|p|p.id==operation&&p.scope==scope&&pin.owns_lease(Some(&p.cancel))){
-                    cx.notify();return;
-                }
-                this.page_editor.pending=None;
-                if current.is_err()||this.page_scope(id).as_ref()!=Some(&scope)
-                    || w.has_active_dialog(cx)||w.has_active_sheet(cx)
-                {
-                    this.status="Page creation not confirmed in current scope. Read library before another creation; no retry.".into();
-                    cx.notify();return;
-                }
-                this.status=match result{
-                    Ok(receipt)=>format!("Page accepted: {} • {}. Refresh account library.",receipt.id,receipt.requested_title),
-                    Err(e)=>format!("Page creation not confirmed: {e}. Read library before trying again; no retry."),
-                };
-                cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let (pin, result) = task.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                this.finish_dot_page_create(&pin, &scope, (operation, review_id), result, w, cx);
             });
-        }).detach();
+        })
+        .detach();
+    }
+    fn finish_dot_page_create(
+        &mut self,
+        pin: &WorkerRoutePin,
+        scope: &PageScope,
+        operation_review: (Id, Id),
+        result: conclave::Result<PageReceipt>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = scope.account.id;
+        let lease = self.busy.get(&id).cloned();
+        let exact_pending = self.page_editor.pending.as_ref().is_some_and(|p| {
+            (p.id, p.review) == operation_review
+                && &p.scope == scope
+                && pin.owns_lease(Some(&p.cancel))
+        });
+        if matches!(&result, Err(Error::DotChallenge)) {
+            if !pin.owns_lease(lease.as_ref()) {
+                return;
+            }
+            let visible =
+                !w.has_active_dialog(cx) && !w.has_active_sheet(cx) && !w.has_active_prompt();
+            let prior_status = self.status.clone();
+            let challenged = exact_pending
+                && pin.account() == &scope.account
+                && self.page_scope(id).as_ref() == Some(scope)
+                && self.record_dot_challenge(pin, lease.as_ref(), &Error::DotChallenge);
+            let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+            if exact_pending {
+                self.page_editor.pending = None;
+            }
+            if challenged {
+                if visible {
+                    self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                        "Dot challenge reported. Page creation unconfirmed; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No automatic refresh or retry.".into()
+                    } else {
+                        "Dot challenge reported. Page creation unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. Read the account library explicitly before considering another creation. No automatic refresh or retry.".into()
+                    };
+                } else {
+                    self.status = prior_status;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let Some(current) = pin.retire_callback(&self.data, &self.credentials, &mut self.busy)
+        else {
+            return;
+        };
+        if !exact_pending {
+            cx.notify();
+            return;
+        }
+        self.page_editor.pending = None;
+        if current.is_err()
+            || self.page_scope(id).as_ref() != Some(scope)
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+        {
+            self.status="Page creation not confirmed in current scope. Read library before another creation; no retry.".into();
+            cx.notify();
+            return;
+        }
+        self.status = match result {
+            Ok(receipt) => format!(
+                "Page accepted: {} • {}. Refresh account library.",
+                receipt.id, receipt.requested_title
+            ),
+            Err(e) => format!(
+                "Page creation not confirmed: {e}. Read library before trying again; no retry."
+            ),
+        };
+        cx.notify();
     }
     pub(super) fn page_create_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
         let pin = self.page_form_pin(id, cx);

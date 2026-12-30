@@ -4,7 +4,7 @@ use super::*;
 use conclave::{
     MemberEpoch,
     active_route::{RouteUse, WorkerRoutePin},
-    dot::{DeleteDraft, DeleteKind, LibraryNode, Profile},
+    dot::{DeleteDraft, DeleteKind, DeleteReceipt, LibraryNode, Profile},
     room_ownership::RoomOwner,
 };
 use gpui_kit::component::WindowExt as _;
@@ -445,6 +445,17 @@ impl View {
             });
             (worker, result)
         });
+        if pin.row.row.kind() == DeleteKind::Page {
+            let approved = pin.clone();
+            cx.spawn_in(w, async move |weak, cx| {
+                let (worker, result) = job.await;
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    this.finish_page_delete_apply(&worker, &approved, result, w, cx);
+                });
+            })
+            .detach();
+            return true;
+        }
         cx.spawn(async move|weak,cx|{
             let (worker,result)=job.await;
             let _=weak.update(cx,|this,cx|{
@@ -458,6 +469,64 @@ impl View {
             });
         }).detach();
         true
+    }
+    /// Only the consumed exact Library Page approval. The roster was
+    /// intentionally cleared at dispatch; never substitute a newer row or
+    /// a candidate profile for the original selected account operation.
+    fn finish_page_delete_apply(
+        &mut self,
+        worker: &WorkerRoutePin,
+        approved: &DeleteReviewPin,
+        result: conclave::Result<DeleteReceipt>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = &approved.row.scope;
+        let id = scope.account.id;
+        let lease = self.busy.get(&id).cloned();
+        if matches!(&result, Err(Error::DotChallenge)) {
+            if !worker.owns_lease(lease.as_ref()) {
+                return;
+            }
+            let prior_status = self.status.clone();
+            let visible =
+                !w.has_active_dialog(cx) && !w.has_active_sheet(cx) && !w.has_active_prompt();
+            let challenged = approved.row.row.kind() == DeleteKind::Page
+                && worker.account() == &scope.account
+                && self.dot_delete_scope(id, DeleteKind::Page).as_ref() == Some(scope)
+                && self.record_dot_challenge(worker, lease.as_ref(), &Error::DotChallenge);
+            let _ = worker.retire_callback(&self.data, &self.credentials, &mut self.busy);
+            if challenged {
+                if visible {
+                    self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                        "Dot challenge reported. Page deletion unconfirmed; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No automatic refresh or retry.".into()
+                    } else {
+                        "Dot challenge reported. Page deletion unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. Read the account library explicitly before considering another deletion. No automatic refresh or retry.".into()
+                    };
+                } else {
+                    self.status = prior_status;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let Some(current) = worker.retire_callback(&self.data, &self.credentials, &mut self.busy)
+        else {
+            return;
+        };
+        let result = current.and(result);
+        if self.dot_delete_scope(id, DeleteKind::Page).as_ref() == Some(scope) {
+            self.status = match result {
+                Ok(r) => format!(
+                    "Deletion request accepted (HTTP {}), completion not proven. Refresh roster; no automatic selection.",
+                    r.http_status
+                ),
+                Err(e) => {
+                    format!("Deletion not confirmed: {e}. Refresh roster before any manual retry.")
+                }
+            };
+        }
+        cx.notify();
     }
     pub(super) fn dot_delete_review_panel(
         &self,
