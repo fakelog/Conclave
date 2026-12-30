@@ -373,6 +373,21 @@ pub struct ReplyCompletion {
     result: Result<SendOutcome>,
 }
 impl ReplyCompletion {
+    /// The original immutable text-reply claim only, after actual typed
+    /// challenge evidence and exact account/target/credential validation.
+    pub(crate) fn current_challenge_message_for(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        account: &Account,
+    ) -> Option<&Message> {
+        (self.current_dot_challenge_account(state, credentials) == Some(account.id)
+            && credentials
+                .get(account.id)
+                .is_some_and(|secret| self.claim.exact(account, secret.as_str())))
+        .then_some(&self.claim.message)
+    }
+
     /// Current local claim evidence only; the caller must also validate the
     /// actual original worker route and lease before retiring that worker.
     pub fn current_dot_challenge_account(

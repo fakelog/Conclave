@@ -1,7 +1,8 @@
-//! Atomic retirement of one exact ordinary Direct attachment challenge.
+//! Atomic retirement of exact Direct attachment or reviewed reply challenges.
 use crate::{
     Credentials, Delivery, Error, Message, Provider, Result, Role, SendOutcome, Snapshot, Store,
     active_route::{RouteUse, WorkerRoutePin},
+    dot_reply_send::ReplyCompletion,
     dot_upload::{FileSendDiagnostic, FileSendReport, ReplyFileCompletion, SignedFileCompletion},
 };
 use std::sync::{Arc, atomic::AtomicBool};
@@ -142,7 +143,45 @@ impl Store {
         )
     }
 
+    /// Exact text-only reply challenge; the original reviewed reply
+    /// journal is kept, never reinterpreted as plain text or attachments.
+    pub fn finish_dot_reply_challenge(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        completion: &ReplyCompletion,
+    ) -> Result<usize> {
+        let expected = completion
+            .current_challenge_message_for(state, credentials, pin.account())
+            .ok_or(Error::Conflict)?;
+        if expected.dot_reply_send.is_none()
+            || expected.dot_file_upload.is_some()
+            || expected.dot_image_approval.is_some()
+            || expected.image.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        self.finish_exact_direct_challenge(state, credentials, pin, lease, expected, None)
+    }
+
     fn finish_dot_attachment_challenge(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        expected: &Message,
+        diagnostic: Option<FileSendDiagnostic>,
+    ) -> Result<usize> {
+        if expected.dot_reply_send.is_some() {
+            return Err(Error::Conflict);
+        }
+        self.finish_exact_direct_challenge(state, credentials, pin, lease, expected, diagnostic)
+    }
+
+    fn finish_exact_direct_challenge(
         &self,
         state: &mut Snapshot,
         credentials: &Credentials,
@@ -160,7 +199,6 @@ impl Store {
             || expected.delivery != Delivery::Sending
             || expected.member.is_some()
             || expected.remote_id.is_some()
-            || expected.dot_reply_send.is_some()
             || expected.dot_observation.is_some()
             || expected.outbox_reviewed_at_ms.is_some()
             || expected.final_deliverable
