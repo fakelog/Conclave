@@ -763,13 +763,26 @@ mod challenge_tests {
             std::thread::Builder::new()
                 .name(format!("goal-read-challenge-{mode}"))
                 .stack_size(64 * 1024 * 1024)
-                .spawn(move || exercise(mode))
+                .spawn(move || exercise(mode, false))
                 .unwrap()
                 .join()
                 .unwrap();
         }
     }
-    fn exercise(mode: u8) {
+    #[::core::prelude::v1::test]
+    fn native_goal_apply_exact_current_challenge_unconfirmed_or_stale_no_hold() {
+        for mode in 0..9u8 {
+            std::thread::Builder::new()
+                .name(format!("goal-apply-challenge-{mode}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(mode, true))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise(mode: u8, applying: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         let store = Store::new(path.clone()).lock().unwrap();
@@ -856,7 +869,45 @@ mod challenge_tests {
                     WorkerRoutePin::capture(&v.data, &v.credentials, aid, RouteUse::Management)
                         .unwrap();
                 let flag = pin.cancellation();
+                let approved = if applying {
+                    // Use the real local editor's source, preview and exact
+                    // single-use review for both Set and Clear. Its actual
+                    // background transport is never started in this fixture.
+                    let before = GoalObservation {
+                        profile: scope.account.remote_profile.clone().unwrap(),
+                        room: scope.account.remote_room.clone().unwrap(),
+                        thread: "fixture-thread".into(),
+                        goal: Some("prior goal".into()),
+                    };
+                    v.goal_install_observation(scope.clone(), before).unwrap();
+                    v.dot_goal_draft
+                        .update(cx, |i, cx| i.set_value("new goal", w, cx));
+                    v.goal_editor_form_changed(cx);
+                    let preview = v.goal_preview_pin(aid, mode % 2 == 0, cx).unwrap();
+                    v.preview_dot_goal(&preview, w, cx);
+                    let approved = v.goal_review_pin(cx).unwrap();
+                    assert!(v.goal_review_current(&approved, cx));
+                    assert_eq!(
+                        approved.desired.as_deref(),
+                        if mode % 2 == 0 {
+                            None
+                        } else {
+                            Some("new goal")
+                        }
+                    );
+                    let (_, change) = v.dot_goal_change.take().unwrap();
+                    assert_eq!(change.before(), &approved.preview.observed.prior);
+                    assert_eq!(change.desired(), approved.desired.as_deref());
+                    Some(approved)
+                } else {
+                    None
+                };
                 let operation = v.begin_goal_operation(scope.clone(), &pin);
+                if applying {
+                    v.dot_goal_draft.update(cx, |i, cx| i.set_value("", w, cx));
+                    v.goal_editor_form_changed(cx);
+                    assert!(v.goal_review_pin(cx).is_none());
+                }
                 let worker = GoalReadWorker {
                     scope,
                     operation,
@@ -903,17 +954,17 @@ mod challenge_tests {
                 }
                 v.status = "unchanged fixture status".into();
                 let raw = std::fs::read(&path).unwrap();
-                v.finish_goal_read(
-                    &pin,
-                    worker,
-                    Err(if mode == 2 {
-                        Error::Http(403)
-                    } else {
-                        Error::DotChallenge
-                    }),
-                    w,
-                    cx,
-                );
+                let result = Err(if mode == 2 {
+                    Error::Http(403)
+                } else {
+                    Error::DotChallenge
+                });
+                if let Some(review) = approved {
+                    assert!(v.goal_editor.review.is_none());
+                    v.finish_goal_apply(&pin, GoalApplyWorker { review, operation }, result, w, cx);
+                } else {
+                    v.finish_goal_read(&pin, worker, result, w, cx);
+                }
                 assert!(
                     v.goal_editor.observation.is_none()
                         && v.goal_editor.review.is_none()
@@ -954,10 +1005,22 @@ mod challenge_tests {
                     assert_eq!(v.data.schedules, schedules_before);
                     assert_eq!(std::fs::read(&path).unwrap(), raw);
                     if mode == 2 {
-                        assert!(v.status.contains("Goal not observed"));
+                        assert!(v.status.contains(if applying {
+                            "Goal change not confirmed"
+                        } else {
+                            "Goal not observed"
+                        }));
                     } else {
                         assert_eq!(v.status, "unchanged fixture status");
                     }
+                }
+                if applying && matches!(mode, 0 | 1 | 8) {
+                    assert!(v.status.contains("Goal change unconfirmed"));
+                    assert!(v.status.contains("read goal before another manual change"));
+                    assert!(!v.status.contains("Goal change confirmed"));
+                    assert!(v.dot_goal_change.is_none());
+                    assert!(v.dot_goal_draft.read(cx).value().is_empty());
+                    assert_eq!(v.goal_editor_fixture_attempts, 0);
                 }
                 if mode == 4 {
                     assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &replacement));
