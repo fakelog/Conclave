@@ -497,3 +497,7 @@ impl View {
         !w.has_active_dialog(cx) && !w.has_active_sheet(cx) && !w.has_active_prompt()
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "send_challenge_tests.rs"]
+mod challenge_tests;
