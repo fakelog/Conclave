@@ -224,17 +224,32 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(current) =
-            plan.worker_pin()
-                .retire_callback(&self.data, &self.credentials, &mut self.busy)
+        let pin = plan.worker_pin();
+        let lease = self.busy.get(&id).cloned();
+        let prior_status = self.status.clone();
+        let exact_pending = self
+            .verified_memory_pending
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.id == operation
+                    && pending.intent.account.id == id
+                    && pin.owns_lease(Some(&pending.cancel))
+            });
+        let challenged = exact_pending
+            && self
+                .verified_memory_pending
+                .as_ref()
+                .is_some_and(|pending| pending.intent.current(self, cx))
+            && plan.matches(&self.data, &self.credentials, id)
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|error| self.record_dot_challenge(pin, lease.as_ref(), error));
+        let Some(current) = pin.retire_callback(&self.data, &self.credentials, &mut self.busy)
         else {
             return;
         };
-        if !self
-            .verified_memory_pending
-            .as_ref()
-            .is_some_and(|pending| pending.id == operation)
-        {
+        if !exact_pending {
             cx.notify();
             return;
         }
@@ -242,6 +257,32 @@ impl View {
             .verified_memory_pending
             .take()
             .expect("exact pending operation");
+        if challenged {
+            let visible = current.is_ok()
+                && !w.has_active_dialog(cx)
+                && !w.has_active_sheet(cx)
+                && !w.has_active_prompt()
+                && pending.intent.current(self, cx)
+                && !self.outbound_session_busy(id, false)
+                && plan.matches(&self.data, &self.credentials, id);
+            if visible {
+                self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                    "Dot challenge reported. Verified snapshot not saved; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No cached-only fallback or retry.".into()
+                } else {
+                    "Dot challenge reported. Verified snapshot not saved; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No cached-only fallback or retry.".into()
+                };
+            } else {
+                self.status = prior_status;
+            }
+            cx.notify();
+            return;
+        }
+        // A stale/cancelled typed marker cannot report a current challenge
+        // or overwrite a new view's status. No observation or file follows.
+        if matches!(&result, Err(Error::DotChallenge)) {
+            cx.notify();
+            return;
+        }
         let rendered = (|| -> conclave::Result<VerifiedFastMemoryDocument> {
             current?;
             if w.has_active_dialog(cx)

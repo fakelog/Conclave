@@ -375,20 +375,44 @@ impl View {
             destination,
         } = held;
         let id = intent.account.id;
+        // Recognize only actual first-party challenge evidence while this
+        // exact original account, plan and worker lease are current. Output
+        // intent is independent: changing the path cannot make a valid
+        // current-account marker safe to ignore, or authorize a file write.
+        let lease = self.busy.get(&id).cloned();
+        let prior_status = self.status.clone();
+        let challenged = plan.matches(&self.data, id)
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|error| self.record_dot_challenge(&pin, lease.as_ref(), error));
         // Only the exact worker can retire its lease, including cancelled work.
         let Some(current) = pin.retire_callback(&self.data, &self.credentials, &mut self.busy)
         else {
             return;
         };
-        if current.is_ok()
+        let visible = current.is_ok()
             && self.fast_memory_intent(id, cx).as_ref() == Some(&intent)
             && !self.memory_snapshot_choice_pending()
             && !self.proxy_locked(id)
             && !w.has_active_dialog(cx)
             && !w.has_active_sheet(cx)
             && plan.matches(&self.data, id)
-            && destination.path().to_str() == Some(intent.path.as_str())
-        {
+            && destination.path().to_str() == Some(intent.path.as_str());
+        if challenged {
+            if visible && !w.has_active_prompt() {
+                self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                    "Dot challenge reported. Private snapshot not saved; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                } else {
+                    "Dot challenge reported. Private snapshot not saved; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                };
+            } else {
+                self.status = prior_status;
+            }
+            cx.notify();
+            return;
+        }
+        if visible {
             self.status = match result.and_then(|doc| {
                 doc.save_pinned(&destination)?;
                 Ok((
