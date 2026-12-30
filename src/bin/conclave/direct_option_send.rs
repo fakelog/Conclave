@@ -571,6 +571,9 @@ mod tests {
         json!({"id":id,"room_id":ROOM,"account_id":WORKSPACE,"account_user_id":"fixture-dot-member","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:09Z","reply_root_message_id":ROOT,"content":{"text":text},"message_metadata":{"option_picker":{"options":["Alpha",LITERAL],"selected":null}}})
     }
     fn transport() -> (url::Url, thread::JoinHandle<Id>) {
+        transport_result(None)
+    }
+    fn transport_result(challenge: Option<bool>) -> (url::Url, thread::JoinHandle<Id>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let root = url::Url::parse(&format!(
@@ -683,6 +686,15 @@ mod tests {
                     assert_eq!(length, 0);
                     response
                 };
+                if post && let Some(marker) = challenge {
+                    let field = if marker {
+                        "cf-mitigated: challenge\r\n"
+                    } else {
+                        ""
+                    };
+                    write!(stream, "HTTP/1.1 403 Forbidden\r\n{field}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
                 let raw = serde_json::to_vec(&reply).unwrap();
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",raw.len()).unwrap();
                 stream.write_all(&raw).unwrap();
@@ -1016,5 +1028,280 @@ mod tests {
             });
         })
         .unwrap();
+    }
+    #[::core::prelude::v1::test]
+    fn native_option_send_challenge_exact_current_or_unknown_without_hold() {
+        // Current exact challenge at both window sizes, plus generic access
+        // denied, foreign cover, replacement, failed disk CAS and cancellation.
+        for (compact, mode) in [
+            (false, 0),
+            (true, 0),
+            (false, 1),
+            (true, 2),
+            (false, 3),
+            (true, 4),
+            (false, 5),
+        ] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_challenge(compact, mode))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_challenge(compact: bool, mode: u8) {
+        use conclave::schedule::Schedule;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Challenge fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some(PROFILE.into());
+        account.remote_room = Some(ROOM.into());
+        account.dot_account_id = Some(WORKSPACE.into());
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        let mut other = Account::new(
+            "Independent fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        other.remote_profile = Some("independent-profile".into());
+        other.remote_room = Some("independent-room".into());
+        let bid = other.id;
+        data.add_account(other.clone()).unwrap();
+        let now = conclave::now_ms();
+        let schedule = data
+            .add_schedule(
+                Schedule::new(
+                    account.clone(),
+                    "first",
+                    "local prompt",
+                    now,
+                    120,
+                    Some(120),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let other_schedule = data
+            .add_schedule(
+                Schedule::new(other, "other", "other prompt", now, 120, Some(120)).unwrap(),
+            )
+            .unwrap();
+        let other_before = data
+            .schedules
+            .iter()
+            .find(|s| s.id == other_schedule)
+            .unwrap()
+            .clone();
+        let row = data
+            .append(
+                aid,
+                conclave::dot::verified_message_for_desktop_fixture(
+                    &account,
+                    &card(QUESTION, "Literal private question"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let rows = data.messages(aid).to_vec();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: if compact {
+                            size(px(1024.), px(768.))
+                        } else {
+                            size(px(1440.), px(900.))
+                        },
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let (root, server) = transport_result(Some(mode != 1));
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = DotPane::Chat;
+                v.inspector = false;
+                v.credentials.set(aid, TOKEN.into()).unwrap();
+                v.composer
+                    .update(cx, |i, cx| i.set_value("Unsent independent draft", w, cx));
+                v.direct_option_send_test_root = Some(root);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let button = SharedString::from(format!("direct-option-send-{row}"));
+            assert!(w.find(button.clone()).visible());
+            w.click(button, cx);
+            w.render_frame(cx);
+            let id = view.read(cx).direct_option_send.as_ref().unwrap().id;
+            w.click(SharedString::from(format!("option-send-choice-{id}-1")), cx);
+            w.render_frame(cx);
+            w.click("option-send-confirm", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).data.option_send_journal().active_account(aid));
+            let cover = if mode == 2 {
+                Some(w.open_dialog(cx, |d, _, _| d.title("Synthetic foreign cover")))
+            } else {
+                None
+            };
+            view.update(cx, |v, cx| {
+                let pending = v.direct_option_send_test_pending.take().unwrap();
+                let replacement = Arc::new(AtomicBool::new(false));
+                if mode == 3 {
+                    v.busy.insert(aid, replacement.clone());
+                } else if mode == 4 {
+                    let mut newer = v.data.clone();
+                    newer.account_mut(bid).unwrap().name = "newer durable snapshot".into();
+                    v.store.save(&newer).unwrap();
+                } else if mode == 5 {
+                    v.close_option_send(id, w, cx);
+                    assert!(pending.route.cancellation().load(Ordering::Acquire));
+                }
+                let before = std::fs::read(&path).unwrap();
+                v.finish_option_send(pending.id, pending.route, pending.completion, w, cx);
+                assert_eq!(v.data.messages(aid), rows);
+                assert_eq!(
+                    v.composer.read(cx).value().as_ref(),
+                    "Unsent independent draft"
+                );
+                assert_eq!(
+                    v.data
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == other_schedule)
+                        .unwrap(),
+                    &other_before
+                );
+                assert!(!v.dot_challenge_holds.blocks_automatic(bid));
+                assert!(v.direct_option_send_worker.is_none());
+                if mode == 0 {
+                    assert!(matches!(
+                        v.direct_option_send.as_ref().unwrap().phase,
+                        Phase::ChallengeRecorded
+                    ));
+                    assert!(v.dot_challenge_holds.blocks_automatic(aid));
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == schedule)
+                            .unwrap()
+                            .next_at_ms
+                            .is_none()
+                    );
+                } else if mode == 4 {
+                    assert!(matches!(
+                        v.direct_option_send.as_ref().unwrap().phase,
+                        Phase::ChallengePauseUnconfirmed
+                    ));
+                    assert!(v.dot_challenge_holds.blocks_automatic(aid));
+                    assert!(v.dot_challenge_holds.schedule_pause_pending(aid));
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                    assert!(v.data.option_send_journal().active_account(aid));
+                } else {
+                    assert!(!v.dot_challenge_holds.blocks_schedule(aid));
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == schedule)
+                            .unwrap()
+                            .next_at_ms
+                            .is_some()
+                    );
+                    if mode == 1 {
+                        assert!(matches!(
+                            v.direct_option_send.as_ref().unwrap().phase,
+                            Phase::Recorded { receipt: false }
+                        ));
+                    } else {
+                        assert!(v.direct_option_send.is_none());
+                    }
+                }
+                if mode != 4 {
+                    assert!(!v.data.option_send_journal().active_account(aid));
+                    let durable: Snapshot =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(
+                        durable
+                            .option_send_journal()
+                            .recorded_state(&account, durable.messages(aid).last().unwrap()),
+                        Some(OptionSendState::Unknown)
+                    );
+                    assert_eq!(durable.schedules, v.data.schedules);
+                    assert_eq!(durable.messages(aid), rows);
+                }
+                if mode == 3 {
+                    assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &replacement));
+                    assert!(!replacement.load(Ordering::Acquire));
+                    v.busy.remove(&aid);
+                }
+                assert!(v.busy.is_empty());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            if mode == 0 || mode == 4 {
+                assert!(w.find("option-send-status").visible());
+                let text = if mode == 0 {
+                    "future schedules for this account are paused"
+                } else {
+                    "before closing or restarting"
+                };
+                assert!(
+                    gpui_kit::base::test_support::texts(w)
+                        .iter()
+                        .any(|t| t.visible() && t.text().contains(text))
+                );
+                assert!(w.try_find("option-send-confirm").is_none());
+            }
+            if let Some(cover) = cover {
+                assert!(w.has_active_dialog(cx));
+                w.close_dialog_by_id(cover, cx);
+            }
+        })
+        .unwrap();
+        assert!(!server.join().unwrap().is_nil());
     }
 }
