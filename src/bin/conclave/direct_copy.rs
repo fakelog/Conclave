@@ -84,6 +84,7 @@ pub(super) struct CopyRowAction {
     attachment_preview_enabled: bool,
     task_inspect_enabled: bool,
     option_inspect_enabled: bool,
+    option_send_enabled: bool,
     task_lifecycle: Option<Option<Id>>,
     task_search: Option<(Id, bool, SharedString)>,
     quote: Option<QuoteScope>,
@@ -283,6 +284,28 @@ impl CopyRowAction {
             .on_click(move|_,w,app| if let Some(pin)=pin.as_ref() {
                 let _=owner.update(app, |view,cx| view.open_direct_option_inspect(pin,w,cx));
             }))
+    }
+    pub(super) fn option_send_button(
+        &self,
+        message: &Message,
+        existing: Option<&DirectCopyPin>,
+    ) -> Button {
+        let pin = self.option_inspect_pin(message, existing);
+        let owner = self.owner.clone();
+        Button::new(SharedString::from(format!(
+            "direct-option-send-{}",
+            message.id
+        )))
+        .small()
+        .outline()
+        .label("Choose option…")
+        .tooltip("Review one exact literal choice. Nothing is sent until confirmed.")
+        .disabled(!self.option_send_enabled || pin.is_none())
+        .on_click(move |_, w, app| {
+            if let Some(pin) = pin.as_ref() {
+                let _ = owner.update(app, |view, cx| view.open_direct_option_send(pin, w, cx));
+            }
+        })
     }
     pub(super) fn attachment_pin(&self, message: &Message) -> Option<DirectAttachmentPin> {
         if !attachment_row(message) {
@@ -534,6 +557,7 @@ impl View {
                 && self.direct_attachment_preview_local_ready(cx),
             task_inspect_enabled: self.direct_task_inspect_admission(id),
             option_inspect_enabled: self.direct_option_inspect_admission(id),
+            option_send_enabled: self.direct_option_send_admission(id),
             task_lifecycle: self.data.account_lifecycle_revision(id).ok(),
             task_search: self.direct_task_search(id, cx),
             quote: self.direct_quote_scope(id, cx),

@@ -3032,7 +3032,7 @@ impl View {
             || self.data.active_account_for(a, RouteUse::Direct).is_err()
             || live_lease
             || self.proxy_locked(id)
-            || self.data.native_journal.active_account(id);
+            || conclave::room_dispatch_fence::active_wire_claim(&self.data, id);
         let target = self
             .native
             .selected

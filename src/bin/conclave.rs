@@ -129,6 +129,8 @@ mod direct_article;
 mod direct_copy;
 #[path = "conclave/direct_option_inspect.rs"]
 mod direct_option_inspect;
+#[path = "conclave/direct_option_send.rs"]
+mod direct_option_send;
 #[path = "conclave/direct_reader.rs"]
 mod direct_reader;
 #[path = "conclave/direct_tail_badge.rs"]
@@ -2305,6 +2307,12 @@ struct View {
     room_file_save_test_pending: Option<remote_preview::RoomFileSaveTestCompletion>,
     remote_preview_review: Option<remote_preview::RemotePreviewReview>,
     remote_preview_worker: Option<remote_preview::RemotePreviewWorker>,
+    direct_option_send: Option<direct_option_send::SendDialog>,
+    direct_option_send_worker: Option<direct_option_send::SendWorker>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    direct_option_send_test_root: Option<url::Url>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    direct_option_send_test_pending: Option<direct_option_send::SendTestCompletion>,
     direct_option_inspect: Option<direct_option_inspect::OptionDialog>,
     direct_option_worker: Option<direct_option_inspect::OptionWorker>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -3323,6 +3331,12 @@ impl View {
             room_file_save_test_pending: None,
             remote_preview_review: None,
             remote_preview_worker: None,
+            direct_option_send: None,
+            direct_option_send_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            direct_option_send_test_root: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            direct_option_send_test_pending: None,
             direct_option_inspect: None,
             direct_option_worker: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -3719,7 +3733,7 @@ impl View {
         self.other_profile_runtime_in_flight
             || self.vault_busy
             || self.unsent_alias_lease(id)
-            || self.data.native_journal.active_account(id)
+            || conclave::room_dispatch_fence::active_wire_claim(&self.data, id)
             || self.busy.contains_key(&id)
             || self.data.rooms.iter().any(|r| {
                 r.members.contains(&id)
@@ -7328,7 +7342,7 @@ impl View {
 
         if self.busy.contains_key(&id)
             || self.unsent_alias_lease(id)
-            || self.data.native_journal.active_account(id)
+            || conclave::room_dispatch_fence::active_wire_claim(&self.data, id)
         {
             return;
         }
@@ -13927,11 +13941,12 @@ impl View {
         } else {
             BTreeMap::new()
         };
-        let direct_picker_ids = if !room && is_dot && virtual_timeline.is_none() {
-            conclave::dot_option_picker::current_direct_picker_ids(&self.data, id)
-        } else {
-            BTreeSet::new()
-        };
+        let (direct_picker_ids, direct_option_send_states) =
+            if !room && is_dot && virtual_timeline.is_none() {
+                conclave::dot_option_send::direct_option_cards(&self.data, id).into_parts()
+            } else {
+                (BTreeSet::new(), BTreeMap::new())
+            };
         let direct_schedule_provenance = if !room && is_dot && virtual_timeline.is_none() {
             conclave::schedule::direct_run_provenance(&self.data, id)
         } else {
@@ -14118,7 +14133,7 @@ impl View {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let chronology=conclave::direct_chronology::row(previous_direct,m);
                                 previous_direct=Some(m);
-                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),virtual_direct::current_picker_for_row(m,&direct_picker_ids),direct_schedule_provenance.get(&m.id).copied(),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
+                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),virtual_direct::current_picker_for_row(m,&direct_picker_ids),direct_option_send_states.get(&m.id).copied(),direct_schedule_provenance.get(&m.id).copied(),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
                             }
                             self.render_group_public_row(index,m,messages.get(index.saturating_sub(1)),&group_public_paint,&group_row_actions,cx)
                         },

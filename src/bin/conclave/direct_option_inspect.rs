@@ -40,6 +40,7 @@ impl Drop for OptionWorker {
 impl View {
     pub(super) fn direct_option_inspect_admission(&self, id: Id) -> bool {
         self.direct_option_worker.is_none()
+            && self.direct_option_send_worker.is_none()
             && self.direct_task_worker.is_none()
             && self.direct_task_inspect.is_none()
             && self.workbench_page == WorkbenchPage::Chat
@@ -105,6 +106,7 @@ impl View {
     ) -> bool {
         let aid = pin.account_id();
         if self.direct_option_inspect.is_some()
+            || self.direct_option_send.is_some()
             || !self.direct_option_inspect_admission(aid)
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
@@ -393,6 +395,7 @@ impl View {
         }
     }
     pub(super) fn cancel_option_if_scope_changed(&mut self, cx: &App) {
+        self.cancel_option_send_if_scope_changed(cx);
         if self
             .direct_option_worker
             .as_ref()
@@ -402,11 +405,13 @@ impl View {
         }
     }
     pub(super) fn cancel_direct_option_worker(&mut self) {
+        self.cancel_direct_option_send_worker();
         if let Some(worker) = self.direct_option_worker.as_ref() {
             worker.cancel.store(true, Ordering::Release);
         }
     }
     pub(super) fn cancel_direct_option_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_direct_option_send_scope(w, cx);
         if let Some(id) = self.direct_option_inspect.as_ref().map(|d| d.id) {
             self.close_option_inspect(id, w, cx);
         }
@@ -417,6 +422,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_direct_option_send_scope(w, cx);
         let stale = self
             .direct_option_worker
             .as_ref()

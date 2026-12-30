@@ -5,6 +5,7 @@ use super::*;
 use conclave::{
     direct_chronology::{self, RowChronology},
     dot_option_picker::{ObservedSelection, PassiveOptionPicker},
+    dot_option_send::{OptionSendCardState, OptionSendState},
     schedule::DirectRunProvenance,
 };
 use gpui_kit::{
@@ -192,6 +193,7 @@ pub(super) struct DirectTimeline {
     authors: Arc<BTreeMap<Id, String>>,
     replies: Arc<BTreeMap<Id, conclave::dot_reply::ReplyDisplay>>,
     option_picker_ids: Arc<BTreeSet<Id>>,
+    option_send_states: Arc<BTreeMap<Id, OptionSendCardState>>,
     schedule_provenance: Arc<BTreeMap<Id, DirectRunProvenance>>,
     filter: bool,
     query: String,
@@ -277,9 +279,8 @@ impl DirectTimeline {
         let state = cx.new(|cx| MessageScrollerState::new(indices.len(), cx));
         let rich_start = conclave_markdown::rich_start(messages);
         let replies = Arc::new(conclave::dot_reply::direct_labels(snapshot, account.id));
-        let option_picker_ids = Arc::new(conclave::dot_option_picker::current_direct_picker_ids(
-            snapshot, account.id,
-        ));
+        let (option_picker_ids, option_send_states) =
+            conclave::dot_option_send::direct_option_cards(snapshot, account.id).into_parts();
         let schedule_provenance = Arc::new(conclave::schedule::direct_run_provenance(
             snapshot, account.id,
         ));
@@ -297,7 +298,8 @@ impl DirectTimeline {
                     .collect(),
             ),
             replies,
-            option_picker_ids,
+            option_picker_ids: Arc::new(option_picker_ids),
+            option_send_states: Arc::new(option_send_states),
             schedule_provenance,
             filter,
             query: query.to_owned(),
@@ -387,9 +389,11 @@ impl DirectTimeline {
         // Current raw owner, identities and tombstones, not merely the
         // redacted immutable projection. A conflicting third row can change
         // the card eligibility with no change to the card's own contents.
-        let next_picker_ids =
-            conclave::dot_option_picker::current_direct_picker_ids(snapshot, self.account.id);
+        let (next_picker_ids, next_option_send_states) =
+            conclave::dot_option_send::direct_option_cards(snapshot, self.account.id).into_parts();
         let picker_ids_changed = self.option_picker_ids.as_ref() != &next_picker_ids;
+        let option_send_states_changed =
+            self.option_send_states.as_ref() != &next_option_send_states;
         // The retained ledger changes independently from the message bytes.
         let next_schedule_provenance =
             conclave::schedule::direct_run_provenance(snapshot, self.account.id);
@@ -397,6 +401,7 @@ impl DirectTimeline {
             self.schedule_provenance.as_ref() != &next_schedule_provenance;
         if !source_changed
             && !picker_ids_changed
+            && !option_send_states_changed
             && !schedule_provenance_changed
             && !filter_changed
             && !authors_changed
@@ -459,6 +464,7 @@ impl DirectTimeline {
                 // is updated/deleted. Remeasure/paint that dependent row.
                 && self.replies.get(&self.messages[old].id)==next_replies.get(&next_messages[new].id)
                 && self.option_picker_ids.contains(&self.messages[old].id) == next_picker_ids.contains(&next_messages[new].id)
+                && self.option_send_states.get(&self.messages[old].id)==next_option_send_states.get(&next_messages[new].id)
                 && self.schedule_provenance.get(&self.messages[old].id) == next_schedule_provenance.get(&next_messages[new].id)
                 // A new visible predecessor can change the date divider or
                 // sender run without changing this message's own content.
@@ -483,6 +489,9 @@ impl DirectTimeline {
         self.replies = next_replies;
         if picker_ids_changed {
             self.option_picker_ids = Arc::new(next_picker_ids);
+        }
+        if option_send_states_changed {
+            self.option_send_states = Arc::new(next_option_send_states);
         }
         if schedule_provenance_changed {
             self.schedule_provenance = Arc::new(next_schedule_provenance);
@@ -587,6 +596,7 @@ impl DirectTimeline {
         let authors = self.authors.clone();
         let replies = self.replies.clone();
         let picker_ids = self.option_picker_ids.clone();
+        let option_send_states = self.option_send_states.clone();
         let schedule_provenance = self.schedule_provenance.clone();
         let fallback = self.account.name.clone();
         let current = self.current;
@@ -628,6 +638,7 @@ impl DirectTimeline {
                                 cx.theme().color_tokens(),
                                 replies.get(&message.id),
                                 current_picker_for_row(message, &picker_ids),
+                                option_send_states.get(&message.id).copied(),
                                 schedule_provenance.get(&message.id).copied(),
                                 reply_action.as_ref(),
                                 copy_action.as_ref(),
@@ -737,6 +748,8 @@ fn render_passive_option_picker(
     id: Id,
     picker: &PassiveOptionPicker,
     inspect: Option<Button>,
+    choose: Option<Button>,
+    send_state: Option<OptionSendCardState>,
     colors: ColorTokens,
 ) -> impl IntoElement {
     let (status, labels): (String, &[String]) = match picker {
@@ -783,8 +796,34 @@ fn render_passive_option_picker(
                 .text_xs()
                 .child(line.clone().test_text(line))
         }))
-        .when_some(inspect, |card, button| {
-            card.child(h_flex().justify_end().child(button))
+        .when_some(
+            send_state.and_then(|state| match state {
+                OptionSendCardState::Available => None,
+                OptionSendCardState::Recorded(OptionSendState::Claimed) => {
+                    Some("Attempt reserved locally; no new submission.")
+                }
+                OptionSendCardState::Recorded(OptionSendState::Unknown) => {
+                    Some("Previous attempt unconfirmed; this question can’t be sent again here.")
+                }
+            }),
+            |card, text| {
+                card.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(text.test_text(text)),
+                )
+            },
+        )
+        .when(inspect.is_some() || choose.is_some(), |card| {
+            card.child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(inspect)
+                    .children(choose),
+            )
         })
         .test_support()
 }
@@ -825,6 +864,7 @@ pub(super) fn render_row(
     colors: ColorTokens,
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
     option_picker: Option<&PassiveOptionPicker>,
+    option_send_state: Option<OptionSendCardState>,
     schedule_provenance: Option<DirectRunProvenance>,
     reply_action: Option<&super::reply_send::ReplyRowAction>,
     copy_action: Option<&super::direct_copy::CopyRowAction>,
@@ -856,6 +896,13 @@ pub(super) fn render_row(
             action.option_inspect_button(m, actions.as_ref().map(|(_, pin)| pin))
         })
     });
+    let option_choose = (cfg!(target_os = "linux")
+        && option_picker.is_some()
+        && option_send_state == Some(OptionSendCardState::Available))
+    .then(|| {
+        copy_action.map(|action| action.option_send_button(m, actions.as_ref().map(|(_, pin)| pin)))
+    })
+    .flatten();
     // Keep card geometry when an overlay temporarily hides its actions.
     // The actual row/pin is still required by every actionable control.
     let article = if article_allowed
@@ -1004,7 +1051,7 @@ pub(super) fn render_row(
                                 }),
                             |p, card| p.child(render_elicitation(m.id, card, colors)),
                         )
-                        .when_some(option_picker, |p, picker| p.child(render_passive_option_picker(m.id, picker, option_inspect, colors)))
+                        .when_some(option_picker, |p, picker| p.child(render_passive_option_picker(m.id, picker, option_inspect, option_choose, option_send_state, colors)))
                         .children(m.dot_attachments.iter().map(|att| {
                             h_flex().gap_2().flex_wrap().items_center().child(div()
                                 .text_xs()
