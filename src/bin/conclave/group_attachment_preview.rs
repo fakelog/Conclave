@@ -944,6 +944,9 @@ mod tests {
         .unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        account.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let aid = account.id;
         data.add_account(account).unwrap();
         let mut row = Message::new(
@@ -1225,6 +1228,45 @@ mod tests {
         complete(cx);
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
         assert!(!dir.path().join("exact.txt").exists() && !dir.path().join("safe.png").exists());
+        for mode in 0..3 {
+            open(cx, &text_button);
+            confirm(cx);
+            if mode == 1 {
+                close(cx);
+            }
+            cx.update(|app|view.update(app,|v,cx|{
+                let pending=v.group_preview_fixture_pending.take().unwrap();
+                v.status="underlying fixture status".into();
+                let raw=std::fs::read(&path).unwrap();
+                v.finish_group_preview(pending.worker,pending.id,pending.scope,pending.plan,Err(HistoryPartDownloadError::Other(if mode==0{Error::Http(403)}else{Error::DotChallenge})),cx);
+                assert!(v.history_part_worker.is_none());
+                assert!(v.busy.is_empty());
+                assert_eq!(v.dot_challenge_holds.blocks_automatic(aid),mode==2);
+                assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                assert_eq!(std::fs::read(&path).unwrap(),raw);
+                assert!(v.dot_saved_preview.is_none()&&v.saved_document.is_none());
+                assert_eq!(v.status,"underlying fixture status");
+                if mode==2{assert!(matches!(&v.group_preview_dialog.as_ref().unwrap().phase,Phase::Unavailable{detail,..} if detail.contains("Dot challenge reported")&&detail.contains("nothing saved or displayed")));}
+                else if mode==1{assert!(v.group_preview_dialog.is_none());}
+                else{assert!(matches!(&v.group_preview_dialog.as_ref().unwrap().phase,Phase::Unavailable{..}));}
+            }));
+            cx.run_until_parked();
+            if mode != 1 {
+                close(cx);
+            }
+        }
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials.remove(aid);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     fn exercise(cx: &mut gpui_kit::TestAppContext, long: bool) {
@@ -1243,6 +1285,9 @@ mod tests {
         .unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        account.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let id = account.id;
         data.add_account(account.clone()).unwrap();
         let make = |remote: &str| {
@@ -1644,5 +1689,46 @@ mod tests {
                     && v.group_watch.is_none()
             );
         });
+        for mode in 0..4 {
+            open(cx, &text_button);
+            confirm(cx);
+            if mode == 1 {
+                close(cx);
+            }
+            cx.update(|app|view.update(app,|v,cx|{
+                let pending=v.group_preview_fixture_pending.take().unwrap();
+                let replacement=Arc::new(AtomicBool::new(false));
+                if mode==2{v.busy.insert(room,replacement.clone());}
+                v.status="underlying fixture status".into();
+                let raw=std::fs::read(&path).unwrap();
+                v.finish_group_preview(pending.worker,pending.id,pending.scope,pending.plan,Err(HistoryPartDownloadError::Other(if mode==0{Error::Http(403)}else{Error::DotChallenge})),cx);
+                assert!(v.history_part_worker.is_none());
+                if mode==2{assert!(Arc::ptr_eq(v.busy.get(&room).unwrap(),&replacement));v.busy.remove(&room);}else{assert!(v.busy.is_empty());}
+                assert_eq!(v.dot_challenge_holds.blocks_automatic(id),mode==3);
+                assert!(!v.dot_challenge_holds.schedule_pause_pending(id));
+                assert_eq!(std::fs::read(&path).unwrap(),raw);
+                assert!(v.dot_saved_preview.is_none()&&v.saved_document.is_none());
+                assert_eq!(v.status,"underlying fixture status");
+                if mode==3{assert!(matches!(&v.group_preview_dialog.as_ref().unwrap().phase,Phase::Unavailable{detail,..} if detail.contains("Dot challenge reported")&&detail.contains("nothing saved or displayed")));}
+                else if mode==1{assert!(v.group_preview_dialog.is_none());}
+                else{assert!(matches!(&v.group_preview_dialog.as_ref().unwrap().phase,Phase::Unavailable{..}));}
+            }));
+            cx.run_until_parked();
+            if mode != 1 {
+                close(cx);
+            }
+        }
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials.remove(id);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

@@ -1340,6 +1340,9 @@ mod tests {
         .unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        account.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let id = account.id;
         data.add_account(account.clone()).unwrap();
         let make = |remote: &str| {
@@ -1638,6 +1641,64 @@ mod tests {
                 v.busy.is_empty() && v.history_part_worker.is_none() && v.group_watch.is_none()
             );
         });
+        // Actual reviewed public group save; both independent busy keys
+        // must still identify the old worker before a marker may hold.
+        for mode in 0..4 {
+            let destination = dir.path().join(format!("challenge-{mode}.txt"));
+            choose(cx, &destination);
+            confirm(cx);
+            cx.update(|app| {
+                view.update(app, |v, cx| {
+                    let pending = v.history_part_fixture_pending.take().unwrap();
+                    let replacement = Arc::new(AtomicBool::new(false));
+                    if mode == 1 {
+                        pending.pin.cancellation().store(true, Ordering::Release);
+                    }
+                    if mode == 2 {
+                        v.busy.insert(room, replacement.clone());
+                    }
+                    let prior = std::fs::read(&path).unwrap();
+                    v.finish_history_part(
+                        pending.pin,
+                        pending.transfer,
+                        Err(HistoryPartDownloadError::Other(if mode == 0 {
+                            Error::Http(403)
+                        } else {
+                            Error::DotChallenge
+                        })),
+                        cx,
+                    );
+                    assert!(!destination.exists() && v.history_part_worker.is_none());
+                    assert_eq!(v.dot_challenge_holds.blocks_automatic(id), mode == 3);
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(id));
+                    assert_eq!(std::fs::read(&path).unwrap(), prior);
+                    assert!(v.group_watch.is_none());
+                    if mode == 2 {
+                        assert!(Arc::ptr_eq(v.busy.get(&room).unwrap(), &replacement));
+                        v.busy.remove(&room);
+                    } else {
+                        assert!(v.busy.is_empty());
+                    }
+                    if mode == 3 {
+                        assert!(v.status.contains("nothing saved or displayed"));
+                    }
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        }
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials.remove(id);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
     #[::core::prelude::v1::test]
     fn native_direct_attachment_system_save_short_and_virtual_exact_scope() {
@@ -1925,6 +1986,9 @@ mod tests {
         account.set_dot_account_id("fixture-workspace").unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        account.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
         let id = account.id;
         state.add_account(account).unwrap();
         let mut row = Message::new(
@@ -2369,6 +2433,97 @@ mod tests {
         idle(&mut cx);
         assert!(!late.exists());
         assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+        let sid = cx.update(|app| {
+            view.update(app, |v, _| {
+                let account = v.data.account(id).unwrap().clone();
+                let sid = v
+                    .data
+                    .add_schedule(
+                        conclave::schedule::Schedule::new(
+                            account,
+                            "fixture future",
+                            "literal",
+                            conclave::now_ms(),
+                            120,
+                            Some(120),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                v.store.save(&v.data).unwrap();
+                sid
+            })
+        });
+        for mode in 0..3 {
+            let destination = dir.path().join(format!("typed-challenge-{mode}.txt"));
+            open(&mut cx, &destination);
+            confirm(&mut cx);
+            cx.update(|app| {
+                view.update(app, |v, cx| {
+                    let pending = v.history_part_fixture_pending.take().unwrap();
+                    if mode == 1 {
+                        pending.pin.cancellation().store(true, Ordering::Release);
+                    }
+                    let raw = std::fs::read(&workspace).unwrap();
+                    v.finish_history_part(
+                        pending.pin,
+                        pending.transfer,
+                        Err(HistoryPartDownloadError::Other(if mode == 0 {
+                            Error::Http(403)
+                        } else {
+                            Error::DotChallenge
+                        })),
+                        cx,
+                    );
+                    assert!(
+                        !destination.exists()
+                            && v.history_part_worker.is_none()
+                            && v.busy.is_empty()
+                    );
+                    assert_eq!(v.dot_challenge_holds.blocks_automatic(id), mode == 2);
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(id));
+                    if mode == 2 {
+                        assert!(
+                            v.data
+                                .schedules
+                                .iter()
+                                .find(|s| s.id == sid)
+                                .unwrap()
+                                .next_at_ms
+                                .is_none()
+                        );
+                        let disk: Snapshot =
+                            serde_json::from_slice(&std::fs::read(&workspace).unwrap()).unwrap();
+                        assert_eq!(disk.schedules, v.data.schedules);
+                        assert!(v.status.contains("nothing saved or displayed"));
+                    } else {
+                        assert!(
+                            v.data
+                                .schedules
+                                .iter()
+                                .find(|s| s.id == sid)
+                                .unwrap()
+                                .next_at_ms
+                                .is_some()
+                        );
+                        assert_eq!(std::fs::read(&workspace).unwrap(), raw);
+                    }
+                })
+            });
+            cx.run_until_parked();
+        }
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials.remove(id);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         cx.quit();
         cx.run_until_parked();
     }
