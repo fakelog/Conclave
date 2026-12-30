@@ -11,6 +11,7 @@ enum Phase {
     Review(TaskInspectReview),
     Loading,
     Observed(TaskInspectObservation),
+    Challenge { pause_pending: bool },
     Failed,
 }
 pub(super) struct TaskDialog {
@@ -95,7 +96,7 @@ impl View {
                     Phase::Observed(observed) => {
                         observed.matches_current(&self.data, &self.credentials)
                     }
-                    Phase::Loading | Phase::Failed => true,
+                    Phase::Loading | Phase::Challenge { .. } | Phase::Failed => true,
                 }
         })
     }
@@ -205,7 +206,7 @@ impl View {
         };
         match &state.phase {
             Phase::Review(_) => {
-                body=body.child(div().text_sm().child("Inspect once reads fresh selected room history, the exact attached task metadata and its latest turn status. Nothing is sent, resumed or changed. No automatic refresh."));
+                body=body.child(div().text_sm().child("Inspect once reads fresh selected room history, the exact attached task metadata and its latest turn status. No task is sent, resumed or changed. A reported challenge may pause local automatic work. No automatic refresh."));
             }
             Phase::Loading=>body=body.child(div().text_sm().child("Reading exact attached task…")),
             Phase::Observed(observed)=>{
@@ -214,6 +215,14 @@ impl View {
                     .child(div().id("task-inspect-turn-status").text_sm().child(format!("Latest turn: {}",observed.latest_turn_status().label()).test_text(format!("Latest turn: {}",observed.latest_turn_status().label()))).test_support())
                     .child(div().text_xs().text_color(colors.muted_foreground).child("One-time observation. Not automatically refreshed."));
             }
+            Phase::Challenge { pause_pending } => {
+                let text = if *pause_pending {
+                    "Dot challenge reported; schedule pause not saved. Complete verification in the official ChatGPT site if requested. Automatic schedules are blocked this session. Explicitly pause enabled schedules before closing or restarting."
+                } else {
+                    "Dot challenge reported; local automatic observation and future schedules are paused. Complete verification in the official ChatGPT site if requested."
+                };
+                body=body.child(div().id("task-inspect-challenge").text_sm().child(text.test_text(text)).test_support());
+            },
             Phase::Failed=>body=body.child(div().text_sm().child("The exact attached task could not be verified or read. No alternate task or route was used.")),
         }
         body.child(
@@ -332,15 +341,35 @@ impl View {
             .direct_task_worker
             .as_ref()
             .is_some_and(|worker| worker.id == id && route.owns_lease(Some(&worker.cancel)));
-        let current = route
+        let aid = route.account().id;
+        let current = same
+            && route
+                .require_current_callback(&self.data, &self.credentials, self.busy.get(&aid))
+                .is_ok()
+            && self.task_action_current(id, w, cx)
+            && self
+                .direct_task_inspect
+                .as_ref()
+                .is_some_and(|d| matches!(d.phase, Phase::Loading));
+        let challenge = if current && matches!(&result, Err(Error::DotChallenge)) {
+            // Validate the original lease before installing the hold and
+            // attempting the exact same-account durable pause. Never react
+            // to a stale, covered or cancelled inspection's result.
+            let lease = self.busy.get(&aid).cloned();
+            self.record_dot_challenge(&route, lease.as_ref(), &Error::DotChallenge)
+        } else {
+            false
+        };
+        let retired = route
             .retire_callback(&self.data, &self.credentials, &mut self.busy)
             .is_some_and(|r| r.is_ok());
+        let pause_pending = self.dot_challenge_holds.schedule_pause_pending(aid);
         if !same {
             cx.notify();
             return;
         }
         self.direct_task_worker = None;
-        if !current || !self.task_action_current(id, w, cx) {
+        if !current || !retired || !self.task_action_current(id, w, cx) {
             self.close_task_inspect(id, w, cx);
             cx.notify();
             return;
@@ -361,6 +390,7 @@ impl View {
             {
                 Phase::Observed(observed)
             }
+            _ if challenge => Phase::Challenge { pause_pending },
             _ => Phase::Failed,
         };
         cx.notify();
