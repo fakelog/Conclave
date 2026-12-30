@@ -801,10 +801,34 @@ mod native_tests {
             w.render_frame(cx);
             w.click(SharedString::from(format!("dot-challenge-allow-{aid}")), cx);
             w.render_frame(cx);
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|text| text.visible() && text.text() == PENDING_PAUSE_STATUS)
+            );
             view.update(cx, |v, cx| {
                 assert!(!v.dot_challenge_holds.blocks_automatic(aid));
                 assert!(v.dot_challenge_holds.blocks_schedule(aid));
                 let raw = std::fs::read(&path).unwrap();
+                // Simulate a separate fresh Store opening exact persisted bytes,
+                // without closing the live fixture or starting any scheduler.
+                let isolated = tempfile::tempdir().unwrap();
+                let before_reopen = isolated.path().join("before.json");
+                std::fs::write(&before_reopen, &raw).unwrap();
+                let reopened = Store::new(before_reopen).lock().unwrap().load().unwrap();
+                assert!(
+                    reopened
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some()
+                );
+                assert_eq!(
+                    reopened.schedules.iter().find(|s| s.id == other).unwrap(),
+                    &other_before
+                );
                 let due = v
                     .data
                     .schedules
@@ -849,6 +873,23 @@ mod native_tests {
                         .is_none()
                 );
                 assert!(v.data.messages(aid).is_empty());
+                let after_reopen = isolated.path().join("after.json");
+                std::fs::write(&after_reopen, std::fs::read(&path).unwrap()).unwrap();
+                let reopened = Store::new(after_reopen).lock().unwrap().load().unwrap();
+                assert!(
+                    reopened
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .unwrap()
+                        .next_at_ms
+                        .is_none()
+                );
+                assert_eq!(
+                    reopened.schedules.iter().find(|s| s.id == other).unwrap(),
+                    &other_before
+                );
+                assert!(reopened.messages(aid).is_empty());
             });
             w.render_frame(cx);
         })
