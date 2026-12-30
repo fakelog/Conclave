@@ -2,7 +2,10 @@
 //! View-owned. Immutable render data is refreshed only when exact local
 //! message contents change; no provider, disk, or group route is invoked.
 use super::*;
-use conclave::direct_chronology::{self, RowChronology};
+use conclave::{
+    direct_chronology::{self, RowChronology},
+    dot_option_picker::{ObservedSelection, PassiveOptionPicker},
+};
 use gpui_kit::{
     base::ColorTokens,
     component::{
@@ -187,6 +190,7 @@ pub(super) struct DirectTimeline {
     chronology: Arc<[RowChronology]>,
     authors: Arc<BTreeMap<Id, String>>,
     replies: Arc<BTreeMap<Id, conclave::dot_reply::ReplyDisplay>>,
+    option_picker_ids: Arc<BTreeSet<Id>>,
     filter: bool,
     query: String,
     hits: Vec<Id>,
@@ -271,6 +275,9 @@ impl DirectTimeline {
         let state = cx.new(|cx| MessageScrollerState::new(indices.len(), cx));
         let rich_start = conclave_markdown::rich_start(messages);
         let replies = Arc::new(conclave::dot_reply::direct_labels(snapshot, account.id));
+        let option_picker_ids = Arc::new(conclave::dot_option_picker::current_direct_picker_ids(
+            snapshot, account.id,
+        ));
         let result = Self {
             account,
             state,
@@ -285,6 +292,7 @@ impl DirectTimeline {
                     .collect(),
             ),
             replies,
+            option_picker_ids,
             filter,
             query: query.to_owned(),
             hits,
@@ -370,7 +378,14 @@ impl DirectTimeline {
             (source_changed || query_changed).then(|| direct_message_hits(messages, query));
         let hits = refreshed_hits.as_deref().unwrap_or(&self.hits);
         let current = requested_match(hits, current);
+        // Current raw owner, identities and tombstones, not merely the
+        // redacted immutable projection. A conflicting third row can change
+        // the card eligibility with no change to the card's own contents.
+        let next_picker_ids =
+            conclave::dot_option_picker::current_direct_picker_ids(snapshot, self.account.id);
+        let picker_ids_changed = self.option_picker_ids.as_ref() != &next_picker_ids;
         if !source_changed
+            && !picker_ids_changed
             && !filter_changed
             && !authors_changed
             && !reply_buttons_changed
@@ -431,6 +446,7 @@ impl DirectTimeline {
                 // The source can be unchanged while its local quote target
                 // is updated/deleted. Remeasure/paint that dependent row.
                 && self.replies.get(&self.messages[old].id)==next_replies.get(&next_messages[new].id)
+                && self.option_picker_ids.contains(&self.messages[old].id) == next_picker_ids.contains(&next_messages[new].id)
                 // A new visible predecessor can change the date divider or
                 // sender run without changing this message's own content.
                 && self.chronology[old_ix] == next_chronology[new_ix]
@@ -452,6 +468,9 @@ impl DirectTimeline {
             });
         self.messages = next_messages;
         self.replies = next_replies;
+        if picker_ids_changed {
+            self.option_picker_ids = Arc::new(next_picker_ids);
+        }
         self.indices = next_indices;
         self.chronology = next_chronology;
         self.authors = if authors_changed {
@@ -551,6 +570,7 @@ impl DirectTimeline {
         let chronology = self.chronology.clone();
         let authors = self.authors.clone();
         let replies = self.replies.clone();
+        let picker_ids = self.option_picker_ids.clone();
         let fallback = self.account.name.clone();
         let current = self.current;
         let rich_start = self.rich_start;
@@ -590,6 +610,7 @@ impl DirectTimeline {
                                 name,
                                 cx.theme().color_tokens(),
                                 replies.get(&message.id),
+                                current_picker_for_row(message, &picker_ids),
                                 reply_action.as_ref(),
                                 copy_action.as_ref(),
                                 article_allowed,
@@ -675,6 +696,77 @@ pub(super) fn render_elicitation(
         )
         .test_support()
 }
+/// Only core-validated current Direct row IDs may reach the passive card.
+/// Labels are taken from the same coherent, already projected message; no
+/// duplicate label cache, historical route fallback, or presentation heuristic.
+pub(super) fn current_picker_for_row<'a>(
+    message: &'a Message,
+    eligible: &BTreeSet<Id>,
+) -> Option<&'a PassiveOptionPicker> {
+    if !eligible.contains(&message.id) {
+        return None;
+    }
+    message
+        .dot_observation
+        .as_ref()?
+        .option_picker
+        .as_ref()
+        .filter(|picker| !matches!(picker, PassiveOptionPicker::Cleared))
+}
+
+/// Plain, wrapping observed facts. No hover/focus or choice/button semantics.
+fn render_passive_option_picker(
+    id: Id,
+    picker: &PassiveOptionPicker,
+    colors: ColorTokens,
+) -> impl IntoElement {
+    let (status, labels): (String, &[String]) = match picker {
+        PassiveOptionPicker::Observed { labels, selection } => {
+            let status = match selection {
+                ObservedSelection::NoSelectionObserved => {
+                    "No selection observed on this card".into()
+                }
+                ObservedSelection::Answered { index } => {
+                    format!("Selection observed: option {}", usize::from(*index) + 1)
+                }
+                ObservedSelection::Closed => "Closed question observed".into(),
+            };
+            (status, labels)
+        }
+        PassiveOptionPicker::Unsupported => ("Options unavailable or ambiguous".into(), &[]),
+        PassiveOptionPicker::Cleared => (String::new(), &[]),
+    };
+    v_flex()
+        .id(SharedString::from(format!("dot-option-picker-{id}")))
+        .min_w_0()
+        .w_full()
+        .gap_1()
+        .p_2()
+        .border_1()
+        .border_color(colors.border)
+        .rounded(px(6.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child("Observed options (read-only)".test_text("Observed options (read-only)")),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(status.clone().test_text(status)),
+        )
+        .children(labels.iter().enumerate().map(|(index, label)| {
+            let line = format!("Option {}: {label}", index + 1);
+            div()
+                .min_w_0()
+                .text_xs()
+                .child(line.clone().test_text(line))
+        }))
+        .test_support()
+}
+
 fn render_reply(
     id: Id,
     reply: &conclave::dot_reply::ReplyDisplay,
@@ -710,6 +802,7 @@ pub(super) fn render_row(
     author_name: &str,
     colors: ColorTokens,
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
+    option_picker: Option<&PassiveOptionPicker>,
     reply_action: Option<&super::reply_send::ReplyRowAction>,
     copy_action: Option<&super::direct_copy::CopyRowAction>,
     article_allowed: bool,
@@ -877,6 +970,7 @@ pub(super) fn render_row(
                                 }),
                             |p, card| p.child(render_elicitation(m.id, card, colors)),
                         )
+                        .when_some(option_picker, |p, picker| p.child(render_passive_option_picker(m.id, picker, colors)))
                         .children(m.dot_attachments.iter().map(|att| {
                             h_flex().gap_2().flex_wrap().items_center().child(div()
                                 .text_xs()
