@@ -202,13 +202,14 @@ impl AccountChallengeHolds {
 
 use super::{Selection, View, WorkbenchPage};
 use gpui_kit::{
-    base::Disableable as _,
+    base::{Disableable as _, TestSupportExt as _, TestTextExt as _},
     component::{ActiveTheme as _, Sizable, WindowExt as _, button::Button, h_flex, v_flex},
     prelude::FluentBuilder as _,
     *,
 };
 use std::sync::atomic::Ordering;
 
+const PENDING_PAUSE_STATUS: &str = "Schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave, or reviewing a future run.";
 const HELD_STATUS: &str = "Dot challenge reported. Automatic observation is paused for this account. Complete verification on the official ChatGPT site if requested. No automatic retry.";
 
 impl View {
@@ -395,7 +396,7 @@ impl View {
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if current {
                         "A provider challenge was reported for this current account scope."
                     } else { "A previous account scope reported a challenge; verification of the current scope is not established." }))
-                    .when(schedule_pending, |row| row.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules before reviewing a future run."))))
+                    .when(schedule_pending, |row| row.child(div().id(SharedString::from(format!("dot-challenge-pending-pause-{account}"))).text_xs().text_color(cx.theme().muted_foreground).child(PENDING_PAUSE_STATUS.test_text(PENDING_PAUSE_STATUS)).test_support())))
                 .when(observation_held, |row| row.child(Button::new(SharedString::from(format!("dot-challenge-allow-{account}"))).small().outline()
                     .label("Allow automatic observation").disabled(disabled)
                     .tooltip("After manual verification, permit future regular observation; starts no request now")
