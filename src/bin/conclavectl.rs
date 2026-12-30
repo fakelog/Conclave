@@ -2980,4 +2980,243 @@ mod direct_dot_cli_tests {
             }
         }
     }
+
+    #[test]
+    fn reviewed_management_mutations_exact_marker_stops_first_or_after_one_attempt() {
+        use conclave::{
+            dot::{PageDraft, PageLayout, RuntimeChange, RuntimeObservation},
+            dot_goal::{GoalChange, GoalObservation},
+        };
+        enum Prior {
+            Runtime(RuntimeObservation),
+            Goal(GoalObservation),
+        }
+        for operation in ["runtime", "goal-set", "goal-clear", "page"] {
+            for case in [
+                "first-marker",
+                "first-generic",
+                "first-stale",
+                "marker",
+                "generic",
+                "stale",
+                "success",
+                "mismatch",
+                "replace-lease",
+                "cancelled",
+                "rekey",
+                "zero",
+            ] {
+                if operation == "page"
+                    && matches!(
+                        case,
+                        "first-marker" | "first-generic" | "first-stale" | "mismatch"
+                    )
+                {
+                    continue;
+                }
+                let (_dir, store, mut state, id, first, other) = fixture();
+                // Goal transport only supports the unscoped default
+                // account; keep its local schedule target exact as well.
+                if operation.starts_with("goal") {
+                    state.account_mut(id).unwrap().dot_account_id = None;
+                    let account = state.account(id).unwrap().clone();
+                    state
+                        .schedules
+                        .iter_mut()
+                        .find(|job| job.id == first)
+                        .unwrap()
+                        .target = account;
+                    store.save(&state).unwrap();
+                }
+                if case == "zero" {
+                    state.pause_schedule(first).unwrap();
+                    store.save(&state).unwrap();
+                }
+                let mut worker = CliDotWorker::capture_for(
+                    &state,
+                    id,
+                    RouteUse::Management,
+                    "synthetic-reviewed-token",
+                )
+                .unwrap();
+                match case {
+                    "replace-lease" => {
+                        worker
+                            .leases
+                            .insert(id, std::sync::Arc::new(AtomicBool::new(false)));
+                    }
+                    "cancelled" => worker
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Release),
+                    "rekey" => worker
+                        .credentials
+                        .set(id, "different-synthetic-token".into())
+                        .unwrap(),
+                    _ => {}
+                }
+                let prior_bytes = std::fs::read(store.path()).unwrap();
+                let stale_bytes = std::cell::RefCell::new(Vec::new());
+                let replace_raw = || {
+                    let mut newer: Snapshot =
+                        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                    newer
+                        .schedules
+                        .iter_mut()
+                        .find(|job| job.id == other)
+                        .unwrap()
+                        .name = "newer unrelated fixture".into();
+                    let raw = serde_json::to_vec(&newer).unwrap();
+                    std::fs::write(store.path(), &raw).unwrap();
+                    *stale_bytes.borrow_mut() = raw;
+                };
+                let (mut reads, mut attempts) = (0, 0);
+                let a = worker.pin.account();
+                let profile = a.remote_profile.clone().unwrap();
+                let room = a.remote_room.clone().unwrap();
+                let exact_goal = GoalObservation {
+                    profile: profile.clone(),
+                    room: room.clone(),
+                    thread: "fixture-thread".into(),
+                    goal: Some("old goal".into()),
+                };
+                let goal_sha = exact_goal.fingerprint().unwrap();
+                let mut mutate = || -> conclave::Result<&'static str> {
+                    attempts += 1;
+                    match case {
+                        "marker" | "zero" => Err(Error::DotChallenge),
+                        "generic" => Err(Error::Http(403)),
+                        "stale" => {
+                            replace_raw();
+                            Err(Error::DotChallenge)
+                        }
+                        _ => Ok("exact confirmed fixture"),
+                    }
+                };
+                let result = if operation == "page" {
+                    let draft = PageDraft::new(a, "literal page", PageLayout::Document).unwrap();
+                    execute_cli_management_mutation(&store, &mut state, &worker, || {
+                        assert!(draft.matches(a));
+                        assert_eq!(draft.title(), "literal page");
+                        mutate()
+                    })
+                } else {
+                    execute_cli_reviewed_management_change(
+                        &store,
+                        &mut state,
+                        &worker,
+                        || {
+                            reads += 1;
+                            match case {
+                                "first-marker" => return Err(Error::DotChallenge),
+                                "first-generic" => return Err(Error::Http(403)),
+                                "first-stale" => {
+                                    replace_raw();
+                                    return Err(Error::DotChallenge);
+                                }
+                                _ => {}
+                            }
+                            if operation == "runtime" {
+                                Ok(Prior::Runtime(RuntimeObservation {
+                                    profile: profile.clone(),
+                                    room: room.clone(),
+                                    paused: case == "mismatch",
+                                }))
+                            } else {
+                                let mut observed = exact_goal.clone();
+                                if case == "mismatch" {
+                                    observed.goal = Some("changed goal".into());
+                                }
+                                Ok(Prior::Goal(observed))
+                            }
+                        },
+                        |prior| {
+                            match prior {
+                                Prior::Runtime(status) => {
+                                    if status.profile != profile || status.paused {
+                                        return Err(Error::Conflict);
+                                    }
+                                    let change = RuntimeChange::new(a, status, true)?;
+                                    assert!(change.matches(a) && change.desired_paused());
+                                }
+                                Prior::Goal(observed) => {
+                                    if observed.thread != "fixture-thread"
+                                        || observed.fingerprint()? != goal_sha
+                                    {
+                                        return Err(Error::Conflict);
+                                    }
+                                    let change = if operation == "goal-set" {
+                                        GoalChange::set(observed, "new goal")?
+                                    } else {
+                                        GoalChange::clear(observed)?
+                                    };
+                                    assert_eq!(change.before(), &exact_goal);
+                                    assert_eq!(
+                                        change.desired(),
+                                        (operation == "goal-set").then_some("new goal")
+                                    );
+                                }
+                            }
+                            mutate()
+                        },
+                    )
+                };
+                let preflight = matches!(case, "replace-lease" | "cancelled" | "rekey");
+                assert_eq!(
+                    reads,
+                    usize::from(operation != "page" && !preflight),
+                    "{operation} {case}"
+                );
+                assert_eq!(
+                    attempts,
+                    usize::from(!preflight && !case.starts_with("first-") && case != "mismatch"),
+                    "{operation} {case}"
+                );
+                match case {
+                    "success" => assert_eq!(result.unwrap(), "exact confirmed fixture"),
+                    "first-marker" | "first-stale" | "marker" | "stale" | "zero" => {
+                        assert!(matches!(result, Err(Error::DotChallenge)))
+                    }
+                    "first-generic" | "generic" => assert!(matches!(result, Err(Error::Http(403)))),
+                    "cancelled" => assert!(matches!(result, Err(Error::Cancelled))),
+                    _ => assert!(matches!(result, Err(Error::Conflict))),
+                }
+                let held = matches!(case, "first-marker" | "marker" | "zero");
+                assert_eq!(
+                    state
+                        .schedules
+                        .iter()
+                        .find(|job| job.id == first)
+                        .unwrap()
+                        .next_at_ms
+                        .is_none(),
+                    held,
+                    "{operation} {case}"
+                );
+                assert!(
+                    state
+                        .schedules
+                        .iter()
+                        .find(|job| job.id == other)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some()
+                );
+                let raw = std::fs::read(store.path()).unwrap();
+                if matches!(case, "first-stale" | "stale") {
+                    assert_eq!(raw, *stale_bytes.borrow());
+                } else if !matches!(case, "first-marker" | "marker") {
+                    assert_eq!(raw, prior_bytes);
+                } else {
+                    let disk: Snapshot = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(disk.schedules, state.schedules);
+                }
+                assert!(state.messages(id).is_empty() && state.native_journal.is_empty());
+                assert!(
+                    !String::from_utf8(raw)
+                        .unwrap()
+                        .contains("synthetic-reviewed-token")
+                );
+            }
+        }
+    }
 }
