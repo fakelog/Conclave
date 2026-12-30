@@ -1110,3 +1110,527 @@ pub(super) fn render_row(
         })
         .child(message_row)
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod passive_picker_tests {
+    use super::*;
+    use gpui_kit::{base::test_support::texts, test::TestWindowExt};
+    use serde_json::{Value, json};
+    use std::{cell::RefCell, rc::Rc};
+
+    const BODY: &str = "Canonical question body";
+    const LABEL_A: &str = "Picker private alpha";
+    const LABEL_B: &str = "Picker private beta";
+    fn wire(remote: &str, body: &str, picker: Value, revision: &str) -> Value {
+        json!({"id":remote,"room_id":"fixture-room","account_user_id":"fixture-dot-member","role":"assistant",
+            "created_at":"2026-01-01T00:00:00Z","updated_at":revision,
+            "content":{"text":body},"message_metadata":{"option_picker":picker}})
+    }
+    fn observed(selected: Option<i64>) -> Value {
+        let mut picker = json!({"options":[LABEL_A,LABEL_B]});
+        if let Some(index) = selected {
+            picker["selected"] = json!(index);
+        }
+        picker
+    }
+    #[::core::prelude::v1::test]
+    fn native_passive_picker_current_direct_only_and_literal_read_only() {
+        for retained in [false, true] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Picker fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        if retained {
+            for n in 0..600 {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::User,
+                        format!("Earlier cached row {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let legacy = conclave::dot::normalize_message_for_desktop_fixture(
+            &wire(
+                "legacy-picker",
+                "Legacy body",
+                observed(None),
+                "2026-01-01T00:00:01Z",
+            ),
+            "fixture-room",
+        )
+        .unwrap();
+        assert_eq!(legacy.role, Role::Assistant);
+        let legacy = data.append(aid, legacy).unwrap();
+        let make_row = |picker: Value, revision: &str| {
+            conclave::dot::verified_message_for_desktop_fixture(
+                &account,
+                &wire("picker-row", BODY, picker, revision),
+            )
+            .unwrap()
+        };
+        let mid = data
+            .append(aid, make_row(observed(None), "2026-01-01T00:00:01Z"))
+            .unwrap();
+        let anchor = data
+            .append(
+                aid,
+                Message::new(
+                    Role::User,
+                    "Anchor canonical text".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        if retained {
+            for n in 0..20 {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::User,
+                        format!("Following row {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        assert!(conclave::dot_option_picker::current_direct_picker_ids(&data, aid).contains(&mid));
+        assert!(
+            !conclave::dot_option_picker::current_direct_picker_ids(&data, aid).contains(&legacy)
+        );
+        let original = data.clone();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(
+                            px(if retained { 1024. } else { 1440. }),
+                            px(if retained { 768. } else { 900. }),
+                        ),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let card = SharedString::from(format!("dot-option-picker-{mid}"));
+        let legacy_card = SharedString::from(format!("dot-option-picker-{legacy}"));
+        let reveal = |w: &mut Window, cx: &mut App| {
+            view.update(cx, |v, cx| {
+                if v.direct_search.is_none() {
+                    v.toggle_direct_search(aid, w, cx);
+                }
+                v.direct_search_query
+                    .update(cx, |input, cx| input.set_value(BODY, w, cx));
+                v.direct_search_changed(cx);
+                v.scroll_direct_search(None, cx);
+                cx.notify();
+            });
+            w.set_view_retention(false);
+            w.render_frame(cx);
+        };
+        let assert_card = |w: &Window, expected: &str, labels: bool| {
+            let actual = w.find(card.clone());
+            assert!(actual.visible() && actual.role() != Some(gpui_kit::Role::Button));
+            let painted = texts(w);
+            for label in ["Observed options (read-only)", expected] {
+                assert!(
+                    painted.iter().any(|t| t.visible() && t.text() == label),
+                    "{label}"
+                );
+            }
+            for label in [
+                "Option 1: Picker private alpha",
+                "Option 2: Picker private beta",
+            ] {
+                assert_eq!(
+                    painted.iter().any(|t| t.visible() && t.text() == label),
+                    labels,
+                    "{label}"
+                );
+            }
+            assert!(w.try_find(legacy_card.clone()).is_none());
+        };
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = DotPane::Chat;
+                v.inspector = false;
+                cx.notify();
+            });
+            reveal(w, cx);
+            assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+            assert_card(w, "No selection observed on this card", true);
+            // No option payload becomes a search hit, export row or outgoing draft.
+            let v = view.read(cx);
+            assert!(direct_message_hits(v.data.messages(aid), LABEL_A).is_empty());
+            assert_eq!(direct_message_hits(v.data.messages(aid), BODY), vec![mid]);
+            for format in [
+                conclave::direct_export::Format::Markdown,
+                conclave::direct_export::Format::Html,
+                conclave::direct_export::Format::Json,
+            ] {
+                let source = conclave::direct_export::SelectedExportReview::prepare(
+                    &v.data,
+                    aid,
+                    conclave::direct_export::Selection::Messages { ids: vec![mid] },
+                    format,
+                )
+                .unwrap();
+                assert!(source.body().contains(BODY));
+                assert!(!source.body().contains(LABEL_A));
+                assert!(!source.body().contains(LABEL_B));
+            }
+            assert!(
+                v.credentials.is_empty()
+                    && v.busy.is_empty()
+                    && v.dot_watch.is_none()
+                    && v.dot_live.is_none()
+            );
+        })
+        .unwrap();
+        app.run_until_parked();
+        // Same exact canonical body, fresh verified metadata revisions.
+        for (picker, state, labels) in [
+            (observed(Some(1)), "Selection observed: option 2", true),
+            (observed(Some(-1)), "Closed question observed", true),
+            (
+                json!({"options":[LABEL_A,LABEL_A]}),
+                "Options unavailable or ambiguous",
+                false,
+            ),
+            (Value::Null, "", false),
+        ] {
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    let mut replacement = make_row(picker, "2026-01-01T00:00:02Z");
+                    replacement.id = mid;
+                    *v.data
+                        .conversations
+                        .get_mut(&aid)
+                        .unwrap()
+                        .messages
+                        .iter_mut()
+                        .find(|r| r.id == mid)
+                        .unwrap() = replacement;
+                    cx.notify();
+                });
+                reveal(w, cx);
+                if state.is_empty() {
+                    assert!(w.try_find(card.clone()).is_none());
+                } else {
+                    assert_card(w, state, labels);
+                }
+            })
+            .unwrap();
+            app.run_until_parked();
+        }
+        // Existing elicitation presentation takes precedence even with
+        // simultaneous option-picker metadata from the same verified actor.
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                let mut raw = wire("picker-row", BODY, observed(None), "2026-01-01T00:00:03Z");
+                raw["content"]["elicitation"] = json!({"unsupported":"private raw elicitation"});
+                let mut row =
+                    conclave::dot::verified_message_for_desktop_fixture(&account, &raw).unwrap();
+                row.id = mid;
+                *v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == mid)
+                    .unwrap() = row;
+                cx.notify();
+            });
+            reveal(w, cx);
+            assert!(w.try_find(card.clone()).is_none());
+            assert!(
+                w.find(SharedString::from(format!("dot-elicitation-{mid}")))
+                    .visible()
+            );
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.data = original.clone();
+                if v.direct_search.is_some() {
+                    v.toggle_direct_search(aid, w, cx);
+                }
+                cx.notify();
+            });
+            w.render_frame(cx);
+            if retained {
+                view.update(cx, |v, cx| {
+                    let t = v.virtual_direct.as_ref().unwrap();
+                    let index = t.ids().iter().position(|id| *id == anchor).unwrap();
+                    t.state().update(cx, |state, cx| {
+                        state.scroll_to_offset(
+                            ListOffset {
+                                item_ix: index,
+                                offset_in_item: px(8.),
+                            },
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            }
+            let before = if retained {
+                let t = view.read(cx).virtual_direct.as_ref().unwrap();
+                let offset = t.state().read(cx).logical_scroll_top();
+                Some((t.ids()[offset.item_ix], offset.offset_in_item))
+            } else {
+                None
+            };
+            if let Some((id, _)) = before {
+                assert_eq!(id, anchor);
+            }
+            // A hidden third-row remote collision invalidates the exact picker
+            // even though its own canonical text and verified metadata are unchanged.
+            view.update(cx, |v, cx| {
+                let mut collision = Message::new(
+                    Role::User,
+                    "Hidden conflict body".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap();
+                collision.remote_id = Some("picker-row".into());
+                v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .push(collision);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            if let Some(expected) = before {
+                let t = view.read(cx).virtual_direct.as_ref().unwrap();
+                let offset = t.state().read(cx).logical_scroll_top();
+                assert_eq!((t.ids()[offset.item_ix], offset.offset_in_item), expected);
+            }
+            reveal(w, cx);
+            assert!(w.try_find(card.clone()).is_none());
+            // Restore exact state and make the body the sole Matches-only hit.
+            view.update(cx, |v, cx| {
+                v.data = original.clone();
+                v.toggle_direct_search_filter(cx);
+                cx.notify();
+            });
+            reveal(w, cx);
+            assert_card(w, "No selection observed on this card", true);
+            // Only the canonical body is shown by Matches-only. A third row
+            // hidden by that filter still invalidates unique remote identity.
+            let exact_before = view
+                .read(cx)
+                .data
+                .messages(aid)
+                .iter()
+                .find(|m| m.id == mid)
+                .unwrap()
+                .clone();
+            view.update(cx, |v, cx| {
+                let mut collision = Message::new(
+                    Role::User,
+                    "Filtered conflict body".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap();
+                collision.remote_id = Some("picker-row".into());
+                v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .push(collision);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(card.clone()).is_none());
+            assert_eq!(
+                view.read(cx)
+                    .data
+                    .messages(aid)
+                    .iter()
+                    .find(|m| m.id == mid),
+                Some(&exact_before)
+            );
+            view.update(cx, |v, cx| {
+                v.data.conversations.get_mut(&aid).unwrap().messages.pop();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_card(w, "No selection observed on this card", true);
+            // Raw conversation binding may become invalid without changing
+            // any projected message bytes. Invalidate shape and restore.
+            if retained {
+                let before_revision = view
+                    .read(cx)
+                    .virtual_direct
+                    .as_ref()
+                    .unwrap()
+                    .layout_revision();
+                view.update(cx, |v, cx| {
+                    v.data.conversations.get_mut(&aid).unwrap().account = Id::new_v4();
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert!(w.try_find(card.clone()).is_none());
+                assert_ne!(
+                    view.read(cx)
+                        .virtual_direct
+                        .as_ref()
+                        .unwrap()
+                        .layout_revision(),
+                    before_revision
+                );
+                view.update(cx, |v, cx| {
+                    v.data.conversations.get_mut(&aid).unwrap().account = aid;
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_card(w, "No selection observed on this card", true);
+            }
+            view.update(cx, |v, cx| {
+                v.direct_search_query
+                    .update(cx, |i, cx| i.set_value(LABEL_A, w, cx));
+                v.direct_search_changed(cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(card.clone()).is_none());
+            // Tombstone cannot leave a passive card behind.
+            view.update(cx, |v, cx| {
+                v.data = original.clone();
+                if v.direct_search.is_some() {
+                    v.toggle_direct_search(aid, w, cx);
+                }
+                v.data
+                    .merge_dot_page(
+                        aid,
+                        conclave::dot::tombstone_page_for_desktop_fixture(&account, "picker-row")
+                            .unwrap(),
+                    )
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(card.clone()).is_none());
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            // No private retained option labels are displayed in a group.
+            view.update(cx, |v, cx| {
+                v.data = original.clone();
+                // Make the exact private source itself visible in the stock
+                // retained section, not just outside a 600-row viewport.
+                v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .retain(|m| m.id == mid || m.id == anchor);
+                let room = v
+                    .data
+                    .create_owned_room("Group fixture", vec![aid], RoomMode::Manual)
+                    .unwrap();
+                v.navigate_inner_with_mode(
+                    Selection::Room(room),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.room_history_limits.insert(aid, 200);
+                v.set_group_watch(None);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(card.clone()).is_none());
+            assert!(
+                w.find(SharedString::from(format!("group-retained-row-{mid}")))
+                    .visible()
+            );
+            assert!(
+                !texts(w)
+                    .iter()
+                    .any(|t| t.visible() && t.text().contains(LABEL_A))
+            );
+            let v = view.read(cx);
+            assert!(
+                v.busy.is_empty()
+                    && v.credentials.is_empty()
+                    && v.dot_live.is_none()
+                    && v.dot_watch.is_none()
+                    && v.group_watch.is_none()
+            );
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
+}
