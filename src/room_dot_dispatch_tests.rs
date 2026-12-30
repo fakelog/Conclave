@@ -429,3 +429,349 @@ fn cancelled_native_dispatch_is_unknown_no_retry_and_no_network() {
             .is_none()
     );
 }
+
+fn challenge_setup() -> (
+    tempfile::TempDir,
+    Store,
+    Snapshot,
+    Id,
+    Id,
+    Id,
+    Credentials,
+    WorkerRoutePin,
+    Arc<AtomicBool>,
+    DotRoomCompletion,
+) {
+    let (dir, store, mut state, room, member, other) = setup();
+    let mut credentials = Credentials::default();
+    credentials
+        .set(member, "synthetic-group-challenge-token".into())
+        .unwrap();
+    let mut previous = Message::new(
+        Role::User,
+        "prior accepted".into(),
+        Some(member),
+        Delivery::Accepted,
+    )
+    .unwrap();
+    previous.remote_id = Some("prior-ack".into());
+    let previous_id = previous.id;
+    state.append(member, previous).unwrap();
+    let epoch = room_at(&state, room).unwrap().member_epoch(member).unwrap();
+    room_at_mut(&mut state, room)
+        .unwrap()
+        .member_deliveries
+        .insert(
+            member,
+            crate::MemberDelivery {
+                epoch: epoch.id,
+                turn: previous_id,
+                remote_id: "prior-ack".into(),
+            },
+        );
+    // Existing historical schedule pins can survive group ownership changes.
+    // Construct enabled slots directly to test the conservative pause guard.
+    for (id, name) in [(member, "member"), (other, "other")] {
+        let account = state.account(id).unwrap().clone();
+        state.schedules.push(
+            crate::schedule::Schedule::new(account, name, "scheduled", 100, 1, Some(5)).unwrap(),
+        );
+    }
+    let pin = WorkerRoutePin::capture(&state, &credentials, member, RouteUse::Group(room)).unwrap();
+    let lease = pin.cancellation();
+    room_at_mut(&mut state, room)
+        .unwrap()
+        .submit("current prompt".into(), &[member, other])
+        .unwrap();
+    let dispatch = store
+        .claim_dot_room_turn(&mut state, room, true)
+        .unwrap()
+        .unwrap();
+    let completion = DotRoomCompletion {
+        dispatch,
+        result: Err(Error::DotChallenge),
+    };
+    (
+        dir,
+        store,
+        state,
+        room,
+        member,
+        other,
+        credentials,
+        pin,
+        lease,
+        completion,
+    )
+}
+
+#[test]
+fn exact_group_challenge_atomic_unknown_pause_and_replay() {
+    let (_dir, store, mut state, room, member, other, credentials, pin, lease, completion) =
+        challenge_setup();
+    let before = room_at(&state, room).unwrap().clone();
+    assert!(completion.is_dot_challenge());
+    assert_eq!(
+        completion.current_dot_challenge_account(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            Some(&lease)
+        ),
+        Some(member)
+    );
+    assert_eq!(
+        store
+            .finish_dot_room_challenge(
+                &mut state,
+                &credentials,
+                &pin,
+                Some(&lease),
+                Some(&lease),
+                &completion
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        state.messages(member).last().unwrap().delivery,
+        Delivery::Unknown
+    );
+    let after = room_at(&state, room).unwrap();
+    assert_eq!(after.paused, Some(PauseReason::DeliveryUnknown));
+    assert!(after.active.is_none());
+    assert_eq!(after.queue, before.queue);
+    assert_eq!(after.member_deliveries, before.member_deliveries);
+    assert_eq!(after.turns, before.turns);
+    assert_eq!(after.visits, before.visits);
+    assert_eq!(after.messages, before.messages);
+    assert!(
+        state
+            .schedules
+            .iter()
+            .find(|job| job.target.id == member)
+            .unwrap()
+            .next_at_ms
+            .is_none()
+    );
+    assert!(
+        state
+            .schedules
+            .iter()
+            .find(|job| job.target.id == other)
+            .unwrap()
+            .next_at_ms
+            .is_some()
+    );
+    let raw = std::fs::read(store.path()).unwrap();
+    let persisted: Snapshot = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        persisted.messages(member).last().unwrap().delivery,
+        Delivery::Unknown
+    );
+    assert_eq!(
+        completion.current_dot_challenge_account(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            Some(&lease)
+        ),
+        None
+    );
+    assert!(
+        store
+            .finish_dot_room_challenge(
+                &mut state,
+                &credentials,
+                &pin,
+                Some(&lease),
+                Some(&lease),
+                &completion
+            )
+            .is_err()
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+}
+
+#[test]
+fn group_challenge_rejects_stale_proofs_and_prior_without_mutation() {
+    let (_dir, store, state, room, member, other, mut credentials, pin, lease, completion) =
+        challenge_setup();
+    let raw = std::fs::read(store.path()).unwrap();
+    let replacement = Arc::new(AtomicBool::new(false));
+    enum Case {
+        RoomLease,
+        MemberLease,
+        MissingLease,
+        WrongPurpose,
+        WrongEpoch,
+        Stopped,
+        RowChanged,
+        DuplicateRow,
+        WrongActive,
+        ContradictoryDelivery,
+        Cancelled,
+        Credential,
+    }
+    for case in [
+        Case::RoomLease,
+        Case::MemberLease,
+        Case::MissingLease,
+        Case::WrongPurpose,
+        Case::WrongEpoch,
+        Case::Stopped,
+        Case::RowChanged,
+        Case::DuplicateRow,
+        Case::WrongActive,
+        Case::ContradictoryDelivery,
+        Case::Cancelled,
+        Case::Credential,
+    ] {
+        let mut candidate = state.clone();
+        let mut room_lease = Some(&lease);
+        let mut member_lease = Some(&lease);
+        let mut proof = &pin;
+        let management =
+            WorkerRoutePin::capture(&state, &credentials, member, RouteUse::Management).unwrap();
+        let management_lease = management.cancellation();
+        match case {
+            Case::RoomLease => room_lease = Some(&replacement),
+            Case::MemberLease => member_lease = Some(&replacement),
+            Case::MissingLease => room_lease = None,
+            Case::WrongPurpose => {
+                proof = &management;
+                room_lease = Some(&management_lease);
+                member_lease = Some(&management_lease);
+            }
+            Case::WrongEpoch => {
+                room_at_mut(&mut candidate, room)
+                    .unwrap()
+                    .member_epochs
+                    .get_mut(&member)
+                    .unwrap()
+                    .id = Id::new_v4()
+            }
+            Case::Stopped => room_at_mut(&mut candidate, room).unwrap().stop(),
+            Case::RowChanged => candidate
+                .conversations
+                .get_mut(&member)
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap()
+                .text
+                .push('!'),
+            Case::DuplicateRow => {
+                let duplicate = candidate.messages(member).last().unwrap().clone();
+                candidate.append(other, duplicate).unwrap();
+            }
+            Case::WrongActive => {
+                room_at_mut(&mut candidate, room)
+                    .unwrap()
+                    .active
+                    .as_mut()
+                    .unwrap()
+                    .id = Id::new_v4()
+            }
+            Case::ContradictoryDelivery => {
+                room_at_mut(&mut candidate, room)
+                    .unwrap()
+                    .member_deliveries
+                    .get_mut(&member)
+                    .unwrap()
+                    .turn = completion.dispatch.turn.id
+            }
+            Case::Cancelled => lease.store(true, std::sync::atomic::Ordering::Release),
+            Case::Credential => credentials
+                .set(member, "new-synthetic-credential".into())
+                .unwrap(),
+        }
+        let before = serde_json::to_vec(&candidate).unwrap();
+        assert_eq!(
+            completion.current_dot_challenge_account(
+                &candidate,
+                &credentials,
+                proof,
+                room_lease,
+                member_lease
+            ),
+            None
+        );
+        assert!(
+            store
+                .finish_dot_room_challenge(
+                    &mut candidate,
+                    &credentials,
+                    proof,
+                    room_lease,
+                    member_lease,
+                    &completion
+                )
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(&candidate).unwrap(), before);
+        assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+        lease.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[test]
+fn group_challenge_stale_disk_keeps_exact_original_pending_and_newer_bytes() {
+    let (_dir, store, mut state, room, member, _, credentials, pin, lease, completion) =
+        challenge_setup();
+    let mut newer = state.clone();
+    room_at_mut(&mut newer, room)
+        .unwrap()
+        .name
+        .push_str(" newer");
+    store.save(&newer).unwrap();
+    let raw = std::fs::read(store.path()).unwrap();
+    let prior = serde_json::to_vec(&state).unwrap();
+    assert_eq!(
+        completion.current_dot_challenge_account(
+            &state,
+            &credentials,
+            &pin,
+            Some(&lease),
+            Some(&lease)
+        ),
+        Some(member)
+    );
+    assert!(
+        store
+            .finish_dot_room_challenge(
+                &mut state,
+                &credentials,
+                &pin,
+                Some(&lease),
+                Some(&lease),
+                &completion
+            )
+            .is_err()
+    );
+    assert_eq!(serde_json::to_vec(&state).unwrap(), prior);
+    assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+    assert_eq!(
+        state.messages(member).last().unwrap().delivery,
+        Delivery::Sending
+    );
+    assert!(room_at(&state, room).unwrap().active.is_some());
+}
+
+#[test]
+fn actual_marker_cannot_fall_back_to_ordinary_group_completion() {
+    let (_dir, store, mut state, room, member, _, _, _, _, completion) = challenge_setup();
+    let raw = std::fs::read(store.path()).unwrap();
+    assert!(matches!(
+        store.finish_dot_room_dispatch(&mut state, completion),
+        Err(Error::DotChallenge)
+    ));
+    assert_eq!(
+        state.messages(member).last().unwrap().delivery,
+        Delivery::Sending
+    );
+    assert!(room_at(&state, room).unwrap().active.is_some());
+    assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+}

@@ -1568,3 +1568,115 @@ fn workspace_hint_http_preflight_preserves_exact_and_unbound_routes() {
         assert!(matches!(result, Err(Error::MissingCredential)));
     }
 }
+
+#[test]
+fn exact_group_challenge_from_private_loopback_and_generic_403_control() {
+    use crate::{
+        Credentials,
+        active_route::{RouteUse, WorkerRoutePin},
+    };
+    for challenge in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        let a = make_account("a");
+        let aid = a.id;
+        state.add_account(a).unwrap();
+        let r = Room::new("group", vec![aid], RoomMode::Autonomous).unwrap();
+        let owner = r.id;
+        state.rooms.push(r);
+        let mut credentials = Credentials::default();
+        credentials.set(aid, "fixture-a-token".into()).unwrap();
+        let pin =
+            WorkerRoutePin::capture(&state, &credentials, aid, RouteUse::Group(owner)).unwrap();
+        let lease = pin.cancellation();
+        let dispatch = claim(&store, &mut state, owner, aid, "exact user prompt");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = thread::spawn(move || {
+            let mut socket = accept_bounded(&listener);
+            let req = read_request(&mut socket);
+            assert_scope(&req, "a");
+            assert_eq!(req.line, "GET /backend-api/tbo/profile-a HTTP/1.1");
+            assert!(req.body.is_empty());
+            let marker = if challenge {
+                "cf-mitigated: challenge\r\n"
+            } else {
+                ""
+            };
+            write!(
+                socket,
+                "HTTP/1.1 403 Forbidden\r\n{marker}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(socket);
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                listener.accept().is_err(),
+                "unexpected retry or follow-up POST"
+            );
+        });
+        let completion = send(&root, dispatch, "fixture-a-token");
+        server.join().unwrap();
+        assert_eq!(completion.is_dot_challenge(), challenge);
+        assert_eq!(
+            completion.current_dot_challenge_account(
+                &state,
+                &credentials,
+                &pin,
+                Some(&lease),
+                Some(&lease)
+            ),
+            challenge.then_some(aid)
+        );
+        if challenge {
+            assert_eq!(
+                store
+                    .finish_dot_room_challenge(
+                        &mut state,
+                        &credentials,
+                        &pin,
+                        Some(&lease),
+                        Some(&lease),
+                        &completion
+                    )
+                    .unwrap(),
+                0
+            );
+        } else {
+            let raw = std::fs::read(store.path()).unwrap();
+            assert!(
+                store
+                    .finish_dot_room_challenge(
+                        &mut state,
+                        &credentials,
+                        &pin,
+                        Some(&lease),
+                        Some(&lease),
+                        &completion
+                    )
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+            assert!(matches!(
+                store.finish_dot_room_dispatch(&mut state, completion),
+                Err(Error::Http(403))
+            ));
+        }
+        assert_eq!(
+            state.messages(aid).last().unwrap().delivery,
+            Delivery::Unknown
+        );
+        assert_eq!(
+            room(&state, owner).paused,
+            Some(crate::room::PauseReason::DeliveryUnknown)
+        );
+    }
+}
