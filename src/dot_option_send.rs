@@ -756,7 +756,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::{Delivery, Role};
@@ -1679,3 +1679,69 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod transport_tests;
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod unsupported_platform_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unsupported_platform_never_reserves_but_passive_attempt_remains_visible() {
+        let mut account =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        account.dot_account_id = Some("fixture-workspace".into());
+        let proof = crate::dot_room_proof::live_fixture(&account);
+        let message=crate::dot::verified_live_message(&proof,&json!({
+            "id":"fixture-question","room_id":"fixture-room","account_user_id":"fixture-dot-member",
+            "created_at":"2026-01-01T00:00:00Z","content":{"text":"Choose a shade"},
+            "message_metadata":{"option_picker":{"options":["Blue","Green"]}}
+        })).unwrap();
+        let id = message.id;
+        let mut state = Snapshot::default();
+        state.add_account(account.clone()).unwrap();
+        state.append(account.id, message).unwrap();
+        let mut creds = Credentials::default();
+        creds.set(account.id, "fixture-token".into()).unwrap();
+        assert!(matches!(
+            OptionSendReview::prepare(&state, &creds, account.id, id, 0),
+            Err(Error::Unsupported)
+        ));
+        let (pickers, states) = direct_option_cards(&state, account.id).into_parts();
+        assert_eq!(pickers, BTreeSet::from([id]));
+        assert!(states.is_empty());
+
+        // Private synthetic review bypass only to prove the consuming
+        // preclaim gate independently rejects before Store access.
+        let inspect = OptionInspectReview::prepare(&state, &creds, account.id, id).unwrap();
+        let nonce = inspect.id();
+        let review = OptionSendReview {
+            inspect,
+            selected: 0,
+            literal: "Blue".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone());
+        assert!(matches!(
+            store.claim_option_selection(&mut state, &creds, review, nonce, true, &BTreeSet::new()),
+            Err(Error::Unsupported)
+        ));
+        assert!(!path.exists());
+        assert!(state.option_send_journal.is_empty());
+
+        // A historical reservation from a Linux workspace stays readable;
+        // the affordance is never revived by opening it on another host.
+        let mut record = Record::capture(&state, &account, id, 0, Id::new_v4(), 1).unwrap();
+        record.state = OptionSendState::Unknown;
+        state.option_send_journal.records.push(record);
+        state.validate().unwrap();
+        let (pickers, states) = direct_option_cards(&state, account.id).into_parts();
+        assert_eq!(pickers, BTreeSet::from([id]));
+        assert_eq!(
+            states.get(&id),
+            Some(&OptionSendCardState::Recorded(OptionSendState::Unknown))
+        );
+    }
+}

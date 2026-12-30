@@ -169,7 +169,7 @@ pub fn direct_option_cards(state: &Snapshot, account: Id) -> DirectOptionCards {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::{
