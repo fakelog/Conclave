@@ -254,6 +254,55 @@ impl TaskInspectWorker {
     }
 }
 
+/// Synthetic desktop event/lease tests exercise the real transport parsers
+/// without access to a provider endpoint. This capability is absent from the
+/// default desktop build; even smoke builds require the exact fixture
+/// account route, credential and two private loopback roots.
+#[cfg(feature = "desktop-smoke")]
+impl TaskInspectWorker {
+    #[doc(hidden)]
+    pub fn read_for_desktop_fixture(
+        self,
+        room_root: Url,
+        task_root: Url,
+        cancel: &AtomicBool,
+    ) -> Result<TaskInspectObservation> {
+        if self.secret.as_str() != "synthetic-attached-task-token"
+            || self.pin.account.dot_account_id.as_deref() != Some("fixture-task-workspace")
+            || self.pin.account.remote_profile.as_deref() != Some("fixture-profile")
+            || self.pin.account.remote_room.as_deref() != Some("fixture-room")
+            || self.pin.account.proxy.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let guard = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            if credential_sha256(&self.secret) != self.pin.credential_sha256 {
+                return Err(Error::Conflict);
+            }
+            crate::dot_room_proof::check_account_hint(&self.pin.account, &self.secret)
+        };
+        guard()?;
+        let adapter = Adapter::for_account(&self.pin.account)?;
+        let details = crate::dot::read_attached_task_loopback_fixture(
+            &adapter,
+            &self.pin.account,
+            &self.secret,
+            &self.pin.row,
+            cancel,
+            &guard,
+            (room_root, task_root),
+        )?;
+        guard()?;
+        Ok(TaskInspectObservation {
+            pin: self.pin,
+            details,
+        })
+    }
+}
+
 /// Separate observations, not a derived overall task-completion guarantee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadStatus {
@@ -722,7 +771,7 @@ fn safe_title(name: &str, forbidden: &[&str], secret: &str) -> Option<String> {
     Some(title.to_owned())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desktop-smoke"))]
 impl TaskOrigin {
     pub(crate) fn loopback_fixture(root: Url) -> Result<Self> {
         if root.scheme() != "http"

@@ -727,6 +727,8 @@ pub(super) fn render_row(
     let actions = copy_action.and_then(|action| action.pin(m).map(|pin| (action, pin)));
     let quote = copy_action
         .and_then(|action| action.quote_text_button(m, actions.as_ref().map(|(_, pin)| pin)));
+    let task_inspect = copy_action
+        .and_then(|action| action.task_inspect_button(m, actions.as_ref().map(|(_, pin)| pin)));
     // Keep card geometry when an overlay temporarily hides its actions.
     // The actual row/pin is still required by every actionable control.
     let article = if article_allowed
@@ -862,6 +864,7 @@ pub(super) fn render_row(
                                 },
                             ))
                         })
+                        .when_some(task_inspect, |p, button| p.child(button))
                         .when_some(
                             m.dot_observation
                                 .as_ref()

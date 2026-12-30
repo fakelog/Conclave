@@ -4778,7 +4778,7 @@ pub(crate) fn read_attached_task(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desktop-smoke"))]
 pub(crate) fn read_attached_task_loopback_fixture(
     adapter: &Adapter,
     account: &Account,
