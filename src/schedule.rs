@@ -1881,6 +1881,27 @@ impl Store {
         }
         Ok(outcome)
     }
+    /// Synchronous CLI completion of the exact claim from this locked
+    /// workspace. The CLI holds the captured account and credential for the
+    /// duration of one attempt; no background worker or credential change
+    /// is interleaved. The complete durable claim is still rechecked.
+    pub fn complete_cli_schedule_dispatch(
+        &self,
+        state: &mut Snapshot,
+        dispatch: Dispatch,
+        result: Result<SendOutcome>,
+        now: u64,
+    ) -> Result<Outcome> {
+        let current = state
+            .schedules
+            .iter()
+            .any(|s| s.id == dispatch.schedule && s.calendar_available())
+            && state
+                .active_account_for(&dispatch.account, RouteUse::Direct)
+                .is_ok();
+        self.finish_exact_schedule_dispatch(state, &dispatch, result, now, current)
+    }
+
     fn finish_exact_schedule_dispatch(
         &self,
         state: &mut Snapshot,
@@ -1890,6 +1911,12 @@ impl Store {
         current: bool,
     ) -> Result<Outcome> {
         dispatch.require_exact_claim(state)?;
+        let challenge = current
+            && dispatch.account.provider == Provider::Dot
+            && matches!(&result, Err(Error::DotChallenge))
+            && state
+                .active_account_for(&dispatch.account, RouteUse::Direct)
+                .is_ok();
         let mut next = state.clone();
         let outcome = next.finish_schedule(
             dispatch.schedule,
@@ -1904,12 +1931,36 @@ impl Store {
         if !current {
             next.pause_schedule(dispatch.schedule)?;
         }
-        self.save(&next)?;
+        if challenge {
+            // A challenge completion may retire future slots for this
+            // account only after the actual committed prior matches too.
+            self.save_schedule_challenge_exact(state, &next)?;
+        } else {
+            self.save(&next)?;
+        }
         *state = next;
         Ok(outcome)
     }
 }
 impl Snapshot {
+    // Call only after the exact local Dot account and current challenge
+    // evidence are established. Pause future slots, never in-flight claims,
+    // and do not extend a challenge to another local UUID or provider.
+    fn pause_enabled_dot_schedules(&mut self, account: &Account) -> usize {
+        debug_assert_eq!(account.provider, Provider::Dot);
+        let mut paused = 0;
+        for job in &mut self.schedules {
+            if job.target.id == account.id
+                && job.target.provider == Provider::Dot
+                && job.next_at_ms.is_some()
+            {
+                job.pause();
+                paused += 1;
+            }
+        }
+        paused
+    }
+
     /// Complete precisely one pending scheduled message. A duplicate or
     /// changed schedule/run reference cannot alter another conversation.
     pub fn finish_schedule(
@@ -1943,6 +1994,9 @@ impl Snapshot {
         // Sending claim as Unknown, so it cannot be retried.
         let route_current = self.schedules[index].calendar_available()
             && self.active_account_for(&expected, RouteUse::Direct).is_ok();
+        let challenge = route_current
+            && expected.provider == Provider::Dot
+            && matches!(&result, Err(Error::DotChallenge));
         let (outcome, delivery, reply, remote) = if !route_current {
             (Outcome::Unknown, Delivery::Unknown, None, None)
         } else {
@@ -1954,14 +2008,15 @@ impl Snapshot {
                     (Outcome::Accepted, Delivery::Accepted, None, remote_id)
                 }
                 Err(e) => {
-                    let ambiguous = matches!(
-                        e,
-                        Error::Transport
-                            | Error::Protocol
-                            | Error::Cancelled
-                            | Error::Limit
-                            | Error::Http(500..=599)
-                    );
+                    let ambiguous = challenge
+                        || matches!(
+                            e,
+                            Error::Transport
+                                | Error::Protocol
+                                | Error::Cancelled
+                                | Error::Limit
+                                | Error::Http(500..=599)
+                        );
                     if ambiguous {
                         (Outcome::Unknown, Delivery::Unknown, None, None)
                     } else {
@@ -1987,6 +2042,8 @@ impl Snapshot {
         self.schedules[index].finish(run, outcome, now)?;
         if !route_current {
             self.schedules[index].pause();
+        } else if challenge {
+            self.pause_enabled_dot_schedules(&expected);
         }
         Ok(outcome)
     }

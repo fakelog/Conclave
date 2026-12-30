@@ -1054,13 +1054,23 @@ fn run() -> conclave::Result<()> {
                     adapter.send(
                         &dispatch.account,
                         secret.as_ref().map(|s| s.as_str()),
-                        &[dispatch.message],
+                        std::slice::from_ref(&dispatch.message),
                         dispatch.run,
                         &AtomicBool::new(false),
                     )
                 });
-            let outcome = data.finish_schedule(sid, dispatch.run, result, conclave::now_ms())?;
-            store.save(&data)?;
+            let challenge = matches!(&result, Err(conclave::Error::DotChallenge));
+            let outcome = store.complete_cli_schedule_dispatch(
+                &mut data,
+                dispatch,
+                result,
+                conclave::now_ms(),
+            )?;
+            if challenge {
+                eprintln!(
+                    "Dot challenge reported; future enabled schedules for this account were paused. No retry."
+                );
+            }
             println!("{sid} {outcome:?}");
         }
         ["schedule-tick", id] => {
@@ -1085,9 +1095,18 @@ fn run() -> conclave::Result<()> {
                 .map(|s| s.id)
                 .collect();
             for sid in due {
-                let Some(dispatch) =
-                    store.claim_due(&mut data, sid, conclave::now_ms(), false, available)?
-                else {
+                // The preceding exact challenge completion can pause all
+                // future work for this account, including this frozen row.
+                let now = conclave::now_ms();
+                if !data
+                    .schedules
+                    .iter()
+                    .any(|s| s.id == sid && s.target.id == aid && s.due(now))
+                {
+                    println!("{sid} skipped");
+                    continue;
+                }
+                let Some(dispatch) = store.claim_due(&mut data, sid, now, false, available)? else {
                     println!("{sid} skipped");
                     continue;
                 };
@@ -1097,14 +1116,23 @@ fn run() -> conclave::Result<()> {
                         adapter.send(
                             &dispatch.account,
                             secret.as_ref().map(|s| s.as_str()),
-                            &[dispatch.message],
+                            std::slice::from_ref(&dispatch.message),
                             dispatch.run,
                             &AtomicBool::new(false),
                         )
                     });
-                let outcome =
-                    data.finish_schedule(sid, dispatch.run, result, conclave::now_ms())?;
-                store.save(&data)?;
+                let challenge = matches!(&result, Err(conclave::Error::DotChallenge));
+                let outcome = store.complete_cli_schedule_dispatch(
+                    &mut data,
+                    dispatch,
+                    result,
+                    conclave::now_ms(),
+                )?;
+                if challenge {
+                    eprintln!(
+                        "Dot challenge reported; future enabled schedules for this account were paused. No retry."
+                    );
+                }
                 println!("{sid} {outcome:?}");
             }
         }

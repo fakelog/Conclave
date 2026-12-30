@@ -670,6 +670,17 @@ impl Store {
         )
     }
 
+    /// Challenge completion pauses future schedules only against the exact
+    /// persisted claim and current workspace. All ordinary queue, avatar
+    /// and option reservation guards remain in force.
+    pub(crate) fn save_schedule_challenge_exact(
+        &self,
+        prior: &Snapshot,
+        s: &Snapshot,
+    ) -> Result<()> {
+        self.save_metadata(s, Some((prior, false)))
+    }
+
     /// Each explicit queue transaction compares the exact durable prior.
     /// Only enqueue may bootstrap a previously absent workspace.
     pub(crate) fn save_unsent_exact(
