@@ -139,6 +139,117 @@ impl GroupWebLinks {
         let public = self.public(state, credentials)?;
         resolve_web_link(&public.text, painted)
     }
+
+    /// Display-only external-open eligibility in the original slot order.
+    /// Resolve the current public/canonical proof once for this bounded list;
+    /// actual review/confirmation always reacquires it and reparses.
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    pub fn external_allowed(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> Option<Vec<bool>> {
+        let public = self.public(state, credentials)?;
+        Some(
+            self.candidates
+                .iter()
+                .map(|candidate| {
+                    crate::portal_web_link::external_candidate(state, &public.text, candidate)
+                })
+                .collect(),
+        )
+    }
+
+    /// Review only the exact selected public slot. No source body is returned
+    /// to the caller and no private/direct transcript is a fallback.
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    pub fn prepare_open(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        slot: usize,
+        painted: &WebLink,
+    ) -> crate::Result<GroupWebLinkOpenReview> {
+        if self.candidates.get(slot) != Some(painted) {
+            return Err(crate::Error::Conflict);
+        }
+        let public = self
+            .public(state, credentials)
+            .ok_or(crate::Error::Conflict)?;
+        let review =
+            crate::portal_web_link::WebLinkOpenReview::prepare(state, &public.text, painted)?;
+        Ok(GroupWebLinkOpenReview {
+            origin: self.origin.clone(),
+            source_revision: self.source_revision,
+            slot,
+            review,
+        })
+    }
+}
+
+/// Noncloneable public group review. Keeps only exact origin, source revision,
+/// selected slot and the existing literal/full-source digest review; no body,
+/// credential or route authority is sent to the system portal worker.
+#[cfg(all(target_os = "linux", feature = "portal-open"))]
+pub struct GroupWebLinkOpenReview {
+    origin: GroupWebLinkPin,
+    source_revision: [u8; 32],
+    slot: usize,
+    review: crate::portal_web_link::WebLinkOpenReview,
+}
+#[cfg(all(target_os = "linux", feature = "portal-open"))]
+impl GroupWebLinkOpenReview {
+    pub fn group(&self) -> Id {
+        self.origin.group()
+    }
+    pub fn message(&self) -> Id {
+        self.origin.message()
+    }
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+    pub fn id(&self) -> Id {
+        self.review.id()
+    }
+    pub fn destination(&self) -> &str {
+        self.review.destination()
+    }
+    fn current_public<'a>(
+        &self,
+        state: &'a Snapshot,
+        credentials: &Credentials,
+    ) -> Option<&'a Message> {
+        let (public, revision) = self.origin.current_public(state, credentials)?;
+        (revision == self.source_revision).then_some(public)
+    }
+
+    /// The GUI must independently pin the visible row, parent modal and
+    /// navigation/Find/scroll generation. This proves only the public source.
+    pub fn matches_current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        self.current_public(state, credentials)
+            .is_some_and(|public| self.review.matches_current(state, &public.text))
+    }
+
+    /// Consume once after explicit local confirmation. The exact original
+    /// slot cannot move while the entire public row and canonical revision
+    /// are unchanged; the inner review independently reparses that candidate.
+    /// The caller owns cancellation and must invalidate it synchronously
+    /// when its GUI/public-source scope changes.
+    pub fn confirm(
+        self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        expected: Id,
+        explicit: bool,
+    ) -> crate::Result<(
+        crate::portal_web_link::WebLinkOpenCancellation,
+        crate::portal_web_link::WebLinkOpenWorker,
+    )> {
+        let public = self
+            .current_public(state, credentials)
+            .ok_or(crate::Error::Conflict)?;
+        self.review.confirm(state, &public.text, expected, explicit)
+    }
 }
 
 #[cfg(test)]
