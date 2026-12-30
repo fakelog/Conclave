@@ -479,6 +479,22 @@ pub struct OptionSendAdmission {
     claim: OptionSendClaim,
     worker: crate::store::OptionWorkerLease,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionTransportObservation {
+    Receipt,
+    Challenge,
+    Unconfirmed,
+}
+impl OptionTransportObservation {
+    fn from_result(result: Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Receipt,
+            Err(Error::DotChallenge) => Self::Challenge,
+            Err(_) => Self::Unconfirmed,
+        }
+    }
+}
+
 impl OptionSendAdmission {
     pub fn request_id(&self) -> Id {
         self.claim.request_id()
@@ -494,17 +510,17 @@ impl OptionSendAdmission {
     /// Consume the sole admitted lease. Every failure and cancellation
     /// returns an opaque completion owning that same reservation. No retry.
     pub fn send(self, cancel: Arc<AtomicBool>) -> OptionSendTransportCompletion {
-        let receipt = {
+        let observation = {
             let request = OptionTransportRequest {
                 admission: &self,
                 cancel: &cancel,
             };
-            crate::dot::send_option_selection(&request).is_ok()
+            OptionTransportObservation::from_result(crate::dot::send_option_selection(&request))
         };
         OptionSendTransportCompletion {
             admission: self,
             cancel,
-            receipt,
+            observation,
         }
     }
 
@@ -517,19 +533,21 @@ impl OptionSendAdmission {
         root: Option<url::Url>,
         cancel: Arc<AtomicBool>,
     ) -> OptionSendTransportCompletion {
-        let receipt = {
+        let observation = {
             let request = OptionTransportRequest {
                 admission: &self,
                 cancel: &cancel,
             };
-            root.is_some_and(|root| {
-                crate::dot::send_option_selection_fixture(&request, root).is_ok()
+            root.map_or(OptionTransportObservation::Unconfirmed, |root| {
+                OptionTransportObservation::from_result(crate::dot::send_option_selection_fixture(
+                    &request, root,
+                ))
             })
         };
         OptionSendTransportCompletion {
             admission: self,
             cancel,
-            receipt,
+            observation,
         }
     }
 }
@@ -577,7 +595,7 @@ impl OptionTransportRequest<'_> {
 pub struct OptionSendTransportCompletion {
     admission: OptionSendAdmission,
     cancel: Arc<AtomicBool>,
-    receipt: bool,
+    observation: OptionTransportObservation,
 }
 impl OptionSendTransportCompletion {
     pub fn account_id(&self) -> Id {
@@ -586,16 +604,46 @@ impl OptionSendTransportCompletion {
     pub fn request_id(&self) -> Id {
         self.admission.request_id()
     }
+
+    /// Current in-memory challenge evidence for the captured UI worker before
+    /// retirement. The actual transport guard verified the durable lease
+    /// after the response; the registered nonce, current claim and same
+    /// uncancelled UI lease must still match. This is not a durable report.
+    /// The caller must also verify its original WorkerRoutePin and UI scope.
+    pub fn current_dot_challenge_account(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        live_cancel: Option<&Arc<AtomicBool>>,
+    ) -> Option<Id> {
+        (self.observation == OptionTransportObservation::Challenge
+            && live_cancel.is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+            && !self.cancel.load(Ordering::Acquire)
+            && self.admission.claim.matches_current(state, credentials)
+            && self
+                .admission
+                .worker
+                .check_current_admission(&self.admission.claim)
+                .is_ok())
+        .then_some(self.account_id())
+    }
 }
 pub struct OptionSendTransportResult {
     pub completion: OptionSendCompletion,
     receipt: bool,
+    challenge_account: Option<Id>,
 }
 impl OptionSendTransportResult {
     /// Only an exact correlated request echo on the same live UI scope;
     /// durable attempt remains Unknown and the question is not confirmed.
     pub fn receipt_observed(&self) -> bool {
         self.receipt
+    }
+
+    /// Exact current challenge and its same-account future pause were
+    /// committed with the Unknown reservation. Never an answer receipt.
+    pub fn challenge_account(&self) -> Option<Id> {
+        self.challenge_account
     }
 }
 
@@ -633,19 +681,29 @@ impl Store {
         transport: OptionSendTransportCompletion,
         live_cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<OptionSendTransportResult> {
+        let challenge_account =
+            transport.current_dot_challenge_account(state, credentials, live_cancel);
         let OptionSendTransportCompletion {
             admission,
             cancel,
-            receipt,
+            observation,
         } = transport;
         let same = live_cancel.is_some_and(|current| Arc::ptr_eq(current, &cancel));
-        let completion =
-            self.finish_admitted_option_selection_unknown(state, credentials, admission)?;
-        let receipt =
-            receipt && same && completion.current_scope && !cancel.load(Ordering::Acquire);
+        let challenge_account = challenge_account.filter(|_| !cancel.load(Ordering::Acquire));
+        let completion = self.finish_admitted_option_selection(
+            state,
+            credentials,
+            admission,
+            challenge_account.is_some(),
+        )?;
+        let receipt = observation == OptionTransportObservation::Receipt
+            && same
+            && completion.current_scope
+            && !cancel.load(Ordering::Acquire);
         Ok(OptionSendTransportResult {
             completion,
             receipt,
+            challenge_account: challenge_account.filter(|_| completion.current_scope),
         })
     }
 
@@ -724,8 +782,22 @@ impl Store {
         credentials: &Credentials,
         admission: OptionSendAdmission,
     ) -> Result<OptionSendCompletion> {
+        self.finish_admitted_option_selection(state, credentials, admission, false)
+    }
+
+    fn finish_admitted_option_selection(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        admission: OptionSendAdmission,
+        pause_current_challenge: bool,
+    ) -> Result<OptionSendCompletion> {
         let current_scope = admission.claim.matches_current(state, credentials);
-        let next = unknown_successor(state, &admission.claim)?;
+        let mut next = unknown_successor(state, &admission.claim)?;
+        if pause_current_challenge && current_scope {
+            let account = admission.claim.review.inspect.transport_target().0;
+            next.pause_enabled_dot_schedules(account);
+        }
         self.finish_option_worker(state, &next, &admission.worker)?;
         *state = next;
         Ok(OptionSendCompletion {

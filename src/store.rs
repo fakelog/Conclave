@@ -191,11 +191,11 @@ impl OptionWorkerLease {
     fn belongs_to(&self, store: &Store) -> bool {
         self.store.instance == store.instance && Arc::ptr_eq(&self.store.commit, &store.commit)
     }
-    pub(crate) fn check_durable(
+    fn require_registered(
         &self,
         claim: &crate::dot_option_send::OptionSendClaim,
+        commit: &MetadataCommit,
     ) -> Result<()> {
-        let commit = self.store.commit.lock().map_err(|_| Error::Local)?;
         self.store.require_lock()?;
         if commit.option_admissions.get(&self.request)
             != Some(&OptionAdmissionState::Active(self.nonce))
@@ -204,6 +204,24 @@ impl OptionWorkerLease {
         {
             return Err(Error::Conflict);
         }
+        Ok(())
+    }
+
+    /// Current registered lease only, not a durable claim read or receipt.
+    pub(crate) fn check_current_admission(
+        &self,
+        claim: &crate::dot_option_send::OptionSendClaim,
+    ) -> Result<()> {
+        let commit = self.store.commit.lock().map_err(|_| Error::Local)?;
+        self.require_registered(claim, &commit)
+    }
+
+    pub(crate) fn check_durable(
+        &self,
+        claim: &crate::dot_option_send::OptionSendClaim,
+    ) -> Result<()> {
+        let commit = self.store.commit.lock().map_err(|_| Error::Local)?;
+        self.require_registered(claim, &commit)?;
         let raw = self
             .store
             .read_locked_bytes(MAX_STORE_BYTES)?
