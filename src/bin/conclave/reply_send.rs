@@ -265,37 +265,50 @@ impl View {
         }
         let challenged = completion.current_dot_challenge_account(&self.data, &self.credentials)
             == Some(id)
-            && pin
-                .require_current_callback(&self.data, &self.credentials, lease.as_ref())
-                .is_ok()
-            && self.record_dot_challenge(pin, lease.as_ref(), &Error::DotChallenge);
-        if challenged && self.dot_challenge_holds.schedule_pause_pending(id) {
-            // Do not use the legacy receipt save after an unsuccessful
-            // exact-prior pause. Retain the owned Sending claim and lease.
-            self.status="Dot challenge reported. Reply delivery unconfirmed; schedule pause not saved. Automatically scheduled work is blocked this session. Pause all affected enabled schedules before closing or restarting. No retry or ordinary-text fallback.".into();
+            && self.dot_challenge_holds.observe_worker(
+                &self.data,
+                &self.credentials,
+                pin,
+                lease.as_ref(),
+                &Error::DotChallenge,
+            );
+        if challenged {
+            self.stop_challenged_observations(id, lease.as_ref());
+            self.schedule_row_action_generation = Id::new_v4();
+            self.invalidate_paused_schedule_run_review();
+            match self.store.finish_dot_reply_challenge(
+                &mut self.data,
+                &self.credentials,
+                pin,
+                lease.as_ref(),
+                &completion,
+            ) {
+                Ok(_) => {
+                    self.dot_challenge_holds.schedule_pause_committed(id);
+                    let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+                    self.status = "Dot challenge reported. Reply delivery unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry or ordinary-text fallback.".into();
+                }
+                Err(_) => {
+                    // Exact atomic receipt/pause failed. Preserve the owned
+                    // Sending claim and lease; never fall back to a legacy save.
+                    self.status = "Dot challenge reported. Reply delivery unconfirmed; schedule pause not saved. Automatically scheduled work is blocked this session. Pause all affected enabled schedules before closing or restarting. No retry or ordinary-text fallback.".into();
+                }
+            }
             cx.notify();
             return;
         }
-        // Existing exact typed finalizer remains the sole receipt authority,
-        // including its preexisting accepted ACK rules after cancellation.
+        // Existing exact typed finalizer remains the sole receipt authority
+        // for other outcomes, including its accepted ACK after cancellation.
         self.busy.remove(&id);
         let result = self
             .store
             .finish_dot_reply(&mut self.data, &self.credentials, completion);
-        self.status = if challenged {
-            match result {
-                Ok(Delivery::Unknown)=>"Dot challenge reported. Reply delivery unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry or ordinary-text fallback.".into(),
-                _=>"Dot challenge reported; automatic observation and schedules paused, but the exact reply receipt could not be saved. Do not resend. Complete official-site verification if requested.".into(),
+        self.status = match result {
+            Ok(Delivery::Accepted) => {
+                "Provider accepted exact referenced reply. Refresh history for responses.".into()
             }
-        } else {
-            match result {
-                Ok(Delivery::Accepted) => {
-                    "Provider accepted exact referenced reply. Refresh history for responses."
-                        .into()
-                }
-                Ok(_) => "Reply delivery unconfirmed. No retry or ordinary-text fallback.".into(),
-                Err(e) => format!("Reply receipt could not be finalized: {e}. Do not resend."),
-            }
+            Ok(_) => "Reply delivery unconfirmed. No retry or ordinary-text fallback.".into(),
+            Err(e) => format!("Reply receipt could not be finalized: {e}. Do not resend."),
         };
         cx.notify();
     }
