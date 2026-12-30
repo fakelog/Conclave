@@ -284,53 +284,48 @@ fn run() -> conclave::Result<()> {
             );
         }
         ["dot-profile-create", id, name] | ["dot-profile-create", id, name, _] => {
-            use std::io::{IsTerminal, Write};
+            use std::io::IsTerminal;
             if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
                 return Err(conclave::Error::Invalid(
                     "profile creation requires interactive review",
                 ));
             }
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
-            let cancel = AtomicBool::new(false);
-            let draft = adapter.dot_preview_create_profile_color(
-                a,
-                secret.as_ref().map(|s| s.as_str()),
-                name,
-                args.get(3).map(String::as_str),
-                &cancel,
-            )?;
-            eprintln!(
-                "Create Dot {:?} in account {:?} ({id}), workspace {:?}; {} existing, create_additional={}. This creates and initializes a remote profile/thread, but does not select it.",
-                draft.name(),
-                a.name,
-                a.dot_account_id.as_deref().unwrap_or("credential default"),
-                draft.existing_count(),
-                draft.additional()
-            );
-            eprintln!("Requested color: {:?}", draft.color());
-            eprint!("Type CREATE to approve exactly one request: ");
-            std::io::stderr()
-                .flush()
-                .map_err(|_| conclave::Error::Local)?;
-            let mut confirm = String::new();
-            std::io::stdin()
-                .read_line(&mut confirm)
-                .map_err(|_| conclave::Error::Local)?;
-            if confirm.trim() != "CREATE" {
-                return Err(conclave::Error::Cancelled);
-            }
-            let receipt = adapter
-                .dot_create_profile(a, secret.as_ref().map(|s| s.as_str()), draft, &cancel)
-                .inspect_err(|_| {
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let a = worker.pin.account();
+            let secret = Some(worker.secret.as_str());
+            let adapter = worker.pin.adapter()?;
+            let color = args.get(3).map(String::as_str);
+            let receipt = execute_cli_interactive_management_change(
+                &store,
+                &mut data,
+                &worker,
+                || adapter.dot_preview_create_profile_color(a, secret, name, color, &worker.cancel),
+                |_, draft| {
+                    if !draft.matches(a) || !draft.matches_inputs(name, color) {
+                        return Err(conclave::Error::Conflict);
+                    }
                     eprintln!(
-                        "Creation not confirmed; refresh profiles before trying again. No retry."
+                        "Create Dot {:?} in account {:?} ({id}), workspace {:?}; {} existing, create_additional={}. This creates and initializes a remote profile/thread, but does not select it.",
+                        draft.name(),
+                        a.name,
+                        a.dot_account_id.as_deref().unwrap_or("credential default"),
+                        draft.existing_count(),
+                        draft.additional()
+                    );
+                    eprintln!("Requested color: {:?}", draft.color());
+                    exact_cli_review_confirmation(
+                        "CREATE",
+                        std::io::stdin().lock(),
+                        std::io::stderr().lock(),
                     )
-                })?;
+                },
+                |draft| {
+                    adapter.dot_create_profile(a, secret, draft, &worker.cancel).inspect_err(|_| {
+                    eprintln!("Creation not confirmed; refresh profiles before trying again. No retry.")
+                })
+                },
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&receipt).map_err(|_| conclave::Error::Local)?
@@ -363,6 +358,61 @@ fn run() -> conclave::Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&result.map_err(|_| conclave::Error::Local)?)
                     .map_err(|_| conclave::Error::Local)?
+            );
+        }
+        ["dot-delete", id, "page", target_id] => {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                return Err(conclave::Error::Invalid(
+                    "deletion requires interactive review",
+                ));
+            }
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let a = worker.pin.account();
+            let secret = Some(worker.secret.as_str());
+            let adapter = worker.pin.adapter()?;
+            let kind = conclave::dot::DeleteKind::Page;
+            let receipt = execute_cli_interactive_management_change(
+                &store,
+                &mut data,
+                &worker,
+                || adapter.dot_preview_delete(a, secret, kind, target_id, &worker.cancel),
+                |state, draft| {
+                    if !draft.matches(a)
+                        || draft.kind() != kind
+                        || draft.id() != *target_id
+                        || !draft.matches_credential(worker.secret.as_str())
+                    {
+                        return Err(conclave::Error::Conflict);
+                    }
+                    // This is the existing authenticated Library roster row,
+                    // not a claim of independent server ACL ownership.
+                    state.check_dot_delete_unpinned(draft)?;
+                    eprintln!(
+                        "Permanently delete remote {:?} {:?} ({:?}) for account {:?} ({id}), workspace {:?}. No local history removed. Remote completion may not be confirmed.",
+                        draft.kind(),
+                        draft.title(),
+                        draft.id(),
+                        a.name,
+                        a.dot_account_id.as_deref().unwrap_or("credential default")
+                    );
+                    exact_cli_review_confirmation(
+                        "DELETE",
+                        std::io::stdin().lock(),
+                        std::io::stderr().lock(),
+                    )?;
+                    state.check_dot_delete_unpinned(draft)
+                },
+                |draft| {
+                    adapter.dot_delete_reviewed(a, secret, draft, &worker.cancel).inspect_err(|_| {
+                    eprintln!("Deletion not confirmed. Refresh remote roster before any manual retry.")
+                })
+                },
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-delete", id, kind, target_id] => {
@@ -1821,6 +1871,45 @@ impl CliDotWorker {
             .require_current_callback(state, &self.credentials, lease)?;
         store.finish_dot_image_message(state, id, expected, result)
     }
+}
+
+/// Retain the exact old TTY token semantics and prompt. The production
+/// caller checks both terminals before constructing a worker.
+fn exact_cli_review_confirmation(
+    token: &str,
+    mut input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+) -> conclave::Result<()> {
+    write!(output, "Type {token} to approve exactly one request: ")
+        .map_err(|_| conclave::Error::Local)?;
+    output.flush().map_err(|_| conclave::Error::Local)?;
+    let mut confirm = String::new();
+    input
+        .read_line(&mut confirm)
+        .map_err(|_| conclave::Error::Local)?;
+    if confirm.trim() != token {
+        return Err(conclave::Error::Cancelled);
+    }
+    Ok(())
+}
+
+/// Existing interactive preview and explicit token approval remain separate.
+/// The same original worker/credential owns both operations. A preview
+/// marker cannot reach confirmation; a mutation marker remains unconfirmed
+/// (the operation's existing diagnostic) with an exact local pause.
+fn execute_cli_interactive_management_change<P, T>(
+    store: &Store,
+    state: &mut conclave::Snapshot,
+    worker: &CliDotWorker,
+    preview: impl FnOnce() -> conclave::Result<P>,
+    review: impl FnOnce(&conclave::Snapshot, &P) -> conclave::Result<()>,
+    apply: impl FnOnce(P) -> conclave::Result<T>,
+) -> conclave::Result<T> {
+    worker.require_current(state)?;
+    let draft = worker.finish_passive(store, state, preview())?;
+    review(state, &draft)?;
+    worker.require_current(state)?;
+    worker.finish_passive(store, state, apply(draft))
 }
 
 /// One explicitly reviewed mutation for the known current local account.
