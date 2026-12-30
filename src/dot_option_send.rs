@@ -1168,4 +1168,359 @@ mod tests {
         assert!(store.save(&state).is_err());
         assert_eq!(std::fs::read(store.path()).unwrap(), malformed_raw);
     }
+    /// Synthetic duplicate of private session state only to exercise the
+    /// durable guard under concurrency. The public claim is non-cloneable.
+    #[cfg(target_os = "linux")]
+    fn duplicate_claim(
+        state: &Snapshot,
+        creds: &Credentials,
+        claim: &OptionSendClaim,
+    ) -> OptionSendClaim {
+        OptionSendClaim {
+            review: OptionSendReview {
+                inspect: OptionInspectReview::prepare(
+                    state,
+                    creds,
+                    claim.record.account,
+                    claim.record.target,
+                )
+                .unwrap(),
+                selected: claim.review.selected,
+                literal: claim.review.literal.clone(),
+            },
+            record: claim.record.clone(),
+            credential: creds.get(claim.record.account).unwrap(),
+            store: claim.store,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn admitted_option_blocks_recovery_and_allows_unrelated_exact_saves() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let request = c.request_id();
+        let duplicate = duplicate_claim(&state, &creds, &c);
+        let admitted = store
+            .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(admitted.request_id(), request);
+        admitted.check_durable().unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(
+            recovered.option_send_journal.state_for_request(request),
+            Some(OptionSendState::Unknown)
+        );
+        let durable = std::fs::read(store.path()).unwrap();
+        assert!(store.save(&recovered).is_err());
+        assert!(
+            store
+                .finish_option_selection_unknown(&mut state, &creds, duplicate)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), durable);
+        assert_eq!(
+            state.option_send_journal.state_for_request(request),
+            Some(OptionSendState::Claimed)
+        );
+        state
+            .add_account(
+                Account::new("Unrelated", Provider::Dot, Provider::Dot.default_url(), "").unwrap(),
+            )
+            .unwrap();
+        store.save(&state).unwrap();
+        admitted.check_durable().unwrap();
+        let completion = store
+            .finish_admitted_option_selection_unknown(&mut state, &creds, admitted)
+            .unwrap();
+        assert!(completion.current_scope);
+        assert_eq!(completion.state, OptionSendState::Unknown);
+        assert_eq!(
+            state.option_send_journal.state_for_request(request),
+            Some(OptionSendState::Unknown)
+        );
+        store.save(&state).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_or_recovered_claim_cannot_admit_and_wrong_store_fails() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let wrong = Store::new(dir.path().join("wrong.json")).lock().unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let wrong_claim = duplicate_claim(&state, &creds, &c);
+        assert!(
+            wrong
+                .admit_option_selection(&state, &creds, wrong_claim, &BTreeSet::new())
+                .is_err()
+        );
+        assert!(!wrong.path().exists());
+        let stale = state.clone();
+        let stale_claim = duplicate_claim(&state, &creds, &c);
+        state
+            .add_account(
+                Account::new("Other", Provider::Dot, Provider::Dot.default_url(), "").unwrap(),
+            )
+            .unwrap();
+        store.save(&state).unwrap();
+        assert!(stale_claim.matches_current(&stale, &creds));
+        assert!(
+            store
+                .admit_option_selection(&stale, &creds, stale_claim, &BTreeSet::new())
+                .is_err()
+        );
+        let recovered = store.load().unwrap();
+        store.save(&recovered).unwrap();
+        let durable = std::fs::read(store.path()).unwrap();
+        assert!(c.matches_current(&state, &creds));
+        assert!(
+            store
+                .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), durable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_admit_same_durable_request_only_once_and_retired_never_readmits() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let second = duplicate_claim(&state, &creds, &c);
+        let after = duplicate_claim(&state, &creds, &c);
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                store.admit_option_selection(&state, &creds, c, &BTreeSet::new())
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                store.admit_option_selection(&state, &creds, second, &BTreeSet::new())
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let admitted = match (a, b) {
+            (Ok(a), Err(_)) | (Err(_), Ok(a)) => a,
+            _ => panic!("exactly one admission must succeed"),
+        };
+        admitted.check_durable().unwrap();
+        // Drop retires the in-memory nonce, but makes no disk change.
+        let before = std::fs::read(store.path()).unwrap();
+        drop(admitted);
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        assert!(
+            store
+                .admit_option_selection(&state, &creds, after, &BTreeSet::new())
+                .is_err()
+        );
+        let recovered = store.load().unwrap();
+        store.save(&recovered).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn admission_holds_exact_workspace_os_lock_after_original_store_drop() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let request = c.request_id();
+        let admitted = store
+            .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+            .unwrap();
+        drop(store);
+        assert!(matches!(
+            Store::new(path.clone()).lock(),
+            Err(Error::WorkspaceLocked)
+        ));
+        admitted.check_durable().unwrap();
+        drop(admitted);
+        let reopened = Store::new(path).lock().unwrap();
+        let recovered = reopened.load().unwrap();
+        assert_eq!(
+            recovered.option_send_journal.state_for_request(request),
+            Some(OptionSendState::Unknown)
+        );
+        reopened.save(&recovered).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_workspace_invalidates_worker_and_cannot_affect_replacement() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let backup = dir.path().join("backup");
+        let path = live.join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let request = c.request_id();
+        let admitted = store
+            .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+            .unwrap();
+        let durable = std::fs::read(&path).unwrap();
+        std::fs::rename(&live, &backup).unwrap();
+        let replacement = Store::new(path.clone()).lock().unwrap();
+        replacement.save(&Snapshot::default()).unwrap();
+        let replacement_bytes = std::fs::read(&path).unwrap();
+        assert!(admitted.check_durable().is_err());
+        drop(store);
+        assert!(matches!(
+            Store::new(backup.join("workspace.json")).lock(),
+            Err(Error::WorkspaceLocked)
+        ));
+        assert!(
+            replacement
+                .finish_admitted_option_selection_unknown(&mut state, &creds, admitted)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes);
+        assert_eq!(
+            std::fs::read(backup.join("workspace.json")).unwrap(),
+            durable
+        );
+        let reopened = Store::new(backup.join("workspace.json")).lock().unwrap();
+        assert_eq!(
+            reopened
+                .load()
+                .unwrap()
+                .option_send_journal
+                .state_for_request(request),
+            Some(OptionSendState::Unknown)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unwinding_or_stale_completion_retires_exact_admission_without_replay() {
+        let (mut state, creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let duplicate = duplicate_claim(&state, &creds, &c);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let admitted = store
+                .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+                .unwrap();
+            admitted.check_durable().unwrap();
+            panic!("synthetic worker unwind");
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            store
+                .admit_option_selection(&state, &creds, duplicate, &BTreeSet::new())
+                .is_err()
+        );
+        let recovered = store.load().unwrap();
+        store.save(&recovered).unwrap();
+        state = recovered;
+        let distinct = row(
+            &account,
+            "another-question",
+            "2026-01-01T00:00:01Z",
+            &["Alpha", "Beta"],
+        );
+        let second = state.append(account.id, distinct).unwrap();
+        store.save(&state).unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, second);
+        let duplicate = duplicate_claim(&state, &creds, &c);
+        let admitted = store
+            .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+            .unwrap();
+        let mut stale = state.clone();
+        state
+            .add_account(
+                Account::new("Another", Provider::Dot, Provider::Dot.default_url(), "").unwrap(),
+            )
+            .unwrap();
+        store.save(&state).unwrap();
+        let prior = std::fs::read(store.path()).unwrap();
+        assert!(
+            store
+                .finish_admitted_option_selection_unknown(&mut stale, &creds, admitted)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+        assert!(
+            store
+                .admit_option_selection(&state, &creds, duplicate, &BTreeSet::new())
+                .is_err()
+        );
+        let recovered = store.load().unwrap();
+        store.save(&recovered).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_finish_only_retires_own_admission_when_another_is_active() {
+        let (mut state, mut creds, account, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut second =
+            Account::new("Second", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        second.remote_profile = Some("second-profile".into());
+        second.remote_room = Some("second-room".into());
+        second.dot_account_id = Some("second-workspace".into());
+        state.add_account(second.clone()).unwrap();
+        creds
+            .set(second.id, "synthetic-second-token".into())
+            .unwrap();
+        let second_id = state
+            .append(
+                second.id,
+                row(
+                    &second,
+                    "second-question",
+                    "2026-01-01T00:00:00Z",
+                    &["Alpha", "Beta"],
+                ),
+            )
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, account.id, id);
+        let first = store
+            .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+            .unwrap();
+        let c = claim(&store, &mut state, &creds, second.id, second_id);
+        let second = store
+            .admit_option_selection(&state, &creds, c, &BTreeSet::new())
+            .unwrap();
+        first.check_durable().unwrap();
+        second.check_durable().unwrap();
+        let recovered = store.load().unwrap();
+        assert!(store.save(&recovered).is_err());
+        let rid = second.request_id();
+        store
+            .finish_admitted_option_selection_unknown(&mut state, &creds, first)
+            .unwrap();
+        assert_eq!(
+            state.option_send_journal.state_for_request(rid),
+            Some(OptionSendState::Claimed)
+        );
+        second.check_durable().unwrap();
+        store
+            .finish_admitted_option_selection_unknown(&mut state, &creds, second)
+            .unwrap();
+        assert_eq!(
+            state.option_send_journal.state_for_request(rid),
+            Some(OptionSendState::Unknown)
+        );
+    }
 }
