@@ -365,3 +365,33 @@ pub(crate) fn receipt(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_transport_decoder_depth_node_byte_and_duplicate_bounds() {
+        assert_eq!(
+            strict_json(br#"{"valid":[true,null,1,-2,1.5,"text"]}"#.as_slice()).unwrap(),
+            json!({"valid":[true,null,1,-2,1.5,"text"]})
+        );
+        for raw in [
+            r#"{"x":1,"x":1}"#,
+            r#"{"outer":{"x":1,"x":2}}"#,
+            r#"[{"x":1,"\u0078":2}]"#,
+            r#"{} {}"#,
+        ] {
+            assert!(strict_json(raw.as_bytes()).is_err());
+        }
+        let depth = format!(
+            "{}null{}",
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
+        assert!(strict_json(depth.as_bytes()).is_err());
+        let nodes = format!("[{}]", "null,".repeat(MAX_NODES) + "null");
+        assert!(strict_json(nodes.as_bytes()).is_err());
+        let bytes = vec![b' '; MAX_BYTES as usize + 1];
+        assert!(matches!(strict_json(bytes.as_slice()), Err(Error::Limit)));
+    }
+}
