@@ -141,6 +141,8 @@ mod direct_reader;
 mod direct_tail_badge;
 #[path = "conclave/direct_task_inspect.rs"]
 mod direct_task_inspect;
+#[path = "conclave/dot_challenge_hold.rs"]
+mod dot_challenge_hold;
 #[path = "conclave/group_queue_removal.rs"]
 mod group_queue_removal;
 #[path = "conclave/group_queue_resume.rs"]
@@ -2296,6 +2298,7 @@ struct View {
     unsent_ui: unsent::UnsentUi,
     unsent_edit_dialog: Option<unsent::unsent_edit::UnsentEditDialog>,
     unsent_edit_generation: Id,
+    dot_challenge_holds: dot_challenge_hold::AccountChallengeHolds,
     quarantine_settings: quarantine::QuarantineSettings,
     unsent_dispatches: BTreeMap<Id, Account>,
     dot_outbox_open: bool,
@@ -3352,6 +3355,7 @@ impl View {
             unsent_ui: unsent::UnsentUi::default(),
             unsent_edit_dialog: None,
             unsent_edit_generation: Id::new_v4(),
+            dot_challenge_holds: Default::default(),
             quarantine_settings: quarantine::QuarantineSettings::default(),
             unsent_dispatches: BTreeMap::new(),
             dot_outbox_open: false,
@@ -5483,6 +5487,11 @@ impl View {
             }
             return;
         }
+        if self.dot_challenge_holds.blocks_automatic(id) {
+            self.status = "Automatic observation paused for this Dot. Complete any manual verification, then allow observation.".into();
+            cx.notify();
+            return;
+        }
         if self.selection != Selection::Account(id)
             || self.dot_pane != DotPane::Chat
             || self.proxy_locked(id)
@@ -5657,6 +5666,9 @@ impl View {
                     .as_ref()
                     .is_some_and(|(_, current)| Arc::ptr_eq(current, &flag))
                 {
+                    let reported_challenge = result.as_ref().err().is_some_and(|e| {
+                        this.record_dot_challenge(&pin, Some(&flag), e)
+                    });
                     this.dot_live = None;
                     this.live_activity = None;
                     this.clear_live_bell();
@@ -5666,7 +5678,9 @@ impl View {
                         && this.dot_pane == DotPane::Chat
                         && this.credentials.generation(id) == Some(generation)
                     {
-                        this.status = if let Some(e) = merge_error {
+                        this.status = if reported_challenge {
+                            "Dot challenge reported; automatic observation paused. Complete verification in the official ChatGPT site if requested. No automatic retry.".into()
+                        } else if let Some(e) = merge_error {
                             format!(
                                 "{} merge stopped: {e}. Refresh history to reconcile.",
                                 mode.label()
@@ -5707,6 +5721,11 @@ impl View {
                 "Dot auto-refresh stopped"
             }
             .into();
+            cx.notify();
+            return;
+        }
+        if self.dot_challenge_holds.blocks_automatic(id) {
+            self.status = "Automatic observation paused for this Dot. Complete any manual verification, then allow observation.".into();
             cx.notify();
             return;
         }
@@ -5765,6 +5784,11 @@ impl View {
             return;
         };
         let id = watch.account();
+        if self.dot_challenge_holds.blocks_automatic(id) {
+            self.stop_challenged_observations(id, None);
+            cx.notify();
+            return;
+        }
         if self.selection != Selection::Account(id)
             || self.dot_pane != DotPane::Chat
             || self.group_management
@@ -5908,7 +5932,10 @@ impl View {
         auto: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.data.require_direct_owner(id).is_err() || self.proxy_locked(id) {
+        if (auto && self.dot_challenge_holds.blocks_automatic(id))
+            || self.data.require_direct_owner(id).is_err()
+            || self.proxy_locked(id)
+        {
             return;
         }
         let Ok(a) = self
@@ -5949,7 +5976,15 @@ impl View {
             self.stop_dot_watch();
             return;
         }
-        let flag = Arc::new(AtomicBool::new(false));
+        let Ok(challenge_pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
+            return;
+        };
+        let flag = challenge_pin.cancellation();
         self.busy.insert(id, flag.clone());
         if auto {
             self.dot_watch_leases.insert(id, flag.clone());
@@ -5980,23 +6015,20 @@ impl View {
                 {
                     return;
                 }
+                let auto_lease_current = !auto || this.dot_watch_leases.get(&id)
+                    .is_some_and(|lease| Arc::ptr_eq(lease, &flag));
+                let callback_current = auto_lease_current && !flag.load(Ordering::Acquire)
+                    && (!auto || (this.selection == Selection::Account(id)
+                        && this.dot_pane == DotPane::Chat
+                        && !this.app_settings_open && !this.group_management && !this.adding && !this.room_creating
+                        && this.dot_watch.as_ref().is_some_and(|w| w.matches(&expected)
+                            && this.credentials.generation(id) == Some(w.credential_generation))));
+                let reported_challenge = callback_current && result.as_ref().err().is_some_and(|e| {
+                    this.record_dot_challenge(&challenge_pin, Some(&flag), e)
+                });
                 this.busy.remove(&id);
-                if auto {
-                    if !this.dot_watch_leases.get(&id)
-                        .is_some_and(|lease| Arc::ptr_eq(lease, &flag)) {
-                        cx.notify();
-                        return;
-                    }
-                    this.dot_watch_leases.remove(&id);
-                }
-                if flag.load(Ordering::Acquire)
-                    || (auto
-                        && (this.selection != Selection::Account(id)
-                            || this.dot_pane != DotPane::Chat
-                            || this.app_settings_open || this.group_management || this.adding || this.room_creating
-                            || !this.dot_watch.as_ref().is_some_and(|w| w.matches(&expected)
-                                && this.credentials.generation(id) == Some(w.credential_generation))))
-                {
+                if auto && auto_lease_current { this.dot_watch_leases.remove(&id); }
+                if !callback_current {
                     cx.notify();
                     return;
                 }
@@ -6029,8 +6061,14 @@ impl View {
                         }
                     ),
                     Err(e) => {
-                        this.stop_dot_watch();
-                        format!("Dot history unchanged; auto-refresh stopped: {e}")
+                        if reported_challenge {
+                            "Dot history unchanged; automatic observation paused. Complete verification in the official ChatGPT site if requested. No automatic retry.".into()
+                        } else if matches!(&e, Error::DotChallenge) {
+                            "Stale Dot challenge observation discarded; no new account pause.".into()
+                        } else {
+                            this.stop_dot_watch();
+                            format!("Dot history unchanged; auto-refresh stopped: {e}")
+                        }
                     }
                 };
                 cx.notify();
@@ -8021,9 +8059,11 @@ impl View {
             .iter()
             .copied()
             .filter(|member| {
-                self.data
-                    .account(*member)
-                    .is_ok_and(|a| a.provider == Provider::Dot)
+                !self.dot_challenge_holds.blocks_automatic(*member)
+                    && self
+                        .data
+                        .account(*member)
+                        .is_ok_and(|a| a.provider == Provider::Dot)
             })
             .collect();
         if members.is_empty() {
@@ -8071,7 +8111,8 @@ impl View {
         generation: Id,
         cx: &mut Context<Self>,
     ) {
-        if self.selection != Selection::Room(room)
+        if self.dot_challenge_holds.blocks_automatic(member)
+            || self.selection != Selection::Room(room)
             || self.vault_busy
             || self.busy.contains_key(&room)
             || self.busy.contains_key(&member)
@@ -8122,7 +8163,15 @@ impl View {
             self.group_observed_unread
                 .discard_member_baseline(room, member, generation);
         }
-        let flag = Arc::new(AtomicBool::new(false));
+        let Ok(challenge_pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            member,
+            conclave::active_route::RouteUse::Group(room),
+        ) else {
+            return;
+        };
+        let flag = challenge_pin.cancellation();
         self.busy.insert(member, flag.clone());
         self.group_observation_leases.insert(
             member,
@@ -8147,8 +8196,10 @@ impl View {
                 if !this.group_observation_leases.get(&member).is_some_and(|lease|lease.matches(room,generation,&flag)){return;}
                 this.group_observation_leases.remove(&member);
                 if !this.busy.get(&member).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
+                let callback_current=!flag.load(Ordering::Acquire) && this.selection==Selection::Room(room) && this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation);
+                let reported_challenge=callback_current && result.as_ref().err().is_some_and(|e|this.record_dot_challenge(&challenge_pin,Some(&flag),e));
                 this.busy.remove(&member);
-                if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) || !this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation) {this.group_observed_unread.discard_member_baseline(room,member,generation);cx.notify();return;}
+                if !callback_current {this.group_observed_unread.discard_member_baseline(room,member,generation);cx.notify();return;}
                 let merged=(||->conclave::Result<_>{
                     let mut next=this.data.clone();
                     let scan=result?;
@@ -8183,16 +8234,39 @@ impl View {
                             this.status=format!("Group observation: {} pages, {} new, {} updated; remote messages, not inferred turn replies.",report.pages,count.group.added,count.group.updated);
                         }
                     },
-                    Err(e)=>{this.status=format!("Group member observation stopped: {e}");this.set_group_watch(None);},
+                    Err(e)=>{
+                        if reported_challenge {
+                            this.group_observed_unread.discard_member_baseline(room,member,generation);
+                            this.status="Dot member challenge reported; automatic observation paused for this member only. No automatic retry.".into();
+                        } else if matches!(&e,Error::DotChallenge) {
+                            this.group_observed_unread.discard_member_baseline(room,member,generation);
+                            this.status="Stale Dot challenge observation discarded; no new account pause.".into();
+                        } else {
+                            this.status=format!("Group member observation stopped: {e}");this.set_group_watch(None);
+                        }
+                    },
                 }
                 cx.notify();
             });
         }).detach();
     }
     fn drive_dot_room(&mut self, id: Id, member: Id, cx: &mut Context<Self>) {
+        if self.dot_challenge_holds.blocks_automatic(member) {
+            self.status = "This Dot member is paused for manual verification. The reviewed queue remains unsent.".into();
+            cx.notify();
+            return;
+        }
         if self.busy.contains_key(&id) || self.busy.contains_key(&member) {
             return;
         }
+        let Ok(challenge_pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            member,
+            conclave::active_route::RouteUse::Group(id),
+        ) else {
+            return;
+        };
         let secret = self.credentials.get(member);
         let dispatch = match self
             .store
@@ -8209,24 +8283,32 @@ impl View {
                 return;
             }
         };
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = challenge_pin.cancellation();
         self.busy.insert(id, flag.clone());
         self.busy.insert(member, flag.clone());
         self.status = "Sending exact group prompt to Dot…".into();
         cx.notify();
+        let worker_flag = flag.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { dispatch.send(secret.as_ref().map(|s| s.as_str()), &flag) });
+            .spawn(async move { dispatch.send(secret.as_ref().map(|s| s.as_str()), &worker_flag) });
         cx.spawn(async move|weak,cx|{
             let completion=task.await;
             let _=weak.update(cx,|this,cx|{
-                this.busy.remove(&id);
-                this.busy.remove(&member);
-                this.status=match this.store.finish_dot_room_dispatch(&mut this.data,completion){
+                let owns_room=this.busy.get(&id).is_some_and(|current| Arc::ptr_eq(current,&flag));
+                let owns_member=challenge_pin.owns_lease(this.busy.get(&member));
+                let typed_challenge=completion.reported_challenge(challenge_pin.account(), id);
+                let current=owns_room && owns_member && challenge_pin.require_current_callback(&this.data,&this.credentials,Some(&flag)).is_ok();
+                if current && typed_challenge { this.record_dot_challenge(&challenge_pin,Some(&flag),&Error::DotChallenge); }
+                if owns_room { this.busy.remove(&id); }
+                if owns_member { this.busy.remove(&member); }
+                let result=this.store.finish_dot_room_dispatch(&mut this.data,completion);
+                if !owns_room || !owns_member {cx.notify();return;}
+                this.status=match result{
                     Ok(_)=>"Dot accepted group message; observing actual incoming responses. ACK is not a reply.".into(),
                     Err(e)=>format!("Dot group delivery uncertain: {e}. No retry."),
                 };
-                if this.selection==Selection::Room(id)&&let Some((room,_,offset,generation))=this.group_watch&&room==id {
+                if current && !typed_challenge && this.selection==Selection::Room(id)&&let Some((room,_,offset,generation))=this.group_watch&&room==id {
                     this.set_group_watch(Some((id,0,offset,generation)));
                     this.group_watch_tick(cx);
                 }
@@ -9600,6 +9682,9 @@ impl View {
             .map(|s| (s.id, s.target.id))
             .collect();
         for (sid, aid) in due {
+            if self.dot_challenge_holds.blocks_schedule(aid) {
+                continue;
+            }
             let busy = self.schedule_route_busy(aid);
             let available = self.credentials.contains(aid)
                 || self.data.account(aid).is_ok_and(|a| {
@@ -9697,14 +9782,25 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let completion = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.status = match this.store.complete_schedule_worker(
+                let challenge = completion.current_dot_challenge_account(&this.data,&this.credentials,&this.busy);
+                if let Some(account) = challenge
+                    && let Some(scope) = dot_challenge_hold::HoldScope::capture(&this.data,&this.credentials,account) {
+                        this.record_current_schedule_challenge(scope);
+                    }
+                this.status = match this.store.complete_schedule_worker_report(
                     &mut this.data,
                     &this.credentials,
                     &mut this.busy,
                     completion,
                     conclave::now_ms(),
                 ) {
-                    Ok(outcome) => format!("Scheduled run: {outcome:?}"),
+                    Ok(report) => {
+                        if let Some(account)=report.challenge_account {
+                            this.dot_challenge_holds.schedule_pause_committed(account);
+                            "Scheduled run Unknown; Dot challenge reported. This account's future schedules are paused. Complete manual verification if requested; no retry.".into()
+                        } else { format!("Scheduled run: {:?}",report.outcome) }
+                    },
+                    Err(e) if challenge.is_some() => format!("Dot challenge reported; pause not saved: {e}. Automatic schedules are blocked this session. Explicitly pause enabled schedules before closing or restarting; no retry."),
                     Err(e) => format!("Scheduled result not correlated or saved: {e}. Restart to recover the pending claim; no retry."),
                 };
                 cx.notify();
@@ -9850,6 +9946,15 @@ impl View {
             || self.vault_busy
             || self.schedule_calendar.is_some()
         {
+            return;
+        }
+        if !paused
+            && self
+                .schedule_target
+                .is_some_and(|id| self.dot_challenge_holds.blocks_schedule(id))
+        {
+            self.status = "This account's schedules are paused for manual verification or an unsaved pause. Save paused instead, or resolve the pause before enabling.".into();
+            cx.notify();
             return;
         }
         let result = (|| -> conclave::Result<()> {
@@ -10063,6 +10168,16 @@ impl View {
         {
             return;
         }
+        if self
+            .schedule_timing_edit
+            .and_then(|id| self.data.schedules.iter().find(|s| s.id == id))
+            .is_some_and(|s| self.dot_challenge_holds.blocks_schedule(s.target.id))
+        {
+            self.status =
+                "Resolve this account's schedule pause before enabling a new timing.".into();
+            cx.notify();
+            return;
+        }
         let result = (|| -> conclave::Result<()> {
             let id = self.schedule_timing_edit.ok_or(Error::Conflict)?;
             let review = self.schedule_timing_review.take().ok_or(Error::Conflict)?;
@@ -10236,6 +10351,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.dot_challenge_holds.retain_accounts(&self.data);
         #[cfg(all(target_os = "linux", feature = "portal-open"))]
         {
             self.cancel_reader_link_worker();
@@ -14168,6 +14284,7 @@ impl View {
                     )
                     .test_support(),
             )
+            .when_some(self.dot_challenge_banner(id,room,cx),|panel,strip|panel.child(strip))
             .when_some((!room && is_dot).then(||self.direct_unread_strip(id,cx)).flatten(),|panel,strip|panel.child(strip))
             .when_some(room.then(||self.group_unread_strip(id,cx)).flatten(),|panel,strip|panel.child(strip))
             .when_some(empty_history_account,|panel,account|panel.child(

@@ -24,6 +24,15 @@ pub struct DotRoomCompletion {
     dispatch: DotRoomDispatch,
     result: Result<SendOutcome>,
 }
+impl DotRoomCompletion {
+    /// Coarse first-party diagnostic only. The UI must still prove the exact
+    /// current worker, route, ownership, credential and lease before pausing.
+    pub fn reported_challenge(&self, account: &Account, room: Id) -> bool {
+        self.dispatch.account == *account
+            && self.dispatch.room == room
+            && matches!(&self.result, Err(Error::DotChallenge))
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DotRoomAck {
     pub room: Id,

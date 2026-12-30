@@ -28,6 +28,7 @@ impl View {
     pub(super) fn paused_schedule_run_available(&self, s: &Schedule) -> bool {
         self.paused_schedule_run_scope_idle()
             && self.paused_schedule_run_dialog.is_none()
+            && !self.dot_challenge_holds.blocks_schedule(s.target.id)
             && s.next_at_ms.is_none()
             && s.is_recurring()
             && s.absolute_once.is_none()
@@ -65,6 +66,9 @@ impl View {
         else {
             return;
         };
+        if self.dot_challenge_holds.blocks_schedule(aid) {
+            return;
+        }
         let review = match PausedScheduleRunReview::prepare(
             &self.data,
             &self.credentials,
@@ -133,6 +137,9 @@ impl View {
         self.paused_schedule_run_scope_idle()
             && self.paused_schedule_run_dialog.as_ref().is_some_and(|d| {
                 d.review.id() == id
+                    && !self
+                        .dot_challenge_holds
+                        .blocks_schedule(d.review.original().target.id)
                     && !d.stale
                     && d.review.current(
                         &self.data,

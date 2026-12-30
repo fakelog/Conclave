@@ -48,7 +48,8 @@ impl View {
                 // unavailable or already has an in-flight claim.
                 ScheduleRowCommand::Pause => row.next_at_ms.is_some(),
                 ScheduleRowCommand::Resume => {
-                    row.next_at_ms.is_none()
+                    !self.dot_challenge_holds.blocks_schedule(row.target.id)
+                        && row.next_at_ms.is_none()
                         && self.schedule_calendar.is_none()
                         && self.schedule_edit.is_none()
                         && self.schedule_timing_edit.is_none()
@@ -61,7 +62,8 @@ impl View {
                             .is_ok()
                 }
                 ScheduleRowCommand::ManualRun => {
-                    row.next_at_ms.is_some()
+                    !self.dot_challenge_holds.blocks_schedule(row.target.id)
+                        && row.next_at_ms.is_some()
                         && self.schedule_edit.is_none()
                         && self.schedule_timing_edit.is_none()
                         && self.schedule_calendar.is_none()
@@ -75,7 +77,8 @@ impl View {
                             .is_ok()
                 }
                 ScheduleRowCommand::Rearm { .. } => {
-                    self.schedule_calendar.is_none()
+                    !self.dot_challenge_holds.blocks_schedule(row.target.id)
+                        && self.schedule_calendar.is_none()
                         && self.schedule_edit.is_none()
                         && self.schedule_timing_edit.is_none()
                         && row.next_at_ms.is_none()
@@ -199,6 +202,10 @@ impl View {
             }
             self.store.save(&next)?;
             self.data = next;
+            if pin.command == ScheduleRowCommand::Pause {
+                self.dot_challenge_holds
+                    .explicit_pause_saved(&self.data, pin.original.target.id);
+            }
             Ok(())
         })();
         self.status = match result {
