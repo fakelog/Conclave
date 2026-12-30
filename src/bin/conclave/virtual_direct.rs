@@ -839,6 +839,12 @@ pub(super) fn render_row(
     let assistant = m.role == Role::Assistant;
     let user = m.role == Role::User;
     let first_in_run = chronology.first_in_run;
+    // BotArk ChatMessage roles are user/bot. System notices are not chat
+    // messages. For actual visible rows use exactly the retained timestamp,
+    // including the tombstone's intentionally preserved recorded time.
+    let recorded_clock = (m.role != Role::System)
+        .then(|| direct_chronology::recorded_clock(m.created_at_ms))
+        .flatten();
     // One digest shared by the card header and ordinary footer actions.
     let actions = copy_action.and_then(|action| action.pin(m).map(|pin| (action, pin)));
     let quote = copy_action
@@ -1076,7 +1082,7 @@ pub(super) fn render_row(
                 .child(
                     h_flex()
                         .gap_1()
-                        .when(quote.is_some() || schedule_provenance.is_some(), |footer| footer.flex_wrap())
+                        .when(quote.is_some() || schedule_provenance.is_some() || recorded_clock.is_some(), |footer| footer.flex_wrap())
                         .px(px(6.))
                         .mt_1()
                         .min_h(px(20.))
@@ -1088,6 +1094,10 @@ pub(super) fn render_row(
                                 .child(gpui_kit::component::tag::Tag::secondary().small()
                                     .child(provenance.label().test_text(provenance.label())))
                                 .test_support())
+                        })
+                        .when_some(recorded_clock, |footer, clock| {
+                            footer.child(div().id(SharedString::from(format!("direct-recorded-clock-{}",m.id)))
+                                .flex_shrink_0().child(clock.clone().test_text(clock)).test_support())
                         })
                         .child(div().child(format!("{:?}", m.delivery)))
                         .when_some(

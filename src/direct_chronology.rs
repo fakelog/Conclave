@@ -28,12 +28,24 @@ pub struct RowChronology {
     pub first_in_run: bool,
 }
 
-fn day(message: &Message) -> DayLabel {
-    if message.created_at_ms == 0 {
-        return DayLabel::Unavailable;
+fn recorded_stamp(created_at_ms: u64) -> Option<time::OffsetDateTime> {
+    if created_at_ms == 0 {
+        return None;
     }
-    // A timestamp outside the supported calendar range is not a date.
-    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(message.created_at_ms) * 1_000_000)
+    // An unavailable or out-of-range recorded timestamp stays unavailable.
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(created_at_ms) * 1_000_000).ok()
+}
+
+/// The recorded message clock, not a send/receipt/reply or inferred remote
+/// timestamp. Use the same explicit UTC calendar as the day divider; no
+/// current clock, ambient local timezone, or timestamp substitution.
+pub fn recorded_clock(created_at_ms: u64) -> Option<String> {
+    let stamp = recorded_stamp(created_at_ms)?;
+    Some(format!("{:02}:{:02} UTC", stamp.hour(), stamp.minute()))
+}
+
+fn day(message: &Message) -> DayLabel {
+    recorded_stamp(message.created_at_ms)
         .map_or(DayLabel::Unavailable, |stamp| DayLabel::Known(stamp.date()))
 }
 
