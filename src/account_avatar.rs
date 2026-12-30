@@ -236,6 +236,9 @@ pub(crate) fn validate_records(
     records: &BTreeMap<Id, AccountAvatarRecord>,
     accounts: &[Account],
 ) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
     if records.len() > MAX_AVATAR_RECORDS {
         return Err(Error::Limit);
     }
@@ -350,6 +353,37 @@ impl Snapshot {
     pub fn account_avatar(&self, id: Id) -> Option<(Id, &AvatarPhoto)> {
         let record = self.exact_avatar_record(id).ok().flatten()?;
         Some((record.revision, record.photo.as_ref()?))
+    }
+    /// A coherent display-only photo map for renderer cache synchronization.
+    /// Count every matching raw account row; an ambiguous ID has no photo.
+    /// No image decoding or credential/route authority is involved.
+    pub fn account_avatar_photos(&self) -> BTreeMap<Id, (Id, &AvatarPhoto)> {
+        if self.account_avatars.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut unique = BTreeMap::new();
+        for account in &self.accounts {
+            if self
+                .account_avatars
+                .get(&account.id)
+                .is_some_and(|record| record.photo.is_some())
+            {
+                unique
+                    .entry(account.id)
+                    .and_modify(|valid| *valid = false)
+                    .or_insert(account.provider == Provider::Dot && !account.id.is_nil());
+            }
+        }
+        unique
+            .into_iter()
+            .filter_map(|(id, valid)| {
+                if !valid {
+                    return None;
+                }
+                let record = self.account_avatars.get(&id)?;
+                Some((id, (record.revision, record.photo.as_ref()?)))
+            })
+            .collect()
     }
     pub(crate) fn account_avatar_revision(&self, id: Id) -> Option<Id> {
         self.account_avatars.get(&id).map(|record| record.revision)
