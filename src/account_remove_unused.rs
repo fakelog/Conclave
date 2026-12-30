@@ -62,6 +62,7 @@ pub struct UnusedDotRemovalReview {
     account: Account,
     pinned: bool,
     generation: Option<Id>,
+    avatar_revision: Option<Id>,
 }
 impl UnusedDotRemovalReview {
     pub fn prepare(
@@ -79,6 +80,7 @@ impl UnusedDotRemovalReview {
             account,
             pinned: state.is_account_pinned(id),
             generation: credentials.generation(id),
+            avatar_revision: state.account_avatar_revision(id),
         })
     }
     pub fn account(&self) -> &Account {
@@ -102,6 +104,7 @@ impl UnusedDotRemovalReview {
         unused_dot_account(state, id, protected).is_ok_and(|a| a == &self.account)
             && state.is_account_pinned(id) == self.pinned
             && credentials.generation(id) == self.generation
+            && state.account_avatar_revision(id) == self.avatar_revision
     }
 
     pub fn confirm(
@@ -122,7 +125,15 @@ impl UnusedDotRemovalReview {
         // there is no cascade that removes references or any vault operation.
         // A crash/late fsync error can leave disk metadata removed, while
         // this process has not applied the removal; never auto-retry it.
-        store.save(&next)?;
+        if state.account_avatars.contains_key(&id) {
+            store.save_avatar_edit(
+                state,
+                &next,
+                crate::account_avatar::AvatarWrite::RemoveAccount(id),
+            )?;
+        } else {
+            store.save(&next)?;
+        }
         *state = next;
         credentials.remove(id);
         Ok(id)
@@ -138,6 +149,7 @@ fn candidate(state: &Snapshot, id: Id) -> Result<Snapshot> {
         .ok_or(Error::NotFound)?;
     next.forget_account_note_revision(id)?;
     next.forget_account_fact_revision(id)?;
+    next.forget_account_avatar(id);
     next.forget_native_model_preference(id);
     next.accounts.remove(index);
     next.forget_account_pin(id);

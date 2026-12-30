@@ -72,6 +72,63 @@ pub fn supported(p: Provider) -> bool {
         Provider::OpenAiCompatible | Provider::GeminiApi | Provider::Dot
     )
 }
+/// Single user-selected local image, pinned path/inode and bounded bytes.
+pub(crate) fn read_picker_image_bytes(
+    path: &Path,
+    chosen: &Path,
+    approved: bool,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    if !approved
+        || path != chosen
+        || !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(Error::Conflict);
+    }
+    let file = crate::workspace::read_pinned(path)?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_INPUT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Local)?;
+    Ok(bytes)
+}
+
+/// Bounded PNG/JPEG decode shared by reviewed message images and local
+/// avatar photos. No source metadata or path enters decoded pixels.
+pub(crate) fn decode_bounded_rgba(bytes: &[u8]) -> Result<image::RgbaImage> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_INPUT {
+        return Err(Error::Limit);
+    }
+    let format = image::guess_format(bytes).map_err(|_| Error::Invalid("image format"))?;
+    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
+        return Err(Error::Invalid("only PNG/JPEG accepted"));
+    }
+    let (width, height) = ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|_| Error::Invalid("image header"))?;
+    if !valid_dimensions(width, height) {
+        return Err(Error::Limit);
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|_| Error::Invalid("image decoding"))?
+        .into_rgba8();
+    if image.dimensions() != (width, height) {
+        return Err(Error::Conflict);
+    }
+    Ok(image)
+}
 impl PreparedImage {
     pub fn open(scope: &Scope, path: &Path, approved: bool) -> Result<Self> {
         Self::decode(&scope.read_bytes(path, approved, MAX_INPUT)?)
@@ -80,52 +137,11 @@ impl PreparedImage {
     /// grant. The selected path must match verbatim and open as a pinned
     /// regular file, with no symlink traversal or fallback.
     pub fn open_picker_selection(path: &Path, chosen: &Path, approved: bool) -> Result<Self> {
-        if !approved
-            || path != chosen
-            || !path.is_absolute()
-            || path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            })
-        {
-            return Err(Error::Conflict);
-        }
-        let file = crate::workspace::read_pinned(path)?;
-        let mut bytes = zeroize::Zeroizing::new(Vec::new());
-        file.take(MAX_INPUT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::Local)?;
-        Self::decode(&bytes)
+        Self::decode(&read_picker_image_bytes(path, chosen, approved)?)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() as u64 > MAX_INPUT {
-            return Err(Error::Limit);
-        }
-        let format = image::guess_format(bytes).map_err(|_| Error::Invalid("image format"))?;
-        if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
-            return Err(Error::Invalid("only PNG/JPEG accepted"));
-        }
-        let (width, height) = ImageReader::with_format(Cursor::new(bytes), format)
-            .into_dimensions()
-            .map_err(|_| Error::Invalid("image header"))?;
-        if !valid_dimensions(width, height) {
-            return Err(Error::Limit);
-        }
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_DIMENSION);
-        limits.max_image_height = Some(MAX_DIMENSION);
-        limits.max_alloc = Some(96 * 1024 * 1024);
-        reader.limits(limits);
-        let image = reader
-            .decode()
-            .map_err(|_| Error::Invalid("image decoding"))?
-            .into_rgba8();
-        if image.dimensions() != (width, height) {
-            return Err(Error::Conflict);
-        }
+        let image = decode_bounded_rgba(bytes)?;
+        let (width, height) = image.dimensions();
         let mut output = Cursor::new(Vec::new());
         image
             .write_to(&mut output, ImageFormat::Png)

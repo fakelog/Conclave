@@ -34,40 +34,57 @@ fn select_workspace(current: &Path, legacy: &Path) -> Result<PathBuf> {
     };
     Ok(dir.join("workspace.json"))
 }
-/// Read only the journal from a bounded prior workspace JSON. Requiring a
-/// map and a single journal field prevents ambiguous or non-object inputs
-/// from masquerading as an empty reservation history.
-fn prior_option_journal(raw: &[u8]) -> Result<crate::dot_option_send::OptionSendJournal> {
+/// Read the bounded prior metadata witnesses in one map pass. Ordinary
+/// saves compare the exact avatar wire map without re-decoding photos.
+/// Worker admission continues using its existing exact prior CAS.
+struct PriorMetadata<'a> {
+    journal: crate::dot_option_send::OptionSendJournal,
+    avatars: crate::account_avatar::AvatarMapWitness<'a>,
+}
+fn prior_metadata(raw: &[u8]) -> Result<PriorMetadata<'_>> {
     use serde::de::{IgnoredAny, MapAccess, Visitor};
-    struct JournalOnly;
-    impl<'de> Visitor<'de> for JournalOnly {
-        type Value = crate::dot_option_send::OptionSendJournal;
+    struct MetadataOnly;
+    impl<'de> Visitor<'de> for MetadataOnly {
+        type Value = PriorMetadata<'de>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("workspace object with a unique option journal")
+            f.write_str("workspace object with unique metadata witnesses")
         }
         fn visit_map<A: MapAccess<'de>>(
             self,
             mut map: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut journal = None;
+            let mut avatars = None;
             while let Some(key) = map.next_key::<String>()? {
-                if key == "option_send_journal" {
-                    if journal.is_some() {
-                        return Err(serde::de::Error::duplicate_field("option_send_journal"));
+                match key.as_str() {
+                    "option_send_journal" => {
+                        if journal.is_some() {
+                            return Err(serde::de::Error::duplicate_field("option_send_journal"));
+                        }
+                        journal = Some(map.next_value()?);
                     }
-                    journal = Some(map.next_value()?);
-                } else {
-                    map.next_value::<IgnoredAny>()?;
+                    "account_avatars" => {
+                        if avatars.is_some() {
+                            return Err(serde::de::Error::duplicate_field("account_avatars"));
+                        }
+                        avatars = Some(map.next_value()?);
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
                 }
             }
-            Ok(journal.unwrap_or_default())
+            Ok(PriorMetadata {
+                journal: journal.unwrap_or_default(),
+                avatars: avatars.unwrap_or_default(),
+            })
         }
     }
     let mut parser = serde_json::Deserializer::from_slice(raw);
-    let journal =
-        serde::Deserializer::deserialize_map(&mut parser, JournalOnly).map_err(|_| Error::Local)?;
+    let metadata = serde::Deserializer::deserialize_map(&mut parser, MetadataOnly)
+        .map_err(|_| Error::Local)?;
     parser.end().map_err(|_| Error::Local)?;
-    Ok(journal)
+    Ok(metadata)
 }
 
 fn exact_option_snapshot(raw: &[u8], expected: &Snapshot) -> Result<Snapshot> {
@@ -556,7 +573,13 @@ impl Store {
         {
             return Err(Error::Conflict);
         }
-        self.save_metadata_locked(s, Some((prior, false)), &commit, Some(worker.request))?;
+        self.save_metadata_locked(
+            s,
+            Some((prior, false)),
+            &commit,
+            Some(worker.request),
+            crate::account_avatar::AvatarWrite::Keep,
+        )?;
         commit
             .option_admissions
             .insert(worker.request, OptionAdmissionState::Retired);
@@ -582,7 +605,28 @@ impl Store {
 
     fn save_metadata(&self, s: &Snapshot, expected: Option<(&Snapshot, bool)>) -> Result<()> {
         let commit = self.commit.lock().map_err(|_| Error::Local)?;
-        self.save_metadata_locked(s, expected, &commit, None)
+        self.save_metadata_locked(
+            s,
+            expected,
+            &commit,
+            None,
+            crate::account_avatar::AvatarWrite::Keep,
+        )
+    }
+
+    /// Exact prior CAS for one reviewed avatar edit or its unused-account
+    /// removal. Ordinary metadata saves may never alter its record map.
+    pub(crate) fn save_avatar_edit(
+        &self,
+        prior: &Snapshot,
+        s: &Snapshot,
+        avatar: crate::account_avatar::AvatarWrite,
+    ) -> Result<()> {
+        if avatar == crate::account_avatar::AvatarWrite::Keep {
+            return Err(Error::Conflict);
+        }
+        let commit = self.commit.lock().map_err(|_| Error::Local)?;
+        self.save_metadata_locked(s, Some((prior, false)), &commit, None, avatar)
     }
 
     fn save_metadata_locked(
@@ -591,6 +635,7 @@ impl Store {
         expected: Option<(&Snapshot, bool)>,
         commit: &MetadataCommit,
         finishing: Option<Uuid>,
+        avatar: crate::account_avatar::AvatarWrite,
     ) -> Result<()> {
         self.require_lock()?;
         s.validate()?;
@@ -602,15 +647,34 @@ impl Store {
         let prior = self.read_locked_bytes(MAX_STORE_BYTES)?;
         let old = match (prior, expected) {
             (Some(raw), Some((expected, _))) => {
-                exact_option_snapshot(&raw, expected)?.option_send_journal
+                let persisted = exact_option_snapshot(&raw, expected)?;
+                if !avatar.permits(&persisted, s) {
+                    return Err(Error::Conflict);
+                }
+                persisted.option_send_journal
             }
-            (Some(raw), None) => prior_option_journal(&raw)?,
+            (Some(raw), None) => {
+                let prior = prior_metadata(&raw)?;
+                if avatar != crate::account_avatar::AvatarWrite::Keep
+                    || !prior.avatars.matches(&s.account_avatars)
+                {
+                    return Err(Error::Conflict);
+                }
+                prior.journal
+            }
             (None, Some((expected, append)))
                 if !append || !expected.option_send_journal.is_empty() =>
             {
                 return Err(Error::Conflict);
             }
-            (None, _) => Default::default(),
+            (None, _) => {
+                if avatar != crate::account_avatar::AvatarWrite::Keep
+                    || !s.account_avatars.is_empty()
+                {
+                    return Err(Error::Conflict);
+                }
+                Default::default()
+            }
         };
         old.require_successor(
             &s.option_send_journal,

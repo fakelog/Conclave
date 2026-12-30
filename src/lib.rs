@@ -2,6 +2,7 @@
 //! from BotArk (MIT, Copyright (c) 2026 BotHub contributors).
 #![forbid(unsafe_code)]
 mod account_archive_eligibility;
+pub mod account_avatar;
 pub mod account_facts;
 pub mod account_lifecycle;
 pub mod account_notes;
