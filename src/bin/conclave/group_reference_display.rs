@@ -656,6 +656,43 @@ impl View {
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 impl View {
+    pub(super) fn reference_fixture_reveal_pending(&self) -> bool {
+        self.group_reference_reveal
+            .as_ref()
+            .is_some_and(|r| r.pending)
+    }
+
+    pub(super) fn reference_fixture_reveal_present(&self) -> bool {
+        self.group_reference_reveal.is_some()
+    }
+
+    pub(super) fn reference_fixture_rearm(&mut self) -> bool {
+        let Some(old) = self.group_reference_reveal.clone() else {
+            return false;
+        };
+        self.begin_reference_find_reveal(old.pin.room, Some(old.pin.row), old.session, &old.query);
+        self.reference_fixture_reveal_pending()
+    }
+
+    pub(super) fn reference_fixture_invalid_probe(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.reference_fixture_rearm() {
+            return false;
+        }
+        let Some(reveal) = self.group_reference_reveal.clone() else {
+            return false;
+        };
+        let outer = self.reference_outer(reveal.pin.room);
+        let measured = outer.measure(&reveal.body_scroll);
+        let owner = self.group_viewport_owner_generation;
+        self.finish_reference_reveal(&reveal, measured, owner, false, w, cx);
+        !self.reference_fixture_reveal_pending()
+            && outer.measure(&reveal.body_scroll).offset == measured.offset
+    }
+
     pub(super) fn reference_fixture_control(
         &self,
         room: Id,
@@ -686,5 +723,27 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         self.toggle_group_reference(control, w, cx);
+    }
+}
+
+#[cfg(test)]
+mod reference_measure_tests {
+    use super::{ReferenceMeasurement, ReferenceOuterOffset};
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn exact_reference_start_reveal_never_moves_an_already_visible_body() {
+        let measure = |top: f32, body_height: f32| ReferenceMeasurement {
+            viewport: Bounds::new(point(px(0.), px(100.)), size(px(500.), px(300.))),
+            body: Bounds::new(point(px(100.), px(top)), size(px(300.), px(body_height))),
+            offset: ReferenceOuterOffset::Eager(point(px(0.), px(-500.))),
+        };
+        assert!(!measure(200., 0.).valid());
+        assert!(measure(200., 600.).valid());
+        assert_eq!(measure(200., 600.).reveal_delta(px(32.)), px(0.));
+        assert_eq!(measure(385., 600.).reveal_delta(px(32.)), px(17.));
+        assert_eq!(measure(500., 600.).reveal_delta(px(32.)), px(132.));
+        assert_eq!(measure(60., 600.).reveal_delta(px(32.)), px(-40.));
+        assert_eq!(measure(395., 5.).reveal_delta(px(32.)), px(0.));
     }
 }

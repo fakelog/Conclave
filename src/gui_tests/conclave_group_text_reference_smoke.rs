@@ -1058,20 +1058,18 @@ fn exercise_disclosure(width: f32, height: f32, long: bool) {
         assert!(scroll_bounds.size.height <= w.rem_size() * 12. + px(2.));
         let body_bounds = w.find(body(1)).bounds();
         assert!(body_bounds.size.height > scroll_bounds.size.height);
-        let offset = body_bounds.top() - scroll_bounds.top();
-        w.scroll(
-            scroll(1),
-            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-120.))),
-            cx,
+        let v = view.read(cx);
+        let viewport = v.virtual_group.as_ref().map_or_else(
+            || v.group_find_scroll.bounds(),
+            |timeline| timeline.state().viewport_bounds(),
         );
-        w.render_frame(cx);
-        assert!(w.find(body(1)).bounds().top() - w.find(scroll(1)).bounds().top() < offset);
-        w.scroll(
-            scroll(1),
-            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(240.))),
-            cx,
+        assert!(scroll_bounds.top() >= viewport.top() - px(1.));
+        assert!(
+            scroll_bounds.top() + (w.rem_size()*2.).min(scroll_bounds.size.height)
+                <= viewport.bottom() + px(1.),
+            "explicit Find failed to reveal the first lines of the matching reference: {scroll_bounds:?}, viewport {viewport:?}",
         );
-        w.render_frame(cx);
+        assert!(!v.reference_fixture_reveal_pending());
     })
     .unwrap();
     app.run_until_parked();
@@ -1086,11 +1084,214 @@ fn exercise_disclosure(width: f32, height: f32, long: bool) {
         ));
         image.save(path).unwrap();
     }
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let scroll_bounds = w.find(scroll(1)).bounds();
+        let body_bounds = w.find(body(1)).bounds();
+        let offset = body_bounds.top() - scroll_bounds.top();
+        w.scroll(
+            scroll(1),
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find(body(1)).bounds().top() - w.find(scroll(1)).bounds().top() < offset);
+        w.scroll(
+            scroll(1),
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(240.))),
+            cx,
+        );
+        w.render_frame(cx);
+        // Genuine ordinary wheel movement after the explicit Find reveal
+        // must not be undone by a repeated measurement or a repaint.
+        if width < 1200. {
+            use gpui_kit::{InputEvent as _, MouseMoveEvent, ScrollEvent};
+            let v = view.read(cx);
+            let before_virtual = v
+                .virtual_group
+                .as_ref()
+                .map(|t| t.state().logical_scroll_top());
+            let before_eager = v.group_find_scroll.offset();
+            let viewport = v.virtual_group.as_ref().map_or_else(
+                || v.group_find_scroll.bounds(),
+                |t| t.state().viewport_bounds(),
+            );
+            // The left padding is within the outer list, outside the
+            // right-aligned nested reference scroll area.
+            let position = point(viewport.left() + px(8.), viewport.center().y);
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: w.modifiers(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+            w.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(180.))),
+                    modifiers: w.modifiers(),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(
+                before_virtual
+                    != v.virtual_group
+                        .as_ref()
+                        .map(|t| t.state().logical_scroll_top())
+                    || before_eager != v.group_find_scroll.offset(),
+                "test must witness actual outer wheel movement"
+            );
+        }
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let before_virtual = v
+            .virtual_group
+            .as_ref()
+            .map(|t| t.state().logical_scroll_top());
+        let before_eager = v.group_find_scroll.offset();
+        view.update(cx, |_, cx| cx.notify());
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            before_virtual,
+            v.virtual_group
+                .as_ref()
+                .map(|t| t.state().logical_scroll_top())
+        );
+        assert_eq!(before_eager, v.group_find_scroll.offset());
+        assert!(!v.reference_fixture_reveal_pending());
+    })
+    .unwrap();
+    // A passive result change may preserve the ordinary row Find reveal,
+    // but must never create another specific reference-body scroll intent.
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("group-search-close", cx);
+        view.update(cx, |v, cx| {
+            let ordinary = v
+                .data
+                .rooms
+                .iter_mut()
+                .find(|r| r.id == group)
+                .unwrap()
+                .messages
+                .iter_mut()
+                .find(|m| m.id == ordinary_id)
+                .unwrap();
+            ordinary.text = format!("{legacy} FIND_REFERENCE_ONLY");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("group-search-toggle", cx);
+        w.render_frame(cx);
+        w.input("FIND_REFERENCE_ONLY", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).group_find_selected(group), Some(ordinary_id));
+        assert!(!view.read(cx).reference_fixture_reveal_present());
+        view.update(cx, |v, cx| {
+            let ordinary = v
+                .data
+                .rooms
+                .iter_mut()
+                .find(|r| r.id == group)
+                .unwrap()
+                .messages
+                .iter_mut()
+                .find(|m| m.id == ordinary_id)
+                .unwrap();
+            ordinary.text = legacy.into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).group_find_selected(group), Some(row_id));
+        assert!(
+            !view.read(cx).reference_fixture_reveal_present(),
+            "passive selected replacement must not issue a targeted scroll"
+        );
+        w.click("group-search-next", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).reference_fixture_reveal_present());
+        assert!(!view.read(cx).reference_fixture_reveal_pending());
+        // Same selected UUID still matches the query, but its changed
+        // canonical body invalidates the pending reference pin. Restoring
+        // the exact prior bytes cannot resurrect the old scroll intent.
+        view.update(cx, |v, cx| {
+            assert!(v.reference_fixture_rearm());
+            let row = v
+                .data
+                .rooms
+                .iter_mut()
+                .find(|r| r.id == group)
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap();
+            row.text.push_str(" changed but same search hit");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).group_find_selected(group), Some(row_id));
+        assert!(!view.read(cx).reference_fixture_reveal_present());
+        view.update(cx, |v, cx| {
+            v.data
+                .rooms
+                .iter_mut()
+                .find(|r| r.id == group)
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap()
+                .text = expected.clone();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).group_find_selected(group), Some(row_id));
+        assert!(!view.read(cx).reference_fixture_reveal_present());
+        w.click("group-search-next", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).reference_fixture_reveal_present());
+        assert!(!view.read(cx).reference_fixture_reveal_pending());
+        assert!(view.update(cx, |v, cx| v.reference_fixture_invalid_probe(w, cx)));
+        w.render_frame(cx);
+        assert!(!view.read(cx).reference_fixture_reveal_pending());
+    })
+    .unwrap();
     let current = app
         .update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             w.click("group-search-close", cx);
             w.render_frame(cx);
+            if w.try_find("group-jump-latest").is_some_and(|b| b.visible()) {
+                w.click("group-jump-latest", cx);
+                w.render_frame(cx);
+            }
             assert!(w.find(body(0)).visible());
             assert!(w.try_find(body(1)).is_none());
             w.click(toggle(0), cx);
