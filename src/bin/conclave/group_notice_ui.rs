@@ -300,6 +300,8 @@ impl View {
         });
         if changed_state {
             self.data = next;
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            self.cancel_group_link_if_source_changed();
         }
         let one_shot = qualified.one_shot
             && self

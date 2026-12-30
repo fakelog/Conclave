@@ -7,6 +7,43 @@ use conclave::portal_web_link::{
     WebLinkOpenCancellation, WebLinkOpenOutcome, WebLinkOpenReview, external_candidate,
 };
 
+pub(crate) fn web_link_review_literal(
+    literal: String,
+    scroll: &ScrollHandle,
+    viewport_id: &'static str,
+    literal_id: &'static str,
+    cx: &App,
+) -> Div {
+    v_flex().gap_3().w_full().min_w_0()
+            .child(div().text_sm().child("Exact URL to open (scroll if needed):"))
+            .child(div().id(viewport_id).w_full().min_w_0().max_h(px(180.)).overflow_y_scroll().track_scroll(scroll)
+                .child(div().id(literal_id).w_full().min_w_0()
+                    .font_family("monospace").text_sm().whitespace_normal()
+                    .child(literal.clone().test_text(literal)).test_support()).test_support())
+            .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                .child("The system app may use its own cookies. Conclave does not pass a bot session. The URL path may be sensitive; the destination is not verified."))
+}
+
+pub(crate) fn web_link_open_status(outcome: WebLinkOpenOutcome) -> &'static str {
+    match outcome {
+        WebLinkOpenOutcome::CancelledBeforeRequest => {
+            "Cancelled before an open request was started."
+        }
+        WebLinkOpenOutcome::Unavailable => {
+            "System OpenURI portal unavailable. No alternate launcher was used."
+        }
+        WebLinkOpenOutcome::PortalCancelled => {
+            "The system reported cancellation. No open confirmed."
+        }
+        WebLinkOpenOutcome::PortalAccepted => {
+            "System accepted open request. Page load not verified."
+        }
+        WebLinkOpenOutcome::NotConfirmed => {
+            "Open request not confirmed. It may have reached the system. No automatic retry."
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LinkOpenAction {
     link: ReaderLinkAction,
@@ -242,37 +279,20 @@ impl View {
             Phase::Review(r) => Some(r.id()),
             _ => None,
         };
-        let mut body=v_flex().gap_3().w_full().min_w_0()
-            .child(div().text_sm().child("Exact URL to open (scroll if needed):"))
-            .child(div().id("reader-open-url").w_full().min_w_0().max_h(px(180.)).overflow_y_scroll().track_scroll(&state.url_scroll)
-                .child(div().id("reader-open-literal").w_full().min_w_0()
-                    .font_family("monospace").text_sm().whitespace_normal()
-                    .child(literal.clone().test_text(literal)).test_support()).test_support())
-            .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                .child("The system app may use its own cookies. Conclave does not pass a bot session. The URL path may be sensitive; the destination is not verified."));
+        let mut body = web_link_review_literal(
+            literal,
+            &state.url_scroll,
+            "reader-open-url",
+            "reader-open-literal",
+            cx,
+        );
         let status = match &state.phase {
             Phase::Review(_) => None,
             Phase::Loading(_) => Some(
                 "Waiting for the system to handle the request. Cancelling cannot recall an already-started request.",
             ),
             Phase::Expired => Some("Link review expired. No open request started."),
-            Phase::Done(outcome) => Some(match outcome {
-                WebLinkOpenOutcome::CancelledBeforeRequest => {
-                    "Cancelled before an open request was started."
-                }
-                WebLinkOpenOutcome::Unavailable => {
-                    "System OpenURI portal unavailable. No alternate launcher was used."
-                }
-                WebLinkOpenOutcome::PortalCancelled => {
-                    "The system reported cancellation. No open confirmed."
-                }
-                WebLinkOpenOutcome::PortalAccepted => {
-                    "System accepted open request. Page load not verified."
-                }
-                WebLinkOpenOutcome::NotConfirmed => {
-                    "Open request not confirmed. It may have reached the system. No automatic retry."
-                }
-            }),
+            Phase::Done(outcome) => Some(web_link_open_status(*outcome)),
         };
         if let Some(status) = status {
             body = body.child(

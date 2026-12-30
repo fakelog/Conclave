@@ -7,6 +7,9 @@ use conclave::{
     markdown_source::WebLink,
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
+#[cfg(all(target_os = "linux", feature = "portal-open"))]
+#[path = "group_link_open.rs"]
+pub(crate) mod group_link_open;
 
 #[derive(Clone, Copy)]
 struct GroupLinkViewScope {
@@ -55,6 +58,8 @@ pub(super) struct GroupLinksDialog {
     focus: FocusHandle,
     scope: GroupLinkViewScope,
     review: GroupWebLinks,
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    external: group_link_open::GroupLinkExternal,
 }
 
 impl View {
@@ -106,6 +111,8 @@ impl View {
         let Some(review) = opening.source.open(&self.data, &self.credentials) else {
             return false;
         };
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        let external = group_link_open::GroupLinkExternal::capture(self, &review, cx);
         let scope = opening.scope;
         let id = Id::new_v4();
         let weak = cx.weak_entity();
@@ -131,12 +138,14 @@ impl View {
                 .max_w(window.rem_size() * 40.)
                 .overlay_closable(false)
                 .child(body.unwrap_or_else(|| div().into_any_element()))
-                .on_close(move |_, _, app| {
+                .on_close(move |_, _w, app| {
                     let _ = close.update(app, |v, cx| {
                         if v.group_links_dialog
                             .as_ref()
                             .is_some_and(|d| d.handle == handle && d.id == id)
                         {
+                            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+                            v.close_group_link_child(_w, cx);
                             v.group_links_dialog = None;
                             v.group_links_open_generation = Id::new_v4();
                             cx.notify();
@@ -158,6 +167,8 @@ impl View {
             focus,
             scope,
             review,
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            external,
         });
         cx.notify();
         true
@@ -174,6 +185,8 @@ impl View {
     }
 
     pub(super) fn close_group_links(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.close_group_link_child(w, cx);
         if let Some(dialog) = self.group_links_dialog.take() {
             self.group_links_open_generation = Id::new_v4();
             w.close_dialog_by_id(dialog.handle, cx);
@@ -181,6 +194,8 @@ impl View {
         }
     }
     pub(super) fn invalidate_group_links(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.invalidate_group_link_open(w, cx);
         if self.group_links_dialog.as_ref().is_some_and(|d| {
             !self.group_links_current(d.handle, d.id)
                 || !w.has_active_dialog(cx)
@@ -236,7 +251,7 @@ impl View {
             .id("group-links-dialog-body")
             .min_w_0().gap_2()
             .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                .child("Up to 16 plain web links from this public contribution. Copy the literal URL; nothing is opened or fetched."));
+                .child("Up to 16 plain web links from this public contribution. Copy the literal URL. Nothing is fetched here."));
         if dialog.review.candidates().is_empty() {
             list = list.child(
                 div()
@@ -251,6 +266,8 @@ impl View {
                 slot,
                 candidate: candidate.clone(),
             };
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            let open_button = self.group_external_open_button(&pin, cx);
             let url = candidate.destination().to_owned();
             list = list.child(
                 h_flex()
@@ -282,6 +299,19 @@ impl View {
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.copy_group_web_link(&pin, w, cx);
                             })),
+                    )
+                    .when_some(
+                        {
+                            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+                            {
+                                open_button
+                            }
+                            #[cfg(not(all(target_os = "linux", feature = "portal-open")))]
+                            {
+                                None::<Button>
+                            }
+                        },
+                        |row, button| row.child(button),
                     ),
             );
         }

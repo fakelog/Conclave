@@ -64,6 +64,19 @@ fn group_hits(data: &Snapshot, room: Id, query: &str) -> Vec<Id> {
 }
 
 impl View {
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    pub(super) fn group_external_find_scope(
+        &self,
+        cx: &App,
+    ) -> Option<(Id, SharedString, Option<Id>)> {
+        self.group_find.as_ref().map(|f| {
+            (
+                f.session,
+                self.group_find_query.read(cx).value(),
+                f.selected,
+            )
+        })
+    }
     fn group_find_route_ok(&self, room: Id) -> bool {
         self.selection == Selection::Room(room)
             && !self.group_management
@@ -81,6 +94,8 @@ impl View {
             })
     }
     pub(super) fn reset_group_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         self.group_find = None;
         self.group_reference_reveal = None;
         self.group_find_query
@@ -107,6 +122,8 @@ impl View {
         {
             return;
         }
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         if expected.is_some() {
             self.group_find = None;
             self.group_reference_reveal = None;
@@ -189,6 +206,8 @@ impl View {
         {
             return;
         }
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         let query = self.group_find_query.read(cx).value().to_string();
         let hits = group_hits(&self.data, room, &query);
         let Some(find) = self.group_find.as_mut() else {
@@ -211,6 +230,8 @@ impl View {
         {
             return;
         }
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         self.group_find = None;
         self.group_reference_reveal = None;
         self.group_find_query

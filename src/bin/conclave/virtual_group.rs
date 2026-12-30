@@ -593,6 +593,8 @@ impl View {
         if self.selection != Selection::Room(room) {
             return;
         }
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         self.group_scroll_intent = Id::new_v4();
         self.group_scroll_request = None;
         self.group_eager_follow = false;
@@ -621,6 +623,8 @@ impl View {
         }
         self.group_scroll_request = None;
         self.group_reference_reveal = None;
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         self.group_scroll_intent = Id::new_v4();
         if let Some(timeline) = self
             .virtual_group
@@ -646,6 +650,8 @@ impl View {
         if !pin.current(self) {
             return;
         }
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         let canceled_reference_reveal = self.cancel_reference_reveal_pending();
         if virtual_list {
             let Some(timeline) = self
@@ -814,6 +820,8 @@ impl View {
     }
     pub(super) fn request_group_reveal(&mut self, room: Id, message: Id, cause: GroupReveal) {
         self.group_reference_reveal = None;
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_group_link_worker();
         self.group_scroll_intent = Id::new_v4();
         self.group_scroll_request = Some(GroupScrollRequest {
             room,

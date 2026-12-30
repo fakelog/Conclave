@@ -2007,6 +2007,13 @@ struct View {
     group_final_dialog: Option<group_reply::GroupFinalDialog>,
     group_links_dialog: Option<group_links::GroupLinksDialog>,
     group_links_open_generation: Id,
+    #[cfg(all(
+        test,
+        feature = "desktop-smoke",
+        target_os = "linux",
+        feature = "portal-open"
+    ))]
+    group_open_test_pending: Option<group_links::group_link_open::GroupLinkOpenTestPending>,
     metadata_dialog: Option<workspace_metadata_dialog::MetadataDialog>,
     dot_batch_dialog: Option<dot_batch_dialog::DotBatchDialog>,
     room_caps_dialog: Option<room_caps::RoomCapsDialog>,
@@ -2712,8 +2719,12 @@ impl View {
 
         let group_find_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find in group conversation"));
-        cx.observe(&group_find_query, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&group_find_query, |this, _, cx| {
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            this.cancel_group_link_if_find_changed(cx);
+            cx.notify();
+        })
+        .detach();
 
         let secret = cx.new(|cx| {
             InputState::new(window, cx)
@@ -3059,6 +3070,13 @@ impl View {
             group_final_dialog: None,
             group_links_dialog: None,
             group_links_open_generation: Id::new_v4(),
+            #[cfg(all(
+                test,
+                feature = "desktop-smoke",
+                target_os = "linux",
+                feature = "portal-open"
+            ))]
+            group_open_test_pending: None,
             metadata_dialog: None,
             dot_batch_dialog: None,
             room_caps_dialog: None,
@@ -3509,7 +3527,10 @@ impl View {
     }
     fn save(&mut self) {
         #[cfg(all(target_os = "linux", feature = "portal-open"))]
-        self.cancel_reader_link_if_source_changed();
+        {
+            self.cancel_reader_link_if_source_changed();
+            self.cancel_group_link_if_source_changed();
+        }
         if let Err(e) = self.store.save(&self.data) {
             self.status = format!("Not saved: {e}");
         }
@@ -3580,6 +3601,7 @@ impl View {
         self.cancel_direct_option_scope(w, cx);
         #[cfg(all(target_os = "linux", feature = "portal-open"))]
         self.cancel_reader_link_scope(w, cx);
+        self.close_group_links(w, cx);
         self.close_workbench_tool(w, cx);
         self.clean_add_dialog(w, cx);
         self.stop_dot_watch();
@@ -4400,7 +4422,10 @@ impl View {
     }
     fn invalidate_profile_switch_route(&mut self) {
         #[cfg(all(target_os = "linux", feature = "portal-open"))]
-        self.cancel_reader_link_worker();
+        {
+            self.cancel_reader_link_worker();
+            self.cancel_group_link_worker();
+        }
         self.cancel_direct_task_worker();
         self.cancel_direct_option_worker();
         self.profile_switch_route_generation = Id::new_v4();
@@ -5849,7 +5874,7 @@ impl View {
                     let more=verified.page().has_more();let skipped=verified.page().skipped();
                     let mut next=this.data.clone();
                     let count=verified.merge_direct(&mut next,&this.credentials)?;
-                    if count.added>0||count.updated>0{this.store.save(&next)?;this.data=next;#[cfg(all(target_os="linux",feature="portal-open"))] this.cancel_reader_link_if_source_changed();}
+                    if count.added>0||count.updated>0{this.store.save(&next)?;this.data=next;#[cfg(all(target_os="linux",feature="portal-open"))] {this.cancel_reader_link_if_source_changed();this.cancel_group_link_if_source_changed();}}
                     this.record_verified_history_read(pin.account());
                     Ok((count,more,skipped,subject))
                 })();
@@ -5970,7 +5995,7 @@ impl View {
                         this.store.save(&next)?;
                         this.data = next;
                         #[cfg(all(target_os="linux",feature="portal-open"))]
-                        this.cancel_reader_link_if_source_changed();
+                        {this.cancel_reader_link_if_source_changed();this.cancel_group_link_if_source_changed();}
                     }
                     this.record_verified_history_read(&expected);
                     Ok((count, report))
@@ -10198,7 +10223,10 @@ impl View {
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
         #[cfg(all(target_os = "linux", feature = "portal-open"))]
-        self.cancel_reader_link_worker();
+        {
+            self.cancel_reader_link_worker();
+            self.cancel_group_link_worker();
+        }
         self.workspace_quota
             .reconcile(&self.data, &self.credentials);
         self.observed_unread
@@ -16527,6 +16555,7 @@ impl View {
                     this.close_empty_room_removal(w, cx);
                     this.close_group_queue_removal(w, cx);
                     this.close_group_queue_resume(w, cx);
+                    this.close_group_links(w, cx);
                     this.workspace_context_generation = Id::new_v4();
                     this.workbench_page = WorkbenchPage::Context;
                     this.workbench_section_closed = None;
