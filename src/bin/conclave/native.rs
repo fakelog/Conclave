@@ -3247,6 +3247,231 @@ mod tests {
     };
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     use std::sync::Arc;
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
+    fn native_thread_challenge_current_exact_callback_pauses_only_local_account() {
+        for mode in 0..8u8 {
+            std::thread::Builder::new()
+                .name(format!("native-thread-challenge-{mode}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_thread_challenge(mode))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_thread_challenge(mode: u8) {
+        use super::NavigationMode;
+        use conclave::{
+            Error,
+            active_route::{RouteUse, WorkerRoutePin},
+            schedule::Schedule,
+        };
+        use gpui_kit::test::TestWindowExt;
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        let (mut data, one, two) = fixture();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        for a in &mut data.accounts {
+            a.proxy = Some(format!("http://{}", proxy.local_addr().unwrap()));
+        }
+        let now = conclave::now_ms();
+        let sid = data
+            .add_schedule(
+                Schedule::new(
+                    data.account(one).unwrap().clone(),
+                    "future",
+                    "synthetic",
+                    now,
+                    120,
+                    Some(120),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let other = data
+            .add_schedule(
+                Schedule::new(
+                    data.account(two).unwrap().clone(),
+                    "other",
+                    "synthetic",
+                    now,
+                    120,
+                    Some(120),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let schedules_before = data.schedules.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: if mode == 0 {
+                            size(px(1440.), px(900.))
+                        } else {
+                            size(px(1024.), px(768.))
+                        },
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(one),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = DotPane::Native;
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                v.credentials
+                    .set(one, "synthetic-native-thread-token".into())
+                    .unwrap();
+                let pin = WorkerRoutePin::capture(&v.data, &v.credentials, one, RouteUse::Direct)
+                    .unwrap();
+                let flag = v.native_register_lease(one, pin.cancellation());
+                let view_generation = v.native.view_generation;
+                let credential_generation = v.credentials.generation(one);
+                let replacement = Arc::new(AtomicBool::new(false));
+                v.status = "unchanged fixture status".into();
+                match mode {
+                    3 => {
+                        v.native.view_generation = Id::new_v4();
+                    }
+                    4 => {
+                        v.native_register_lease(one, replacement.clone());
+                    }
+                    5 => {
+                        flag.store(true, Ordering::Release);
+                    }
+                    6 => {
+                        let mut newer = v.data.clone();
+                        newer
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.id == two)
+                            .unwrap()
+                            .name = "newer fixture".into();
+                        v.store.save(&newer).unwrap();
+                    }
+                    7 => {
+                        v.credentials
+                            .set(one, "synthetic-rotated-token".into())
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                let raw = std::fs::read(&path).unwrap();
+                // Actual GUI callback, with a synthetic typed transport result.
+                // Core WebSocket loopback tests cover exact marker classification.
+                // This fixture never constructs an Adapter or contacts any server.
+                v.finish_native_thread_operation(
+                    &pin,
+                    view_generation,
+                    credential_generation,
+                    Err(if mode == 2 {
+                        Error::Http(403)
+                    } else {
+                        Error::DotChallenge
+                    }),
+                    cx,
+                );
+                assert!(v.native.observed.is_none());
+                assert!(v.native.selected.is_none());
+                assert!(v.data.messages(one).is_empty() && v.data.messages(two).is_empty());
+                assert!(v.data.native_journal.records().is_empty());
+                assert!(!v.dot_challenge_holds.blocks_automatic(two));
+                assert_eq!(
+                    v.data.schedules.iter().find(|s| s.id == other),
+                    schedules_before.iter().find(|s| s.id == other)
+                );
+                if mode <= 1 {
+                    assert!(v.dot_challenge_holds.blocks_automatic(one));
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(one));
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .unwrap()
+                            .next_at_ms
+                            .is_none()
+                    );
+                    assert!(v.status.contains("No retry"));
+                    let disk: Snapshot =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(disk.schedules, v.data.schedules);
+                } else if mode == 6 {
+                    assert!(v.dot_challenge_holds.blocks_automatic(one));
+                    assert!(v.dot_challenge_holds.schedule_pause_pending(one));
+                    assert!(v.status.contains("before closing or restarting Conclave"));
+                    assert_eq!(v.data.schedules, schedules_before);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                } else {
+                    assert!(!v.dot_challenge_holds.blocks_schedule(one));
+                    assert_eq!(v.data.schedules, schedules_before);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                    if matches!(mode, 3 | 4 | 7) {
+                        assert_eq!(v.status, "unchanged fixture status");
+                    }
+                }
+                if mode == 4 {
+                    assert!(v.native_lease_matches(one, &replacement));
+                    assert!(!replacement.load(Ordering::Acquire));
+                } else {
+                    assert!(v.busy.is_empty() && v.native.jobs.is_empty());
+                }
+                v.credentials.remove(one);
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update(|cx| cx.quit());
+        app.run_until_parked();
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
     fn fixture() -> (Snapshot, Id, Id) {
         let mut state = Snapshot::default();
         let mut ids = vec![];
