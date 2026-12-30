@@ -2562,4 +2562,136 @@ mod direct_dot_cli_tests {
         assert!(state.messages(id).is_empty());
         assert!(state.native_journal.is_empty());
     }
+
+    #[test]
+    fn management_library_download_first_failure_aborts_second_and_pause_is_exact() {
+        for case in [
+            "first-challenge",
+            "first-generic403",
+            "first-stale",
+            "second-challenge",
+            "second-generic403",
+            "second-stale",
+            "success",
+            "zero-enabled",
+            "foreign-lease",
+        ] {
+            let (dir, store, mut state, id, first, other) = fixture();
+            if case == "zero-enabled" {
+                state.pause_schedule(first).unwrap();
+                store.save(&state).unwrap();
+            }
+            let destination = dir.path().join("fixture-library.bin");
+            let _pinned = conclave::export::PinnedOutput::prepare(&destination).unwrap();
+            let mut worker = CliDotWorker::capture_for(
+                &state,
+                id,
+                RouteUse::Management,
+                "synthetic-library-token",
+            )
+            .unwrap();
+            if case == "foreign-lease" {
+                worker
+                    .leases
+                    .insert(id, std::sync::Arc::new(AtomicBool::new(false)));
+            }
+            let before = std::fs::read(store.path()).unwrap();
+            let stale_bytes = std::cell::RefCell::new(Vec::new());
+            let replace_raw = || {
+                let mut snapshot: Snapshot =
+                    serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                snapshot
+                    .schedules
+                    .iter_mut()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .name = "external fixture".into();
+                let bytes = serde_json::to_vec(&snapshot).unwrap();
+                std::fs::write(store.path(), &bytes).unwrap();
+                *stale_bytes.borrow_mut() = bytes;
+            };
+            let (mut first_calls, mut second_calls) = (0, 0);
+            let result = execute_cli_library_download(
+                &store,
+                &mut state,
+                &worker,
+                || {
+                    first_calls += 1;
+                    match case {
+                        "first-challenge" | "zero-enabled" => Err(Error::DotChallenge),
+                        "first-generic403" => Err(Error::Http(403)),
+                        "first-stale" => {
+                            replace_raw();
+                            Err(Error::DotChallenge)
+                        }
+                        _ => Ok("exact roster fixture"),
+                    }
+                },
+                |roster| {
+                    second_calls += 1;
+                    assert_eq!(roster, "exact roster fixture");
+                    match case {
+                        "second-challenge" => Err(Error::DotChallenge),
+                        "second-generic403" => Err(Error::Http(403)),
+                        "second-stale" => {
+                            replace_raw();
+                            Err(Error::DotChallenge)
+                        }
+                        _ => Ok(b"exact fixture bytes".to_vec()),
+                    }
+                },
+            );
+            assert_eq!(first_calls, usize::from(case != "foreign-lease"));
+            assert_eq!(
+                second_calls,
+                usize::from(matches!(
+                    case,
+                    "second-challenge" | "second-generic403" | "second-stale" | "success"
+                ))
+            );
+            match case {
+                "first-generic403" | "second-generic403" => {
+                    assert!(matches!(result, Err(Error::Http(403))))
+                }
+                "foreign-lease" => assert!(matches!(result, Err(Error::Conflict))),
+                "success" => assert_eq!(result.unwrap(), b"exact fixture bytes"),
+                _ => assert!(matches!(result, Err(Error::DotChallenge))),
+            }
+            let bytes = std::fs::read(store.path()).unwrap();
+            if matches!(case, "first-stale" | "second-stale") {
+                assert_eq!(bytes, *stale_bytes.borrow());
+            } else if !matches!(case, "first-challenge" | "second-challenge") {
+                assert_eq!(bytes, before);
+            }
+            let disk: Snapshot = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                disk.schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some(),
+                !matches!(
+                    case,
+                    "first-challenge" | "second-challenge" | "zero-enabled"
+                )
+            );
+            assert!(
+                disk.schedules
+                    .iter()
+                    .find(|s| s.id == other)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+            assert!(disk.messages(id).is_empty());
+            assert!(disk.native_journal.is_empty());
+            assert!(!destination.exists());
+            assert!(
+                !String::from_utf8(bytes)
+                    .unwrap()
+                    .contains("synthetic-library-token")
+            );
+        }
+    }
 }
