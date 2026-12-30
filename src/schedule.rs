@@ -3319,6 +3319,113 @@ mod tests {
     }
 
     #[test]
+    fn stale_typed_schedule_marker_requires_exact_prior_for_original_only_retirement() {
+        for scenario in 0..5 {
+            for newer_prior in [false, true] {
+                let (_dir, store, mut state, mut credentials, sid, aid, _) =
+                    challenge_fixture(Some(10));
+                let dispatch = store
+                    .claim_due(&mut state, sid, MINUTE, false, true)
+                    .unwrap()
+                    .unwrap();
+                let run = dispatch.run;
+                let mut leases = BTreeMap::new();
+                let worker = store
+                    .admit_schedule_worker(&mut state, &credentials, &mut leases, dispatch, MINUTE)
+                    .unwrap()
+                    .unwrap();
+                let own = worker.pin.cancellation();
+                let replacement = Arc::new(AtomicBool::new(false));
+                match scenario {
+                    0 => {
+                        credentials
+                            .set(aid, "different-fixture-token".into())
+                            .unwrap();
+                    }
+                    1 => {
+                        state.account_mut(aid).unwrap().remote_room = Some("different-room".into());
+                        store.save(&state).unwrap();
+                    }
+                    2 => {
+                        leases.insert(aid, replacement.clone());
+                    }
+                    3 => own.store(true, std::sync::atomic::Ordering::Release),
+                    4 => {
+                        leases.remove(&aid);
+                    }
+                    _ => unreachable!(),
+                }
+                if newer_prior {
+                    let mut newer = state.clone();
+                    newer
+                        .accounts
+                        .iter_mut()
+                        .find(|account| account.id != aid)
+                        .unwrap()
+                        .name = "newer unrelated fixture".into();
+                    store.save(&newer).unwrap();
+                }
+                let prior = serde_json::to_vec(&state).unwrap();
+                let before = std::fs::read(store.path()).unwrap();
+                let schedules = state.schedules.clone();
+                let completion = synthetic_completion(worker, Err(Error::DotChallenge));
+                assert_eq!(
+                    completion.current_dot_challenge_account(&state, &credentials, &leases),
+                    None
+                );
+                let result = store.complete_schedule_worker_report(
+                    &mut state,
+                    &credentials,
+                    &mut leases,
+                    completion,
+                    MINUTE + 1,
+                );
+                if newer_prior {
+                    assert!(result.is_err(), "scenario {scenario}");
+                    assert_eq!(serde_json::to_vec(&state).unwrap(), prior);
+                    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+                    assert_eq!(state.messages(aid)[0].delivery, Delivery::Sending);
+                    if scenario == 2 {
+                        assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &replacement));
+                    } else if scenario == 4 {
+                        assert!(!leases.contains_key(&aid));
+                    } else {
+                        assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &own));
+                    }
+                } else {
+                    let report = result.unwrap();
+                    assert_eq!(report.outcome, Outcome::Unknown);
+                    assert_eq!(report.challenge_account, None);
+                    assert_eq!(state.messages(aid)[0].id, run);
+                    assert_eq!(state.messages(aid)[0].delivery, Delivery::Unknown);
+                    let slot = state.schedules.iter().find(|slot| slot.id == sid).unwrap();
+                    assert!(slot.next_at_ms.is_none());
+                    assert_eq!(slot.history[0].outcome, Outcome::Unknown);
+                    for original in schedules.iter().filter(|slot| slot.id != sid) {
+                        assert_eq!(
+                            state
+                                .schedules
+                                .iter()
+                                .find(|slot| slot.id == original.id)
+                                .unwrap(),
+                            original
+                        );
+                    }
+                    let disk: Snapshot =
+                        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                    assert_eq!(disk.schedules, state.schedules);
+                    assert_eq!(disk.messages(aid), state.messages(aid));
+                    if scenario == 2 {
+                        assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &replacement));
+                    } else {
+                        assert!(leases.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn synchronous_cli_exact_challenge_consumes_once_and_rechecks_frozen_due_rows() {
         let (_dir, store, mut state, _credentials, sid, aid, same) = challenge_fixture(None);
         let frozen = state
