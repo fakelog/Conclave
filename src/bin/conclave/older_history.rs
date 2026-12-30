@@ -94,6 +94,7 @@ impl View {
         }
         let request_id = Id::new_v4();
         self.older_history_progress = Some(scope.pending_progress(request_id));
+        let challenge_scope = manual_history::HistoryChallengePin::capture(self);
         self.stop_dot_watch();
         self.busy.insert(id, pin.cancellation());
         self.status = "Verifying selected Dot room and reading one older history page…".into();
@@ -107,6 +108,7 @@ impl View {
         cx.spawn(async move|weak,cx|{
             let(pin,result)=task.await;
             let _=weak.update(cx,|this,cx|{
+                if this.finish_explicit_history_challenge(&pin,&challenge_scope,Some(request_id),&result,cx){return;}
                 let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
                 // Navigation or an explicit refresh discards the old session,
                 // even when the user returns to the same local account later.

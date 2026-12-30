@@ -233,7 +233,7 @@ impl ManagementReadViewPin {
             settings: view.app_settings_scope_generation,
         }
     }
-    fn visible(&self, view: &View, account: Id) -> bool {
+    pub(super) fn visible(&self, view: &View, account: Id) -> bool {
         self.selection == Selection::Account(account)
             && view.selection == self.selection
             && view.dot_pane == self.pane

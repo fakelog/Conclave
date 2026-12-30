@@ -4337,6 +4337,7 @@ impl View {
         };
         self.clear_primary_observation();
         self.dot_primary_pending = Some((pin.account().clone(), generation, pin.cancellation()));
+        let challenge_view = dot_challenge_hold::ManagementReadViewPin::capture(self);
         self.busy.insert(id, pin.cancellation());
         self.status = "Reading account primary Dot, profile and exact room…".into();
         cx.notify();
@@ -4353,6 +4354,7 @@ impl View {
         cx.spawn(async move|weak,cx|{
             let (pin,result)=task.await;
             let _=weak.update(cx,|this,cx|{
+                if this.finish_primary_read_challenge(&pin,&challenge_view,generation,&result,cx){return;}
                 let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
                 if !pin.owns_lease(this.dot_primary_pending.as_ref().map(|(_,_,flag)|flag)){
                     cx.notify();return;
@@ -4374,6 +4376,48 @@ impl View {
                 cx.notify();
             });
         }).detach();
+    }
+    fn finish_primary_read_challenge<T>(
+        &mut self,
+        pin: &conclave::active_route::WorkerRoutePin,
+        view_pin: &dot_challenge_hold::ManagementReadViewPin,
+        generation: Id,
+        result: &conclave::Result<T>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Err(error @ Error::DotChallenge) = result else {
+            return false;
+        };
+        let id = pin.account().id;
+        let lease = self.busy.get(&id).cloned();
+        if !pin.owns_lease(lease.as_ref()) {
+            return true;
+        }
+        let pending_current = self.dot_primary_pending.as_ref().is_some_and(
+            |(account, observed_generation, flag)| {
+                account == pin.account()
+                    && *observed_generation == generation
+                    && pin.owns_lease(Some(flag))
+            },
+        );
+        if pending_current
+            && view_pin.visible(self, id)
+            && self.other_profile_runtime_route(id)
+            && self.credentials.generation(id) == Some(generation)
+            && self.record_dot_challenge(pin, lease.as_ref(), error)
+        {
+            self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                "Dot challenge reported. Primary Dot not observed; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            } else {
+                "Dot challenge reported. Primary Dot not observed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            };
+        }
+        if pending_current {
+            self.dot_primary_pending = None;
+        }
+        let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+        cx.notify();
+        true
     }
     fn observed_roomless_profiles(&self, account: &Account) -> &[conclave::dot::RoomlessProfile] {
         self.roomless_dots
@@ -5911,6 +5955,7 @@ impl View {
         };
         // An explicit fresh history read ends the older cursor session.
         self.reset_older_history();
+        let challenge_scope = manual_history::HistoryChallengePin::capture(self);
         // Explicit verified mode is independent of the legacy watcher. Do
         // not run a heuristic read alongside this exact participant read.
         self.stop_dot_watch();
@@ -5932,6 +5977,7 @@ impl View {
         cx.spawn(async move|weak,cx|{
             let (pin,result)=task.await;
             let _=weak.update(cx,|this,cx|{
+                if this.finish_explicit_history_challenge(&pin,&challenge_scope,None,&result,cx){return;}
                 if !pin.owns_lease(this.busy.get(&id)){return;}
                 let current=pin.require_current_callback(&this.data,&this.credentials,this.busy.get(&id));
                 this.busy.remove(&id);

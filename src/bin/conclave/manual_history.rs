@@ -19,7 +19,79 @@ pub(super) struct ManualHistoryPin {
     pane: DotPane,
     action: ManualHistoryAction,
 }
+/// Exact explicit Direct history view/session at worker admission. The
+/// actual transport authorization remains the original pin and its lease.
+pub(super) struct HistoryChallengePin {
+    view: dot_challenge_hold::ManagementReadViewPin,
+    generation: Id,
+}
+impl HistoryChallengePin {
+    pub(super) fn capture(view: &View) -> Self {
+        Self {
+            view: dot_challenge_hold::ManagementReadViewPin::capture(view),
+            generation: view.older_history_generation,
+        }
+    }
+    fn current(&self, view: &View, account: Id) -> bool {
+        self.generation == view.older_history_generation
+            && self.view.visible(view, account)
+            && view.dot_pane == DotPane::Chat
+            && view.details_visible()
+            && view.workbench_page == WorkbenchPage::Chat
+            && view.workbench_section_closed.is_none()
+            && !view.group_management
+    }
+}
+
 impl View {
+    /// A typed challenge is consumed before ordinary completion can merge
+    /// anything. An older-page request retains its terminal pending marker;
+    /// an explicit future refresh is still required to begin a new session.
+    pub(super) fn finish_explicit_history_challenge<T>(
+        &mut self,
+        pin: &conclave::active_route::WorkerRoutePin,
+        scope: &HistoryChallengePin,
+        older_request: Option<Id>,
+        result: &conclave::Result<T>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Err(error @ Error::DotChallenge) = result else {
+            return false;
+        };
+        let id = pin.account().id;
+        let lease = self.busy.get(&id).cloned();
+        if !pin.owns_lease(lease.as_ref()) {
+            return true;
+        }
+        let operation_current = match older_request {
+            Some(request) => {
+                self.inspector
+                    && self
+                        .older_history_progress
+                        .as_ref()
+                        .is_some_and(|progress| {
+                            progress.pending_id() == Some(request)
+                                && progress.matches(&self.data, &self.credentials, id)
+                                && !progress.can_continue()
+                        })
+            }
+            None => self.older_history_progress.is_none(),
+        };
+        if scope.current(self, id)
+            && operation_current
+            && self.record_dot_challenge(pin, lease.as_ref(), error)
+        {
+            self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                "Dot challenge reported. History unchanged; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            } else {
+                "Dot challenge reported. History unchanged; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            };
+        }
+        let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+        cx.notify();
+        true
+    }
+
     fn manual_history_pin(&self, id: Id, action: ManualHistoryAction) -> Option<ManualHistoryPin> {
         if self.selection != Selection::Account(id)
             || self.group_management
