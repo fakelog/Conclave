@@ -1,10 +1,12 @@
 //! Explicit local text-file reference preparation, based on MIT BotArk
 //! roomAttachments.ts (bb0d6f53). No provider, composer, history, dispatch,
-//! recursive directory reading or reference persistence.
+//! recursive directory reading or provider access. Only exact presentation
+//! offsets for newly reviewed public text rows are persisted.
 use crate::{
-    Account, Credentials, Delivery, Error, Id, MemberEpoch, Provider, Result, Role, RoomMode,
-    Snapshot, Store, room_caps_edit::RoomCapsScope,
+    Account, Credentials, Delivery, Error, Id, MemberEpoch, Message, Provider, Result, Role, Room,
+    RoomMode, Snapshot, Store, room_caps_edit::RoomCapsScope,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     io::Read,
@@ -19,6 +21,9 @@ pub const MAX_ATTACHMENTS_PER_PICK: usize = 8;
 pub const MAX_ROOM_REFERENCES: usize = 12;
 // Bound the number of rejected rows reported by this API as well.
 const MAX_CHOOSER_ROWS: usize = 128;
+
+const REFERENCE_PREFIX: &str = "\n\n[Reference: ";
+const REFERENCE_SUFFIX: &str = "]\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
@@ -291,7 +296,7 @@ fn outbound_caption(caption: &str, explicit_selected_target: bool) -> Result<&st
     }
 }
 fn outbound_label(reference: &TextReference) -> String {
-    format!("\n\n[Reference: {}]\n", reference.name)
+    format!("{REFERENCE_PREFIX}{}{REFERENCE_SUFFIX}", reference.name)
 }
 impl PreparedReferences {
     fn outbound_items(&self, ids: &[Id]) -> Result<Vec<&TextReference>> {
@@ -385,6 +390,157 @@ struct ReferenceRecipient {
     credential_generation: Id,
 }
 
+/// Sparse presentation metadata for one exact reviewed public user row.
+/// Only byte boundaries and the canonical body digest are persisted. This
+/// is never a source of text, routing, provenance or dispatch authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferencePresentation {
+    body_sha256: String,
+    caption_end: u32,
+    references: Vec<ReferenceSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceSpan {
+    // Start is implicit: caption_end for the first span, or the previous
+    // content_end. Header includes the exact formatter's prefix and suffix.
+    label_end: u32,
+    content_end: u32,
+}
+
+/// Borrowed, validated presentation slices of the existing canonical text.
+/// Search, copy, export and dispatch must continue to use Message::text.
+pub struct ReferencePresentationView<'a> {
+    pub caption: &'a str,
+    pub references: Vec<(&'a str, &'a str)>,
+}
+
+impl ReferencePresentation {
+    fn view<'a>(&self, text: &'a str) -> Option<ReferencePresentationView<'a>> {
+        if text.len() > crate::MAX_TEXT
+            || self.references.is_empty()
+            || self.references.len() > MAX_ROOM_REFERENCES
+        {
+            return None;
+        }
+        let caption_end = usize::try_from(self.caption_end).ok()?;
+        let caption = text.get(..caption_end)?;
+        if caption.is_empty() || caption.trim() != caption {
+            return None;
+        }
+        let mut previous_end = caption_end;
+        let mut references = Vec::with_capacity(self.references.len());
+        for span in &self.references {
+            let label_end = usize::try_from(span.label_end).ok()?;
+            let content_end = usize::try_from(span.content_end).ok()?;
+            if label_end <= previous_end || content_end <= label_end {
+                return None;
+            }
+            let header = text.get(previous_end..label_end)?;
+            let label = header
+                .strip_prefix(REFERENCE_PREFIX)?
+                .strip_suffix(REFERENCE_SUFFIX)?;
+            let content = text.get(label_end..content_end)?;
+            if !valid_name(label)
+                || content.encode_utf16().count() > MAX_ATTACHMENT_TEXT_UNITS
+                || content
+                    .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                    .is_empty()
+            {
+                return None;
+            }
+            references.push((label, content));
+            previous_end = content_end;
+        }
+        if previous_end != text.len() || self.body_sha256 != sha(text.as_bytes()) {
+            return None;
+        }
+        Some(ReferencePresentationView {
+            caption,
+            references,
+        })
+    }
+}
+
+fn presentation_row(row: &Message) -> bool {
+    !row.id.is_nil()
+        && row.role == Role::User
+        && row.delivery == Delivery::Accepted
+        && row.member.is_none()
+        && row.remote_id.is_none()
+        && !row.final_deliverable
+        && row.image.is_none()
+        && row.dot_image_approval.is_none()
+        && row.dot_attachments.is_empty()
+        && row.dot_observation.is_none()
+        && row.dot_file_upload.is_none()
+        && row.dot_reply_send.is_none()
+        && row.outbox_reviewed_at_ms.is_none()
+}
+
+impl Room {
+    /// Opaque shape for retained UI row comparison only. It is not a
+    /// validated view or authority; obtain actual slices via the method below.
+    pub fn reference_presentation_revision(&self, row_id: Id) -> Option<&ReferencePresentation> {
+        self.reference_presentations.get(&row_id)
+    }
+
+    /// Present only exact reviewed local rows, never guess from marker-like
+    /// ordinary text. The caller supplies the room's current public row.
+    pub fn reference_presentation<'a>(
+        &self,
+        row: &'a Message,
+    ) -> Option<ReferencePresentationView<'a>> {
+        let presentation = self.reference_presentations.get(&row.id)?;
+        if !presentation_row(row)
+            || self.projection_provenance.contains_key(&row.id)
+            || self
+                .forward_provenance
+                .iter()
+                .any(|record| record.user_message == row.id || record.source_message == row.id)
+        {
+            return None;
+        }
+        presentation.view(&row.text)
+    }
+}
+
+/// Called after ordinary message/provenance validation. One history pass
+/// and one indexed provenance witness; never scan the history per metadata
+/// record. No old rows are reconstructed or rewritten during validation.
+pub(crate) fn validate_room_presentations(room: &Room) -> Result<()> {
+    if room.reference_presentations.is_empty() {
+        return Ok(());
+    }
+    if room.reference_presentations.len() > room.messages.len() {
+        return Err(Error::Conflict);
+    }
+    let forward_ids: BTreeSet<_> = room
+        .forward_provenance
+        .iter()
+        .flat_map(|record| [record.user_message, record.source_message])
+        .collect();
+    let mut matched = 0;
+    for row in &room.messages {
+        if let Some(presentation) = room.reference_presentations.get(&row.id) {
+            if !presentation_row(row)
+                || room.projection_provenance.contains_key(&row.id)
+                || forward_ids.contains(&row.id)
+                || presentation.view(&row.text).is_none()
+            {
+                return Err(Error::Conflict);
+            }
+            matched += 1;
+        }
+    }
+    if matched != room.reference_presentations.len() {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 /// Session-only one-shot review. No Store or dispatch capability. Body
 /// contains only the exact approved caption and selected retained literals;
 /// neither local IDs nor paths nor private history are appended.
@@ -397,6 +553,7 @@ pub struct OutboundReferenceReview {
     explicit_selected_target: bool,
     references: Vec<ReferenceFingerprint>,
     body: Zeroizing<String>,
+    presentation: ReferencePresentation,
 }
 impl OutboundReferenceReview {
     pub fn prepare(
@@ -473,6 +630,8 @@ impl OutboundReferenceReview {
         }
         let mut body = Zeroizing::new(String::with_capacity(bytes));
         body.push_str(caption);
+        let caption_end = u32::try_from(body.len()).map_err(|_| Error::Limit)?;
+        let mut spans = Vec::with_capacity(items.len());
         let mut references = Vec::with_capacity(items.len());
         for item in items {
             if sha(item.text.as_bytes()) != item.retained_sha256 {
@@ -481,10 +640,24 @@ impl OutboundReferenceReview {
             // Source BotArk model.ts messageWithReferences: same label
             // formatter and caption as the visible exact byte count.
             body.push_str(&outbound_label(item));
+            let label_end = u32::try_from(body.len()).map_err(|_| Error::Limit)?;
             body.push_str(item.text.as_str());
+            let content_end = u32::try_from(body.len()).map_err(|_| Error::Limit)?;
+            spans.push(ReferenceSpan {
+                label_end,
+                content_end,
+            });
             references.push(item.into());
         }
         if body.len() != bytes {
+            return Err(Error::Conflict);
+        }
+        let presentation = ReferencePresentation {
+            body_sha256: sha(body.as_bytes()),
+            caption_end,
+            references: spans,
+        };
+        if presentation.view(body.as_str()).is_none() {
             return Err(Error::Conflict);
         }
         Ok(Self {
@@ -495,6 +668,7 @@ impl OutboundReferenceReview {
             explicit_selected_target: input.explicit_selected_target,
             references,
             body,
+            presentation,
         })
     }
     pub fn id(&self) -> Id {
@@ -605,6 +779,14 @@ impl Store {
                     || message.remote_id.is_some()
                     || message.text != candidate.body()
             })
+        {
+            return Err(Error::Conflict);
+        }
+        let row_id = room.messages.last().ok_or(Error::Conflict)?.id;
+        if room
+            .reference_presentations
+            .insert(row_id, candidate.0.presentation)
+            .is_some()
         {
             return Err(Error::Conflict);
         }
@@ -1250,6 +1432,9 @@ mod tests {
         assert_eq!(message.member, None);
         assert_eq!(message.remote_id, None);
         assert_eq!(message.text, body);
+        let display = room.reference_presentation(message).unwrap();
+        assert_eq!(display.caption, "@Beta @Alpha inspect");
+        assert_eq!(display.references, [("literal.txt", literal)]);
         assert!(room.active.is_none() && room.paused.is_none());
         assert_eq!(
             room.queue.iter().map(|t| t.member).collect::<Vec<_>>(),
@@ -1272,6 +1457,314 @@ mod tests {
         assert!(recovered.rooms[0].active.is_none());
         assert!(recovered.rooms[0].paused.is_some());
         assert_eq!(recovered.rooms[0].messages, room.messages);
+        let recovered_room = &recovered.rooms[0];
+        assert_eq!(
+            recovered_room.reference_presentation_revision(message.id),
+            room.reference_presentation_revision(message.id)
+        );
+        let display = recovered_room
+            .reference_presentation(recovered_room.messages.last().unwrap())
+            .unwrap();
+        assert_eq!(display.caption, "@Beta @Alpha inspect");
+        assert_eq!(display.references, [("literal.txt", literal)]);
+    }
+
+    fn reviewed_display_fixture(
+        caption: &str,
+    ) -> (tempfile::TempDir, Snapshot, Id, Id, Id, String) {
+        let (mut state, group, aid, bid, credentials) = outbound_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("one]α.txt"), dir.path().join("two.txt")];
+        let texts = [
+            "  first 🐈\n\n[Reference: fake.txt]\ncontent\n",
+            "second α\n",
+        ];
+        for (path, text) in paths.iter().zip(texts) {
+            std::fs::write(path, text).unwrap();
+        }
+        let prepared = PreparedReferences::open_picker_selection(
+            &state,
+            group,
+            &[
+                Selection::new(&paths[0], "one]α.txt", "text/plain"),
+                Selection::new(&paths[1], "two.txt", "text/plain"),
+            ],
+            &paths,
+            0,
+            true,
+        )
+        .unwrap();
+        let ids = [prepared.added()[1].id(), prepared.added()[0].id()];
+        let input = OutboundReferenceInput {
+            caption,
+            targets: &[bid, aid],
+            explicit_selected_target: true,
+            reference_ids: &ids,
+            credentials: &credentials,
+            busy: &BTreeSet::new(),
+        };
+        let review = OutboundReferenceReview::prepare(&state, &prepared, &input).unwrap();
+        let body = review.body().to_owned();
+        let review_id = review.id();
+        let candidate = review
+            .confirm(review_id, &state, &prepared, &input, true)
+            .unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store
+            .enqueue_group_text_reference(&mut state, candidate, &prepared, &input)
+            .unwrap();
+        (dir, state, group, aid, bid, body)
+    }
+
+    #[test]
+    fn group_reference_presentation_unicode_literal_and_ownership_retention() {
+        let caption = "  🐈 caption\n\n[Reference: ordinary.txt]\nplain caption  ";
+        let (dir, state, group, aid, bid, body) = reviewed_display_fixture(caption);
+        let room = &state.rooms[0];
+        let row = room.messages.last().unwrap();
+        assert_eq!(row.text, body);
+        let view = room.reference_presentation(row).unwrap();
+        assert_eq!(view.caption, caption.trim());
+        assert_eq!(
+            view.references,
+            [
+                ("two.txt", "second α\n"),
+                (
+                    "one]α.txt",
+                    "  first 🐈\n\n[Reference: fake.txt]\ncontent\n"
+                )
+            ]
+        );
+        let revision = room.reference_presentation_revision(row.id).unwrap();
+        let metadata = serde_json::to_value(revision).unwrap();
+        assert_eq!(metadata.as_object().unwrap().len(), 3);
+        assert_eq!(metadata["body_sha256"], sha(body.as_bytes()));
+        assert_eq!(metadata["caption_end"], caption.trim().len());
+        for spans in metadata["references"].as_array().unwrap() {
+            let fields = spans.as_object().unwrap();
+            assert_eq!(fields.len(), 2);
+            assert!(fields.values().all(|v| v.is_u64()));
+        }
+        let encoded = metadata.to_string();
+        for secret_or_duplicate in [
+            dir.path().to_str().unwrap(),
+            "one]α",
+            "plain caption",
+            "second α",
+            "synthetic-",
+        ] {
+            assert!(!encoded.contains(secret_or_duplicate));
+        }
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut recovered = store.load().unwrap();
+        for account in [aid, bid] {
+            recovered.remove_owned_member(group, account).unwrap();
+        }
+        assert!(recovered.rooms[0].members.is_empty());
+        assert_eq!(
+            recovered.rooms[0].reference_presentation_revision(row.id),
+            Some(revision)
+        );
+        assert_eq!(recovered.rooms[0].messages.last().unwrap().text, body);
+        recovered.validate().unwrap();
+        store.save(&recovered).unwrap();
+        assert_eq!(
+            store.load().unwrap().rooms[0].reference_presentation_revision(row.id),
+            Some(revision)
+        );
+    }
+
+    #[test]
+    fn group_reference_presentation_fallback_and_legacy_literal_unchanged() {
+        let (_dir, mut state, _, aid, _, body) = reviewed_display_fixture("   ");
+        let room = &mut state.rooms[0];
+        let reviewed = room.messages.last().unwrap();
+        assert_eq!(
+            room.reference_presentation(reviewed).unwrap().caption,
+            REFERENCE_ONLY_CAPTION
+        );
+        room.stop();
+        room.submit(body.clone(), &[aid]).unwrap();
+        let ordinary = room.messages.last().unwrap();
+        assert_eq!(ordinary.text, body);
+        assert!(room.reference_presentation(ordinary).is_none());
+        assert!(room.reference_presentation_revision(ordinary.id).is_none());
+        let mut legacy = room.clone();
+        legacy.reference_presentations.clear();
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8_lossy(&legacy_bytes).contains("reference_presentations"));
+        let roundtrip: Room = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&roundtrip).unwrap(), legacy_bytes);
+        for row in &roundtrip.messages {
+            assert!(roundtrip.reference_presentation(row).is_none());
+        }
+    }
+
+    #[test]
+    fn group_reference_presentation_corrupt_metadata_fails_closed() {
+        let (dir, state, _, _, _, _) = reviewed_display_fixture("🐈 caption");
+        let room = &state.rooms[0];
+        let id = room.messages.last().unwrap().id;
+        let presentation = room.reference_presentation_revision(id).unwrap();
+        let path = dir.path().join("workspace.json");
+        let before = std::fs::read(&path).unwrap();
+        let store = Store::new(path.clone()).lock().unwrap();
+        for mutation in 0..9 {
+            let mut candidate = state.clone();
+            let room = &mut candidate.rooms[0];
+            let metadata = room.reference_presentations.get_mut(&id).unwrap();
+            match mutation {
+                0 => metadata.body_sha256 = "0".repeat(64),
+                1 => metadata.caption_end = 1,  // UTF8 interior of cat
+                2 => metadata.caption_end += 1, // malformed formatter boundary
+                3 => metadata.references[0].label_end -= 1,
+                4 => metadata.references[1].content_end -= 1,
+                5 => metadata.references[1].content_end = u32::MAX,
+                6 => metadata.references[0].content_end = metadata.references[0].label_end,
+                7 => metadata.references.clear(),
+                8 => metadata
+                    .references
+                    .resize(MAX_ROOM_REFERENCES + 1, presentation.references[0]),
+                _ => unreachable!(),
+            }
+            assert!(
+                room.reference_presentation(room.messages.last().unwrap())
+                    .is_none(),
+                "mutation {mutation}"
+            );
+            assert!(candidate.validate().is_err(), "mutation {mutation}");
+            assert!(store.save(&candidate).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let mut detached = state.clone();
+        let room = &mut detached.rooms[0];
+        let record = room.reference_presentations.remove(&id).unwrap();
+        room.reference_presentations.insert(Id::new_v4(), record);
+        assert!(detached.validate().is_err());
+        for mutation in 0..7 {
+            let mut candidate = state.clone();
+            let room = &mut candidate.rooms[0];
+            let row = room.messages.last_mut().unwrap();
+            match mutation {
+                0 => row.role = Role::Assistant,
+                1 => row.delivery = Delivery::Unknown,
+                2 => row.member = Some(room.members[0]),
+                3 => row.remote_id = Some("unexpected".into()),
+                4 => row.final_deliverable = true,
+                5 => row.text.push('!'),
+                6 => row.outbox_reviewed_at_ms = Some(1),
+                _ => unreachable!(),
+            }
+            assert!(
+                room.reference_presentation(room.messages.last().unwrap())
+                    .is_none(),
+                "row mutation {mutation}"
+            );
+            assert!(candidate.validate().is_err());
+        }
+        // Presentation cannot overlap projected observations or forward
+        // provenance, even if the supplied otherwise exact row is unchanged.
+        let mut overlap = state.clone();
+        let room = &mut overlap.rooms[0];
+        let member = room.members[0];
+        let epoch = room.member_epoch(member).unwrap();
+        let source = Id::new_v4();
+        room.projection_provenance.insert(
+            id,
+            crate::room_projected_provenance::ProjectionProvenance {
+                member,
+                epoch,
+                profile: "profile-alpha".into(),
+                remote_room: "room-alpha".into(),
+                workspace: None,
+                remote_id: "synthetic-remote".into(),
+                source_id: source,
+            },
+        );
+        assert!(
+            room.reference_presentation(room.messages.last().unwrap())
+                .is_none()
+        );
+        assert!(validate_room_presentations(room).is_err());
+        room.projection_provenance.clear();
+        room.forward_provenance
+            .push(crate::room_forward::ForwardProvenance {
+                source_message: source,
+                source_member: member,
+                source_epoch: epoch.id,
+                source_remote_id: None,
+                source_name: "Alpha".into(),
+                source_text_sha256: "0".repeat(64),
+                target_member: room.members[1],
+                target_epoch: room.member_epoch(room.members[1]).unwrap().id,
+                target_name: "Beta".into(),
+                user_message: id,
+                turn: Id::new_v4(),
+                prompt_sha256: "0".repeat(64),
+            });
+        assert!(
+            room.reference_presentation(room.messages.last().unwrap())
+                .is_none()
+        );
+        assert!(validate_room_presentations(room).is_err());
+
+        let room = &state.rooms[0];
+        let room_json = serde_json::to_string(room).unwrap();
+        let exact_entry = format!("\"{id}\":{}", serde_json::to_string(presentation).unwrap());
+        let duplicated =
+            room_json.replacen(&exact_entry, &format!("{exact_entry},{exact_entry}"), 1);
+        assert_ne!(duplicated, room_json);
+        assert!(serde_json::from_str::<Room>(&duplicated).is_err());
+    }
+
+    #[test]
+    fn group_reference_presentation_exact_formatter_and_bounds() {
+        for (caption, header, content) in [
+            (" ", "\n\n[Reference: valid.txt]\n", "body"),
+            ("trim ", "\n\n[Reference: valid.txt]\n", "body"),
+            ("caption", "\n[Reference: valid.txt]\n", "body"),
+            ("caption", "\n\n[Reference: ../secret]\n", "body"),
+            ("caption", "\n\n[Reference: .]\n", "body"),
+            ("caption", "\n\n[Reference: valid.txt]\n", " \n"),
+            ("caption", "\n\n[Reference: valid.txt]\n", ""),
+        ] {
+            let body = format!("{caption}{header}{content}");
+            let presentation = ReferencePresentation {
+                body_sha256: sha(body.as_bytes()),
+                caption_end: caption.len().try_into().unwrap(),
+                references: vec![ReferenceSpan {
+                    label_end: (caption.len() + header.len()).try_into().unwrap(),
+                    content_end: body.len().try_into().unwrap(),
+                }],
+            };
+            assert!(presentation.view(&body).is_none(), "{body}");
+        }
+        let caption = "caption";
+        let header = "\n\n[Reference: valid.txt]\n";
+        let body = format!(
+            "{caption}{header}{}",
+            "a".repeat(MAX_ATTACHMENT_TEXT_UNITS + 1)
+        );
+        let mut presentation = ReferencePresentation {
+            body_sha256: sha(body.as_bytes()),
+            caption_end: caption.len().try_into().unwrap(),
+            references: vec![ReferenceSpan {
+                label_end: (caption.len() + header.len()).try_into().unwrap(),
+                content_end: body.len().try_into().unwrap(),
+            }],
+        };
+        assert!(presentation.view(&body).is_none());
+        let exact_body = &body[..body.len() - 1];
+        presentation.body_sha256 = sha(exact_body.as_bytes());
+        presentation.references[0].content_end -= 1;
+        assert_eq!(
+            presentation.view(exact_body).unwrap().references[0].1.len(),
+            MAX_ATTACHMENT_TEXT_UNITS
+        );
     }
 
     #[test]

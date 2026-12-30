@@ -82,6 +82,8 @@ mod group_find;
 mod group_goal_ui;
 #[path = "conclave/group_mention.rs"]
 mod group_mention;
+#[path = "conclave/group_reference_display.rs"]
+mod group_reference_display;
 #[path = "conclave/group_reply.rs"]
 mod group_reply;
 #[path = "conclave/group_text_reference.rs"]
@@ -2028,6 +2030,7 @@ struct View {
     direct_reader_compact: bool,
     group_find_query: Entity<InputState>,
     group_find: Option<group_find::GroupFind>,
+    group_reference_expanded: BTreeMap<Id, group_reference_display::ReferenceExpansion>,
     group_goal_expanded: Option<Id>,
     group_find_scroll: ScrollHandle,
     group_eager_follow: bool,
@@ -3038,6 +3041,7 @@ impl View {
             direct_reader_compact: false,
             group_find_query,
             group_find: None,
+            group_reference_expanded: BTreeMap::new(),
             group_goal_expanded: None,
             group_find_scroll: ScrollHandle::new(),
             group_eager_follow: true,
@@ -4306,6 +4310,7 @@ impl View {
     }
     fn invalidate_profile_switch_route(&mut self) {
         self.profile_switch_route_generation = Id::new_v4();
+        self.group_reference_expanded.clear();
         self.direct_initial_tail = None;
         self.live_activity = None;
         self.clear_live_bell();
@@ -13887,6 +13892,12 @@ impl View {
         let group_row_actions = group_transcript_rows::GroupRowActions::new(cx.weak_entity());
         let group_public_paint = group_transcript_rows::GroupPublicPaint {
             group: id,
+            room: room
+                .then(|| {
+                    let mut matching = self.data.rooms.iter().filter(|r| r.id == id);
+                    matching.next().filter(|_| matching.next().is_none())
+                })
+                .flatten(),
             current: group_current,
             rich_start,
             busy,

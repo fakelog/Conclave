@@ -102,6 +102,13 @@ pub struct Room {
         deserialize_with = "crate::model::deserialize_unique_map"
     )]
     pub projection_provenance: BTreeMap<Id, crate::room_projected_provenance::ProjectionProvenance>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::model::deserialize_unique_map"
+    )]
+    pub(crate) reference_presentations:
+        BTreeMap<Id, crate::group_text_reference::ReferencePresentation>,
     pub mode: RoomMode,
     pub caps: RelayCaps,
     pub messages: Vec<Message>,
@@ -127,6 +134,7 @@ impl Room {
             member_deliveries: BTreeMap::new(),
             forward_provenance: Vec::new(),
             projection_provenance: BTreeMap::new(),
+            reference_presentations: BTreeMap::new(),
             mode,
             caps: RelayCaps::default(),
             messages: vec![],
@@ -216,7 +224,8 @@ impl Room {
         }
         validate_messages(&self.messages, known)?;
         crate::room_forward::validate_room(self, known)?;
-        crate::room_projected_provenance::validate_room(self, known)
+        crate::room_projected_provenance::validate_room(self, known)?;
+        crate::group_text_reference::validate_room_presentations(self)
     }
     pub fn submit(&mut self, prompt: String, targets: &[Id]) -> Result<()> {
         if self.active.is_some() || !self.queue.is_empty() {

@@ -61,6 +61,7 @@ impl ArchivedEmptyRoomRemovalReview {
             || !room.messages.is_empty()
             || !room.forward_provenance.is_empty()
             || !room.projection_provenance.is_empty()
+            || !room.reference_presentations.is_empty()
             || !room.queue.is_empty()
             || room.active.is_some()
             || room.turns != 0

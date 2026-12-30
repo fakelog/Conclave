@@ -264,6 +264,12 @@ impl View {
             })
             .and_then(|f| f.selected)
     }
+    pub(super) fn group_find_reference_query(&self, room: Id, row: Id) -> Option<&str> {
+        self.group_find
+            .as_ref()
+            .filter(|find| find.scope.room == room && find.selected == Some(row))
+            .map(|find| find.query.as_str())
+    }
     pub(super) fn group_find_button(&self, room: Id, cx: &mut Context<Self>) -> Option<Button> {
         let scope = GroupFindScope::capture(&self.data, room).ok()?;
         let expected = self

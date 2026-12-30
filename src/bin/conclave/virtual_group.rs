@@ -60,6 +60,8 @@ enum ItemShape {
         passive_markdown_source: bool,
         highlighted: bool,
         attachment_source: bool,
+        reference_presentation: Option<conclave::group_text_reference::ReferencePresentation>,
+        reference_mask: (u16, u16),
     },
 }
 
@@ -167,8 +169,15 @@ impl GroupFrame {
         ))?;
         for (index, row) in room.messages.iter().enumerate() {
             let deleted = deleted.contains(&row.id);
+            let revision = direct_copy::revision(row)?;
             shapes.push(ItemShape::Public {
-                revision: direct_copy::revision(row)?,
+                revision,
+                reference_presentation: room.reference_presentation_revision(row.id).cloned(),
+                reference_mask: if deleted {
+                    (0, 0)
+                } else {
+                    view.reference_shape_mask(room, row, revision, current == Some(row.id))
+                },
                 provenance: match room.projection_provenance.get(&row.id) {
                     Some(stamp) => Some(digest(stamp)?),
                     None => None,
@@ -398,6 +407,7 @@ impl GroupTimeline {
                             );
                             let paint = GroupPublicPaint {
                                 group,
+                                room: Some(room),
                                 current: frame.current,
                                 rich_start: frame.rich_start,
                                 busy: view.busy.contains_key(&group),

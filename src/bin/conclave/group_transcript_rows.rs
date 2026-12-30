@@ -53,6 +53,7 @@ impl<'a> GroupAttachmentIndex<'a> {
 
 pub(super) struct GroupPublicPaint<'a> {
     pub(super) group: Id,
+    pub(super) room: Option<&'a conclave::Room>,
     pub(super) current: Option<Id>,
     pub(super) rich_start: usize,
     pub(super) busy: bool,
@@ -209,6 +210,12 @@ impl View {
         let deleted = conclave::export::is_remote_deleted(&self.data, target, m);
         let assistant = m.role == Role::Assistant;
         let user = m.role == Role::User;
+        let presentation = (!deleted && user)
+            .then(|| paint.room?.reference_presentation(m))
+            .flatten();
+        let cards = presentation.as_ref().and_then(|p| {
+            self.group_reference_cards(paint.room?, m, p, paint.current == Some(m.id), actions, cx)
+        });
         h_flex()
             .w_full()
             .max_w(px(780.))
@@ -283,7 +290,12 @@ impl View {
                             })
                             .gap_1()
                             .child({
-                                let body = conclave::artifact_gallery::group_reply_text(m);
+                                let body = if cards.is_some() {
+                                    presentation.as_ref().map(|p| p.caption)
+                                } else {
+                                    None
+                                }
+                                .unwrap_or_else(|| conclave::artifact_gallery::group_reply_text(m));
                                 let code_body = (!deleted
                                     && m.role == Role::Assistant
                                     && index >= paint.rich_start
@@ -422,6 +434,7 @@ impl View {
                             })
                             .test_support(),
                     )
+                    .when_some(cards, |column, cards| column.child(cards))
                     .when_some(
                         paint
                             .reply_scope
