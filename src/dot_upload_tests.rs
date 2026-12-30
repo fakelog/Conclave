@@ -2788,3 +2788,42 @@ fn reply_text_challenge_evidence_is_exact_current_claim_only() {
         );
     }
 }
+
+#[test]
+fn stale_file_report_downgrade_preserves_original_failure_and_never_accepts() {
+    let (dir, store, mut state, a, _credentials) = mixed_setup();
+    // Build a genuine immutable approval without transport.
+    let prepared = draft(&a, &dir);
+    let mut expected = message();
+    expected.dot_file_upload =
+        Some(DotFileJournal::new(&a, &expected.text, prepared.receipts()).unwrap());
+    state.append(a.id, expected.clone()).unwrap();
+    store.save(&state).unwrap();
+    let count = prepared.receipts().len();
+    let receipt = FileProgress::new(count, &expected).finish(Ok(SendOutcome::Accepted {
+        remote_id: Some("fixture-accepted".into()),
+    }));
+    let downgraded = receipt.invalidate_route();
+    assert!(downgraded.matches(&expected));
+    assert!(downgraded.diagnostic().is_none());
+    assert!(matches!(
+        store.finish_dot_file_report(&mut state, a.id, &expected, downgraded),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        state.messages(a.id).last().unwrap().delivery,
+        Delivery::Unknown
+    );
+    for error in [Error::DotChallenge, Error::Http(403), Error::Cancelled] {
+        let is_challenge = matches!(&error, Error::DotChallenge);
+        let report = FileProgress::new(count, &expected).finish(Err(error));
+        let diagnostic = *report.diagnostic().unwrap();
+        let downgraded = report.invalidate_route();
+        assert_eq!(downgraded.diagnostic(), Some(&diagnostic));
+        assert_eq!(
+            downgraded.reported_dot_challenge_for(&expected),
+            is_challenge
+        );
+        assert!(downgraded.matches(&expected));
+    }
+}
