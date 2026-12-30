@@ -2,6 +2,7 @@
 //! no document path, HTML engine, remote resource, file write or provider.
 use super::direct_copy::DirectCopyPin;
 use super::*;
+use conclave::markdown_source::{WebLink, resolve_web_link, web_links};
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
     dialog::DialogId,
@@ -20,6 +21,40 @@ pub(super) fn bind_keys(cx: &mut App) {
 enum ReaderMode {
     Layout,
     Source,
+    Links,
+}
+impl ReaderMode {
+    fn index(self) -> usize {
+        match self {
+            Self::Layout => 0,
+            Self::Source => 1,
+            Self::Links => 2,
+        }
+    }
+    /// Link list scroll is independent of the existing Layout/Source body.
+    /// Changing between the original body modes retains their prior reset
+    /// behaviour; leaving Links for the same body preserves its offset.
+    fn change(
+        &mut self,
+        next: Self,
+        last_body: &mut Self,
+        body_scroll: &ScrollHandle,
+        links_scroll: &ScrollHandle,
+        generation: &mut Id,
+    ) -> bool {
+        if *self == next {
+            return false;
+        }
+        if next == Self::Links {
+            links_scroll.set_offset(point(px(0.), px(0.)));
+        } else if *last_body != next {
+            body_scroll.set_offset(point(px(0.), px(0.)));
+            *last_body = next;
+        }
+        *self = next;
+        *generation = Id::new_v4();
+        true
+    }
 }
 pub(super) struct DirectReader {
     id: Id,
@@ -28,6 +63,10 @@ pub(super) struct DirectReader {
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
+    last_body_mode: ReaderMode,
+    links_scroll: ScrollHandle,
+    links_generation: Id,
+    links: Vec<WebLink>,
     expanded: Option<ExpandedReader>,
     exporting: Option<ReaderExportOwnership>,
     export_generation: Id,
@@ -41,6 +80,14 @@ pub(super) struct ReaderExportOrigin {
     generation: Id,
 }
 
+#[derive(Clone)]
+struct ReaderLinkAction {
+    origin: ReaderExportOrigin,
+    generation: Id,
+    slot: usize,
+    candidate: WebLink,
+}
+
 struct ReaderExportOwnership {
     handle: DialogId,
     navigation: Id,
@@ -52,6 +99,9 @@ struct ExpandedReader {
     mode: ReaderMode,
     dialog_focus: FocusHandle,
     scroll: ScrollHandle,
+    last_body_mode: ReaderMode,
+    links_scroll: ScrollHandle,
+    links_generation: Id,
 }
 pub(super) fn title(text: &str) -> String {
     text.lines()
@@ -100,12 +150,13 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if w.has_active_dialog(cx)
-            || w.has_active_sheet(cx)
-            || self.resolve_current_direct_row(pin, cx).is_none()
-        {
+        if w.has_active_dialog(cx) || w.has_active_sheet(cx) || w.has_active_prompt() {
             return false;
         }
+        let Some(message) = self.resolve_current_direct_row(pin, cx) else {
+            return false;
+        };
+        let links = web_links(&message.text);
         let compact = w.viewport_size().width < px(1200.);
         if compact && self.inspector && !self.compact_reader_allowed(cx) {
             self.status = "Finish the current details draft before opening the reader.".into();
@@ -128,6 +179,10 @@ impl View {
             focus: focus.clone(),
             return_focus,
             scroll: ScrollHandle::new(),
+            last_body_mode: ReaderMode::Layout,
+            links_scroll: ScrollHandle::new(),
+            links_generation: Id::new_v4(),
+            links,
             expanded: None,
             exporting: None,
             export_generation: Id::new_v4(),
@@ -215,19 +270,26 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if w.has_active_dialog(cx) || w.has_active_sheet(cx) {
+        if w.has_active_dialog(cx) || w.has_active_sheet(cx) || w.has_active_prompt() {
             return;
         }
-        if self
-            .direct_reader
-            .as_ref()
-            .is_none_or(|r| r.id != id || self.resolve_current_direct_row(&r.pin, cx).is_none())
+        if self.direct_reader.as_ref().is_none_or(|r| {
+            r.id != id
+                || r.expanded.is_some()
+                || r.exporting.is_some()
+                || self.resolve_current_direct_row(&r.pin, cx).is_none()
+        }) {
+            return;
+        }
+        if let Some(reader) = self.direct_reader.as_mut()
+            && reader.mode.change(
+                mode,
+                &mut reader.last_body_mode,
+                &reader.scroll,
+                &reader.links_scroll,
+                &mut reader.links_generation,
+            )
         {
-            return;
-        }
-        if let Some(reader) = self.direct_reader.as_mut() {
-            reader.mode = mode;
-            reader.scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
         }
     }
@@ -351,7 +413,7 @@ impl View {
         {
             return false;
         }
-        let Some(mode) = self
+        let Some((mode, last_body_mode)) = self
             .direct_reader
             .as_ref()
             .filter(|r| {
@@ -359,7 +421,7 @@ impl View {
                     && r.expanded.is_none()
                     && self.resolve_current_direct_row(&r.pin, cx).is_some()
             })
-            .map(|r| r.mode)
+            .map(|r| (r.mode, r.last_body_mode))
         else {
             return false;
         };
@@ -417,6 +479,9 @@ impl View {
             mode,
             dialog_focus,
             scroll: ScrollHandle::new(),
+            last_body_mode,
+            links_scroll: ScrollHandle::new(),
+            links_generation: Id::new_v4(),
         });
         cx.notify();
         true
@@ -453,10 +518,14 @@ impl View {
             .direct_reader
             .as_mut()
             .and_then(|r| r.expanded.as_mut())
-            && expanded.mode != mode
+            && expanded.mode.change(
+                mode,
+                &mut expanded.last_body_mode,
+                &expanded.scroll,
+                &expanded.links_scroll,
+                &mut expanded.links_generation,
+            )
         {
-            expanded.mode = mode;
-            expanded.scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
         }
     }
@@ -482,6 +551,113 @@ impl View {
         self.status = "Message copied locally".into();
         cx.notify();
         true
+    }
+    /// The link is only a locally copied literal. Require the exact reader,
+    /// visible full message, navigation, owned focus, mode generation and
+    /// candidate slot/spelling to still be current synchronously.
+    fn copy_reader_link(
+        &mut self,
+        action: &ReaderLinkAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(reader) = self.direct_reader.as_ref().filter(|reader| {
+            reader.id == action.origin.reader
+                && reader.links.get(action.slot) == Some(&action.candidate)
+        }) else {
+            return false;
+        };
+        let mode_current = match action.origin.expanded {
+            Some(handle) => reader.expanded.as_ref().is_some_and(|expanded| {
+                expanded.handle == handle
+                    && expanded.mode == ReaderMode::Links
+                    && expanded.links_generation == action.generation
+            }),
+            None => {
+                reader.mode == ReaderMode::Links && reader.links_generation == action.generation
+            }
+        };
+        if !mode_current || !self.reader_export_source_current(action.origin, &reader.pin, w, cx) {
+            return false;
+        }
+        let Some(text) = self
+            .resolve_current_direct_row(&reader.pin, cx)
+            .and_then(|message| resolve_web_link(&message.text, &action.candidate))
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "Web link copied locally; not opened.".into();
+        cx.notify();
+        true
+    }
+    fn reader_links_body(
+        reader: &DirectReader,
+        origin: ReaderExportOrigin,
+        generation: Id,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let prefix = if origin.expanded.is_some() {
+            "expanded-reader"
+        } else {
+            "direct-reader"
+        };
+        let mut body = v_flex()
+            .id(SharedString::from(format!("{prefix}-links-body")))
+            .min_w_0()
+            .gap_2()
+            .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                .child("Up to 16 plain web links. Copy the literal URL; nothing is opened or fetched."));
+        if reader.links.is_empty() {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .child("No eligible plain web links in this message."),
+            );
+        }
+        for (slot, candidate) in reader.links.iter().enumerate() {
+            let action = ReaderLinkAction {
+                origin,
+                generation,
+                slot,
+                candidate: candidate.clone(),
+            };
+            let destination = candidate.destination().to_owned();
+            body = body.child(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .items_start()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{prefix}-link-{slot}")))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .font_family("monospace")
+                            .text_sm()
+                            .whitespace_nowrap()
+                            .child(destination.clone().test_text(destination))
+                            .test_support(),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{prefix}-link-copy-{slot}")))
+                            .small()
+                            .ghost()
+                            .compact()
+                            .icon(gpui_kit::assets::IconName::Copy)
+                            .label("Copy")
+                            .accessibility_label(format!("Copy web link {}", slot + 1))
+                            .tooltip("Copy only this literal web link; not opened")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.copy_reader_link(&action, w, cx);
+                            })),
+                    ),
+            );
+        }
+        body.test_support().into_any_element()
     }
     fn expanded_reader_body(
         &self,
@@ -527,6 +703,9 @@ impl View {
                 .child(message.text.clone().test_text(message.text.clone()))
                 .test_support()
                 .into_any_element(),
+            ReaderMode::Links => {
+                Self::reader_links_body(reader, export_origin, expanded.links_generation, cx)
+            }
         };
         v_flex()
             .id("expanded-reader")
@@ -553,7 +732,7 @@ impl View {
                             .segmented()
                             .small()
                             .last_empty_space(div())
-                            .selected_index(usize::from(mode == ReaderMode::Source))
+                            .selected_index(mode.index())
                             .child(
                                 Tab::new().aria_label("Layout").child(
                                     div()
@@ -567,6 +746,14 @@ impl View {
                                     div()
                                         .id("expanded-reader-source")
                                         .child("Source")
+                                        .test_support(),
+                                ),
+                            )
+                            .child(
+                                Tab::new().aria_label("Links").child(
+                                    div()
+                                        .id("expanded-reader-links")
+                                        .child("Links")
                                         .test_support(),
                                 ),
                             )
@@ -585,6 +772,9 @@ impl View {
                                     w,
                                     cx,
                                 ),
+                                2 => {
+                                    v.set_expanded_reader_mode(id, handle, ReaderMode::Links, w, cx)
+                                }
                                 _ => {}
                             })),
                     )
@@ -619,7 +809,11 @@ impl View {
                     .min_h_0()
                     .min_w_0()
                     .overflow_y_scroll()
-                    .track_scroll(&expanded.scroll)
+                    .track_scroll(if mode == ReaderMode::Links {
+                        &expanded.links_scroll
+                    } else {
+                        &expanded.scroll
+                    })
                     .p_2()
                     .child(body)
                     .test_support(),
@@ -660,6 +854,9 @@ impl View {
                 .child(text.to_owned().test_text(text.to_owned()))
                 .test_support()
                 .into_any_element(),
+            ReaderMode::Links => {
+                Self::reader_links_body(reader, export_origin, reader.links_generation, cx)
+            }
         });
         v_flex()
             .id("direct-reader-panel")
@@ -721,7 +918,7 @@ impl View {
                                     .segmented()
                                     .small()
                                     .last_empty_space(div())
-                                    .selected_index(usize::from(mode == ReaderMode::Source))
+                                    .selected_index(mode.index())
                                     .child(
                                         Tab::new().aria_label("Layout").child(
                                             div()
@@ -738,6 +935,14 @@ impl View {
                                                 .test_support(),
                                         ),
                                     )
+                                    .child(
+                                        Tab::new().aria_label("Links").child(
+                                            div()
+                                                .id("direct-reader-links")
+                                                .child("Links")
+                                                .test_support(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(move |v, index: &usize, w, cx| {
                                         match *index {
                                             0 => v.set_direct_reader_mode(
@@ -749,6 +954,12 @@ impl View {
                                             1 => v.set_direct_reader_mode(
                                                 id,
                                                 ReaderMode::Source,
+                                                w,
+                                                cx,
+                                            ),
+                                            2 => v.set_direct_reader_mode(
+                                                id,
+                                                ReaderMode::Links,
                                                 w,
                                                 cx,
                                             ),
@@ -821,7 +1032,11 @@ impl View {
                     .min_h_0()
                     .min_w_0()
                     .overflow_y_scroll()
-                    .track_scroll(&reader.scroll)
+                    .track_scroll(if mode == ReaderMode::Links {
+                        &reader.links_scroll
+                    } else {
+                        &reader.scroll
+                    })
                     .p_3()
                     .when_some(body, |p, body| p.child(body))
                     .test_support(),
