@@ -140,3 +140,241 @@ impl GroupWebLinks {
         resolve_web_link(&public.text, painted)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Provider, RoomMode, artifact_gallery::GroupReplyScope,
+        dot_observation::DotObservationMetadata,
+    };
+
+    const PUBLIC: &str = "[wrong label](https://example.org/public) https://example.net/two [signed](https://example.org/file?token=synthetic)";
+    const PRIVATE: &str = "https://example.org/private-only";
+
+    fn fixture() -> (Snapshot, Credentials, Id, Id, Id, Id) {
+        let mut state = Snapshot::default();
+        let account = |name: &str| {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("profile-{name}"));
+            a.remote_room = Some(format!("room-{name}"));
+            a
+        };
+        let author = account("author");
+        let other = account("other");
+        let member = author.id;
+        state.add_account(author.clone()).unwrap();
+        state.add_account(other.clone()).unwrap();
+        let mut private =
+            Message::new(Role::Assistant, PRIVATE.into(), None, Delivery::Accepted).unwrap();
+        private.remote_id = Some("private-retained".into());
+        let private = state.append(member, private).unwrap();
+        let group = state
+            .create_owned_room("Group fixture", vec![member, other.id], RoomMode::Manual)
+            .unwrap();
+        let mut source =
+            Message::new(Role::Assistant, PUBLIC.into(), None, Delivery::Accepted).unwrap();
+        source.remote_id = Some("public-source".into());
+        state.append(member, source.clone()).unwrap();
+        let stamp = ProjectionProvenance::new(
+            &author,
+            state.rooms[0].member_epoch(member).unwrap(),
+            &source,
+        )
+        .unwrap();
+        let mut row = source;
+        row.id = Id::new_v4();
+        row.member = Some(member);
+        let public = row.id;
+        state.rooms[0].projection_provenance.insert(public, stamp);
+        state.rooms[0].messages.push(row);
+        // Other public text remains local but is not a current proven Dot projection.
+        state.rooms[0].messages.push(
+            Message::new(
+                Role::Assistant,
+                "https://example.org/unrelated-public".into(),
+                Some(other.id),
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        );
+        state.validate().unwrap();
+        let mut credentials = Credentials::default();
+        credentials.set(member, "synthetic-only".into()).unwrap();
+        (state, credentials, group, member, public, private)
+    }
+
+    fn painted(
+        state: &Snapshot,
+        credentials: &Credentials,
+        group: Id,
+        row: Id,
+    ) -> Option<GroupWebLinkPin> {
+        let public = state
+            .rooms
+            .iter()
+            .find(|r| r.id == group)?
+            .messages
+            .iter()
+            .find(|m| m.id == row)?;
+        let pin = GroupReplyScope::capture(state, group)?.pin(public)?;
+        GroupWebLinkPin::painted(state, credentials, &pin, public)
+    }
+
+    #[test]
+    fn group_web_links_exact_public_source_only_and_slot() {
+        let (state, credentials, group, member, public, private) = fixture();
+        let original = serde_json::to_vec(&state).unwrap();
+        assert!(painted(&state, &credentials, group, private).is_none());
+        let scope = GroupReplyScope::capture(&state, group).unwrap();
+        let retained = state
+            .messages(member)
+            .iter()
+            .find(|m| m.id == private)
+            .unwrap();
+        let false_public = scope.pin(retained).unwrap();
+        assert!(GroupWebLinkPin::painted(&state, &credentials, &false_public, retained).is_none());
+        let unproven = state.rooms[0].messages[1].id;
+        assert!(painted(&state, &credentials, group, unproven).is_none());
+        let pin = painted(&state, &credentials, group, public).unwrap();
+        let review = pin.open(&state, &credentials).unwrap();
+        assert_eq!(review.group(), group);
+        assert_eq!(review.message(), public);
+        let links = review.candidates();
+        assert_eq!(
+            links.iter().map(WebLink::destination).collect::<Vec<_>>(),
+            ["https://example.org/public", "https://example.net/two"]
+        );
+        for (slot, item) in links.iter().enumerate() {
+            let result = review.resolve(&state, &credentials, slot, item).unwrap();
+            assert_eq!(result, item.destination());
+            // The returned literal is actually borrowed from the public body,
+            // not a clone of a member's personal/canonical source.
+            let row = &state.rooms[0].messages[0];
+            assert_eq!(result.as_ptr(), row.text.get(item.span()).unwrap().as_ptr());
+        }
+        assert!(review.resolve(&state, &credentials, 1, &links[0]).is_none());
+        assert!(review.resolve(&state, &credentials, 2, &links[1]).is_none());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), original);
+    }
+
+    #[test]
+    fn group_web_links_current_epoch_and_exact_source_revision_revalidated() {
+        let (state, mut credentials, group, member, public, private) = fixture();
+        let pin = painted(&state, &credentials, group, public).unwrap();
+        let review = pin.open(&state, &credentials).unwrap();
+        let candidate = &review.candidates()[0];
+        let assert_stale = |changed: &Snapshot| {
+            assert!(!review.current(changed, &credentials));
+            assert!(
+                review
+                    .resolve(changed, &credentials, 0, candidate)
+                    .is_none()
+            );
+        };
+        let mut changed = state.clone();
+        changed.rooms[0].messages[0].text = "https://example.org/new".into();
+        assert!(pin.open(&changed, &credentials).is_none());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        let source = changed
+            .conversations
+            .get_mut(&member)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|m| m.id != private)
+            .unwrap();
+        source.text = PRIVATE.into();
+        assert!(pin.open(&changed, &credentials).is_none());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        let source = changed
+            .conversations
+            .get_mut(&member)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|m| m.id != private)
+            .unwrap();
+        source.dot_observation = Some(DotObservationMetadata {
+            turn_metadata_observed: true,
+            ..Default::default()
+        });
+        // Same public bytes and exact current source identity, but a new
+        // source revision invalidates a previously reviewed modal.
+        assert!(pin.open(&changed, &credentials).is_some());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        let source_id = changed.rooms[0].projection_provenance[&public].source_id;
+        changed.conversations.get_mut(&member).unwrap().messages[0].id = source_id;
+        assert!(pin.open(&changed, &credentials).is_none());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed.rooms[0].projection_provenance.clear();
+        assert!(painted(&changed, &credentials, group, public).is_none());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed.remove_owned_member(group, member).unwrap();
+        changed.add_owned_member(group, member).unwrap();
+        assert!(painted(&changed, &credentials, group, public).is_none());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == member)
+            .unwrap()
+            .name = "Renamed".into();
+        assert!(pin.open(&changed, &credentials).is_none());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed.account_lifecycle.push(
+            serde_json::from_value(serde_json::json!({
+                "account":member,"revision":Id::new_v4(),"state":"active",
+            }))
+            .unwrap(),
+        );
+        assert!(pin.open(&changed, &credentials).is_none());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        let account = changed.account(member).unwrap().clone();
+        let tombstone = crate::dot_tombstone::RemoteTombstone::from_wire(&account,
+            &serde_json::json!({"id":"public-source","room_id":account.remote_room,"deleted_at":"2026-01-01T00:00:00Z"})).unwrap().unwrap();
+        changed.dot_tombstones.insert(&account, tombstone).unwrap();
+        assert!(pin.open(&changed, &credentials).is_none());
+        assert_stale(&changed);
+        credentials
+            .set(member, "replacement-synthetic-only".into())
+            .unwrap();
+        assert!(pin.open(&state, &credentials).is_none());
+        assert!(review.resolve(&state, &credentials, 0, candidate).is_none());
+    }
+
+    #[test]
+    fn group_web_links_no_final_user_legacy_or_ambiguous_public_fallback() {
+        let (state, credentials, group, _, public, _) = fixture();
+        for role in [Role::User, Role::System] {
+            let mut changed = state.clone();
+            changed.rooms[0].messages[0].role = role;
+            assert!(painted(&changed, &credentials, group, public).is_none());
+        }
+        let mut changed = state.clone();
+        changed.rooms[0].messages[0].final_deliverable = true;
+        assert!(painted(&changed, &credentials, group, public).is_none());
+        let pin = painted(&state, &credentials, group, public).unwrap();
+        let mut changed = state.clone();
+        changed.rooms[0].messages[1].id = public;
+        assert!(pin.open(&changed, &credentials).is_none());
+        let mut changed = state.clone();
+        changed.rooms.push(changed.rooms[0].clone());
+        assert!(pin.open(&changed, &credentials).is_none());
+        let mut changed = state.clone();
+        changed.rooms[0].messages[0].delivery = Delivery::Unknown;
+        assert!(painted(&changed, &credentials, group, public).is_none());
+        let mut changed = state.clone();
+        changed.rooms[0].messages[0].text =
+            format!("https://example.org/{}", "x".repeat(MAX_BYTES));
+        assert!(painted(&changed, &credentials, group, public).is_none());
+    }
+}
