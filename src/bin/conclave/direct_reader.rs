@@ -903,6 +903,158 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
+        let (side_offset, modal_handle, covering, cover_focus) = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("direct-reader-expand").visible());
+                w.scroll(
+                    "direct-reader-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                    cx,
+                );
+                w.render_frame(cx);
+                let offset = view
+                    .read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .scroll
+                    .offset();
+                assert!(offset.y < px(0.));
+                view.update(cx, |v, cx| {
+                    v.composer
+                        .update(cx, |input, cx| input.set_value("Draft stays local", w, cx))
+                });
+                w.render_frame(cx);
+                w.click("direct-reader-expand", cx);
+                let expanded = view
+                    .read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .expanded
+                    .as_ref()
+                    .unwrap();
+                let modal_handle = expanded.handle;
+                // Another dialog can be opened before the reader's first
+                // paint. Its stock focus container must keep ownership.
+                let covering = w.open_dialog(cx, |dialog, _, _| {
+                    dialog
+                        .title("Cover fixture")
+                        .child(div().child("Covering dialog"))
+                });
+                let cover_focus = w.focused(cx).unwrap();
+                (offset, modal_handle, covering, cover_focus)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(cover_focus.contains_focused(w, cx));
+            cx.write_to_clipboard(ClipboardItem::new_string("covered-sentinel".into()));
+            view.update(cx, |v, cx| {
+                assert!(!v.copy_expanded_reader(reader_id, modal_handle, w, cx))
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("covered-sentinel")
+            );
+            w.close_dialog_by_id(covering, cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .expanded
+                    .as_ref()
+                    .unwrap()
+                    .dialog_focus
+                    .contains_focused(w, cx)
+            );
+            let modal = w.find("expanded-reader").bounds();
+            let side = w.find("direct-reader-panel").bounds();
+            assert!(modal.size.width > side.size.width + px(80.));
+            assert!(w.find("expanded-reader-source-body").visible());
+            assert!(texts(w).iter().any(|t| t.text() == text.as_str()));
+            assert!(
+                view.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .expanded
+                    .as_ref()
+                    .unwrap()
+                    .mode
+                    == ReaderMode::Source
+            );
+            w.click("expanded-reader-layout", cx);
+            w.render_frame(cx);
+            assert!(w.find("expanded-reader-layout-body").visible());
+            w.scroll(
+                "expanded-reader-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-320.))),
+                cx,
+            );
+            w.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .expanded
+                    .as_ref()
+                    .unwrap()
+                    .scroll
+                    .offset()
+                    .y
+                    < px(0.)
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+            w.click("expanded-reader-copy", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some(text.as_str())
+            );
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_str(),
+                "Draft stays local"
+            );
+            // Escape dismisses only the modal, retaining underlying reader.
+            w.press("escape", cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("expanded-reader").is_none());
+            assert!(w.find("direct-reader-source-body").visible());
+            let r = view.read(cx).direct_reader.as_ref().unwrap();
+            assert!(r.expanded.is_none() && r.mode == ReaderMode::Source);
+            assert_eq!(r.scroll.offset(), side_offset);
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_str(),
+                "Draft stays local"
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel-after-close".into()));
+            view.update(cx, |v, cx| {
+                assert!(!v.copy_expanded_reader(reader_id, modal_handle, w, cx));
+                v.composer
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("sentinel-after-close")
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| {
             w.click("direct-reader-close", cx);
             w.render_frame(cx);
@@ -926,8 +1078,18 @@ mod tests {
                 assert_ne!(v.direct_reader.as_ref().unwrap().id, reader_id);
                 v.close_direct_reader(reader_id, w, cx);
                 assert!(v.direct_reader.is_some());
-                // Same UUID content mutation invalidates the private reader
-                // before the next paint and rejects the old Read callback.
+                let current_id = v.direct_reader.as_ref().unwrap().id;
+                assert!(v.open_expanded_reader(current_id, w, cx));
+                let modal = v
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .expanded
+                    .as_ref()
+                    .unwrap()
+                    .handle;
+                // Same UUID content mutation invalidates both reader surfaces
+                // before the next paint and rejects the old modal and Read callbacks.
                 v.data
                     .conversations
                     .get_mut(&account)
@@ -937,11 +1099,13 @@ mod tests {
                     .find(|m| m.id == message)
                     .unwrap()
                     .text = "Changed exact row".into();
+                assert!(!v.copy_expanded_reader(current_id, modal, w, cx));
                 cx.notify();
             });
             w.render_frame(cx);
             assert!(view.read(cx).direct_reader.is_none());
             assert!(w.try_find("direct-reader-panel").is_none());
+            assert!(!w.has_active_dialog(cx));
             view.update(cx, |v, cx| {
                 assert!(!v.open_direct_reader(&pin, w, cx));
                 let fresh = v
