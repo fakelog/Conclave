@@ -58,6 +58,10 @@ pub(super) struct SelectedExportDialog {
     filter: Option<FilterPin>,
     mode: Mode,
     format: Format,
+    // Independent of the range endpoints: changing a range never silently
+    // changes the single message that will be reviewed.
+    single: Entity<BoundaryState>,
+    single_choice: Option<Id>,
     first: Entity<BoundaryState>,
     last: Entity<BoundaryState>,
     boundaries: (Option<Id>, Option<Id>),
@@ -78,9 +82,13 @@ impl SelectedExportDialog {
     }
     fn chosen(&self) -> Option<ExportSelection> {
         match self.mode {
-            Mode::Single => Some(ExportSelection::Messages {
-                ids: vec![self.pin.message_id()],
-            }),
+            Mode::Single => {
+                let id = self.single_choice?;
+                if !self.range_allowed() && id != self.pin.message_id() {
+                    return None;
+                }
+                Some(ExportSelection::Messages { ids: vec![id] })
+            }
             Mode::Range if self.range_allowed() => Some(ExportSelection::Range {
                 first: self.boundaries.0?,
                 last: self.boundaries.1?,
@@ -89,11 +97,12 @@ impl SelectedExportDialog {
         }
     }
     fn controls_match(&self, cx: &App) -> bool {
-        self.boundaries
-            == (
-                self.first.read(cx).selected_value().copied(),
-                self.last.read(cx).selected_value().copied(),
-            )
+        self.single_choice == self.single.read(cx).selected_value().copied()
+            && self.boundaries
+                == (
+                    self.first.read(cx).selected_value().copied(),
+                    self.last.read(cx).selected_value().copied(),
+                )
             && self.path.read(cx).value().as_ref() == self.path_value
     }
     fn source_matches_controls(&self, cx: &App) -> bool {
@@ -173,26 +182,37 @@ impl View {
         {
             return false;
         }
-        if d.mode == Mode::Range {
-            // Boundary menu labels were prepared from exact current local
-            // rows. A changed endpoint cannot reuse its old presented label.
-            let Some(ExportSelection::Range { first, last }) = d.chosen() else {
+        // Both the single picker and range boundary labels were prepared
+        // from exact current local rows. A changed candidate cannot reuse
+        // its old presented label (even before the first source review).
+        let candidates = match d.chosen() {
+            Some(ExportSelection::Messages { ids }) if ids.len() == 1 => [Some(ids[0]), None],
+            Some(ExportSelection::Range { first, last }) => [Some(first), Some(last)],
+            _ => return false,
+        };
+        for id in candidates.into_iter().flatten() {
+            // The pinned origin has already passed the same unique-ID,
+            // revision and tombstone checks in resolve_current_direct_row.
+            if id == d.pin.message_id() {
+                continue;
+            }
+            let mut rows = self
+                .data
+                .messages(d.pin.account_id())
+                .iter()
+                .filter(|m| m.id == id);
+            let Some(row) = rows.next() else {
                 return false;
             };
-            for id in [first, last] {
-                let mut rows = self
-                    .data
-                    .messages(d.pin.account_id())
-                    .iter()
-                    .filter(|m| m.id == id);
-                let Some(row) = rows.next() else {
-                    return false;
-                };
-                if rows.next().is_some()
-                    || direct_copy::revision(row).as_ref() != d.revisions.get(&id)
-                {
-                    return false;
-                }
+            if rows.next().is_some()
+                || direct_copy::revision(row).as_ref() != d.revisions.get(&id)
+                || conclave::export::is_remote_deleted(
+                    &self.data,
+                    conclave::export_html::TranscriptTarget::DirectAccount(d.pin.account_id()),
+                    row,
+                )
+            {
+                return false;
             }
         }
         d.source
@@ -279,6 +299,15 @@ impl View {
             cx.notify();
             return;
         };
+        let single = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(choices.clone()),
+                Some(IndexPath::new(initial)),
+                w,
+                cx,
+            )
+            .searchable(true)
+        });
         let first = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(choices.clone()),
@@ -299,6 +328,10 @@ impl View {
         });
         let path = cx.new(|cx| InputState::new(w, cx).placeholder("New absolute output path"));
         let preview = cx.new(|cx| TextareaState::new(w, cx));
+        cx.observe_in(&single, w, |v, observed, w, cx| {
+            v.selected_export_bounds_changed(observed.entity_id(), w, cx)
+        })
+        .detach();
         cx.observe_in(&first, w, |v, observed, w, cx| {
             v.selected_export_bounds_changed(observed.entity_id(), w, cx)
         })
@@ -372,6 +405,8 @@ impl View {
             filter,
             mode: Mode::Single,
             format: Format::Html,
+            single,
+            single_choice: Some(origin),
             first,
             last,
             boundaries: (Some(origin), Some(origin)),
@@ -394,19 +429,21 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(d) = self
-            .selected_export_dialog
-            .as_mut()
-            .filter(|d| d.first.entity_id() == entity || d.last.entity_id() == entity)
-        else {
+        let Some(d) = self.selected_export_dialog.as_mut().filter(|d| {
+            d.single.entity_id() == entity
+                || d.first.entity_id() == entity
+                || d.last.entity_id() == entity
+        }) else {
             return;
         };
         let now = (
             d.first.read(cx).selected_value().copied(),
             d.last.read(cx).selected_value().copied(),
         );
-        if now != d.boundaries {
+        let single = d.single.read(cx).selected_value().copied();
+        if now != d.boundaries || single != d.single_choice {
             d.boundaries = now;
+            d.single_choice = single;
             d.clear_source(w, cx);
             cx.notify();
         }
@@ -460,7 +497,9 @@ impl View {
         let d = self.selected_export_dialog.as_ref().unwrap();
         let result = d
             .chosen()
-            .ok_or(Error::Invalid("choose both range boundaries"))
+            .ok_or(Error::Invalid(
+                "choose the message or both range boundaries",
+            ))
             .and_then(|selection| {
                 SelectedExportReview::prepare(&self.data, d.pin.account_id(), selection, d.format)
             });
@@ -747,7 +786,9 @@ impl View {
                     1=>v.selected_export_mode(handle,generation,Mode::Range,w,cx),
                     _=>{}
                 })))
-            .when(!d.range_allowed(),|p|p.child(div().text_xs().text_color(muted).child("Range selection is unavailable in Matches only. Close this review and show all messages to choose boundaries.")))
+            .when(!d.range_allowed(),|p|p.child(div().text_xs().text_color(muted).child("Matches only: this exact message is fixed. Close this review and show all messages to choose a different message or range.")))
+            .when(d.mode==Mode::Single && d.range_allowed(),|p|p.child(Form::new()
+                .child(Field::new().label("Message").required(true).child(Select::new(&d.single).id("selected-export-message").accessibility_label("Message").w_full()))))
             .when(d.mode==Mode::Range,|p|p.child(Form::new().columns(2)
                 .child(Field::new().label("From message").required(true).child(Select::new(&d.first).id("selected-export-first").accessibility_label("From message").w_full()))
                 .child(Field::new().label("Through message").required(true).child(Select::new(&d.last).id("selected-export-last").accessibility_label("Through message").w_full()))))
