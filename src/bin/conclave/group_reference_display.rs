@@ -341,3 +341,38 @@ impl View {
         )
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+impl View {
+    pub(super) fn reference_fixture_control(
+        &self,
+        room: Id,
+        row: Id,
+        index: usize,
+    ) -> Option<ReferenceControl> {
+        let room = self.data.rooms.iter().find(|r| r.id == room)?;
+        let row = room.messages.iter().find(|r| r.id == row)?;
+        let presentation = room.reference_presentation(row)?;
+        if index >= presentation.references.len() {
+            return None;
+        }
+        let revision = direct_copy::revision(row)?;
+        let pin = self.reference_pin(room, row, revision)?;
+        let (manual, nonce) = self.reference_manual_state(room, row, revision);
+        Some(ReferenceControl {
+            pin,
+            index,
+            manual_open: manual & (1 << index) != 0,
+            nonce,
+        })
+    }
+
+    pub(super) fn reference_fixture_toggle(
+        &mut self,
+        control: &ReferenceControl,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_group_reference(control, w, cx);
+    }
+}

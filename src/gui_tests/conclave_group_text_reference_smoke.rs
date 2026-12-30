@@ -817,3 +817,391 @@ fn exercise_multi(width: f32, height: f32, explicit_aliases: bool) {
     // Never click Send next or start group observation.
     app.run_until_parked();
 }
+
+#[test]
+fn group_reference_disclosure_native_eager_and_virtual_find_copy() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        for long in [false, true] {
+            std::thread::Builder::new()
+                .name("group-reference-disclosure-fixture".into())
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_disclosure(width, height, long))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+}
+
+fn exercise_disclosure(width: f32, height: f32, long: bool) {
+    use conclave::{
+        Credentials, Delivery, Message, Role,
+        group_text_reference::{
+            OutboundReferenceInput, OutboundReferenceReview, PreparedReferences,
+            Selection as ReferenceFileSelection,
+        },
+    };
+    use gpui_kit::{FollowMode, ListOffset, test::TestQueryExt as _};
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    let mut credentials = Credentials::default();
+    for name in ["Alpha", "Beta"] {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("fixture-profile-{name}"));
+        a.remote_room = Some(format!("fixture-room-{name}"));
+        let id = a.id;
+        data.add_account(a).unwrap();
+        data.append(
+            id,
+            Message::new(
+                Role::User,
+                "PRIVATE_DISCLOSURE_FIXTURE".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        credentials
+            .set(id, format!("synthetic-unused-{name}"))
+            .unwrap();
+        ids.push(id);
+    }
+    let group = data
+        .create_owned_room("Reference display fixture", ids.clone(), RoomMode::Manual)
+        .unwrap();
+    if long {
+        data.rooms[0].messages.extend((0..598).map(|i| {
+            Message::new(
+                Role::System,
+                format!("Synthetic row {i}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap()
+        }));
+    }
+    // Marker-looking ordinary human text must never turn into a disclosure.
+    let legacy = "Ordinary user\n\n[Reference: pretend.md]\nORDINARY_LITERAL";
+    let ordinary = Message::new(Role::User, legacy.into(), None, Delivery::Accepted).unwrap();
+    let ordinary_id = ordinary.id;
+    data.rooms[0].messages.push(ordinary);
+    let files = [dir.path().join("notes.txt"), dir.path().join("report.md")];
+    let literal_one = "First literal 🐈\n[Reference: child.txt]\nNot nested";
+    let literal_two = format!("FIND_REFERENCE_ONLY\n{}", "Second α line\n".repeat(32));
+    std::fs::write(&files[0], literal_one).unwrap();
+    std::fs::write(&files[1], &literal_two).unwrap();
+    let prepared = PreparedReferences::open_picker_selection(
+        &data,
+        group,
+        &[
+            ReferenceFileSelection::new(&files[0], "notes.txt", "text/plain"),
+            ReferenceFileSelection::new(&files[1], "report.md", "text/plain"),
+        ],
+        &files,
+        0,
+        true,
+    )
+    .unwrap();
+    let references = prepared.added().iter().map(|r| r.id()).collect::<Vec<_>>();
+    let caption = "Reviewed caption for Alpha";
+    let input = OutboundReferenceInput {
+        caption,
+        targets: &ids,
+        explicit_selected_target: true,
+        reference_ids: &references,
+        credentials: &credentials,
+        busy: &BTreeSet::new(),
+    };
+    let review = OutboundReferenceReview::prepare(&data, &prepared, &input).unwrap();
+    let expected = review.body().to_owned();
+    let review_id = review.id();
+    let candidate = review
+        .confirm(review_id, &data, &prepared, &input, true)
+        .unwrap();
+    store
+        .enqueue_group_text_reference(&mut data, candidate, &prepared, &input)
+        .unwrap();
+    let row_id = data.rooms[0].messages.last().unwrap().id;
+    assert_eq!(data.rooms[0].messages.len(), if long { 600 } else { 2 });
+    let before = std::fs::read(&path).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut app = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    app.update(gpui_kit::init);
+    let opening = app.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    app.run_until_parked();
+    let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    app.update(|cx| {
+        gpui_kit::component::Theme::change(
+            if long {
+                gpui_kit::component::ThemeMode::Dark
+            } else {
+                gpui_kit::component::ThemeMode::Light
+            },
+            None,
+            cx,
+        )
+    });
+    let toggle = |n| SharedString::from(format!("group-reference-toggle-{row_id}-{n}"));
+    let body = |n| SharedString::from(format!("group-reference-body-{row_id}-{n}"));
+    let scroll = |n| SharedString::from(format!("group-reference-scroll-{row_id}-{n}"));
+    let old_control = app
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("room-{group}")), cx);
+            view.update(cx, |v, cx| {
+                v.set_group_watch(None);
+                v.inspector = false;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).virtual_group.is_some(), long);
+            if let Some(timeline) = &view.read(cx).virtual_group {
+                assert!(timeline.painted_keys().len() < 600);
+            }
+            assert!(texts(w).iter().any(|t| t.visible() && t.text() == caption));
+            assert!(texts(w).iter().any(|t| t.visible() && t.text() == legacy));
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "group-reference-toggle-{ordinary_id}-0"
+                )))
+                .is_none()
+            );
+            assert!(w.find(toggle(0)).visible() && w.find(toggle(1)).visible());
+            assert!(w.try_find(body(0)).is_none() && w.try_find(body(1)).is_none());
+            assert!(!texts(w).iter().any(|t| t.text() == expected));
+            // The disclosure is right-aligned below the caption in native layout.
+            let caption_box = w
+                .find(SharedString::from(format!("chat-message-{row_id}")))
+                .bounds();
+            assert!(caption_box.bottom() <= w.find(toggle(0)).bounds().top());
+            if let Some(timeline) = &view.read(cx).virtual_group {
+                timeline.state().set_follow_mode(FollowMode::Normal);
+                let current = timeline.state().logical_scroll_top();
+                timeline.state().scroll_to(ListOffset {
+                    item_ix: current.item_ix,
+                    offset_in_item: current.offset_in_item,
+                });
+            }
+            let anchor = view
+                .read(cx)
+                .virtual_group
+                .as_ref()
+                .map(|t| t.state().logical_scroll_top());
+            let old_control = view
+                .read(cx)
+                .reference_fixture_control(group, row_id, 0)
+                .unwrap();
+            w.click(toggle(0), cx);
+            w.render_frame(cx);
+            assert!(w.find(body(0)).visible());
+            assert!(texts(w).iter().any(|t| t.text() == literal_one));
+            assert!(w.try_find(body(1)).is_none());
+            if let Some(before) = anchor {
+                let after = view
+                    .read(cx)
+                    .virtual_group
+                    .as_ref()
+                    .unwrap()
+                    .state()
+                    .logical_scroll_top();
+                assert_eq!(before.item_ix, after.item_ix);
+                assert_eq!(before.offset_in_item, after.offset_in_item);
+            }
+            // Find reveals only the exact tagged matching text. Manual first
+            // expansion must survive Find and its closing independently.
+            w.click("group-search-toggle", cx);
+            w.render_frame(cx);
+            w.input("FIND_REFERENCE_ONLY", cx);
+            w.render_frame(cx);
+            old_control
+        })
+        .unwrap();
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).group_find_selected(group), Some(row_id));
+        assert!(w.find(body(1)).visible());
+        assert!(w.find(body(0)).visible());
+        assert_eq!(w.find(toggle(1)).disabled(), Some(true));
+        let scroll_bounds = w.find(scroll(1)).bounds();
+        assert!(scroll_bounds.size.height <= w.rem_size() * 12. + px(2.));
+        let body_bounds = w.find(body(1)).bounds();
+        assert!(body_bounds.size.height > scroll_bounds.size.height);
+        let offset = body_bounds.top() - scroll_bounds.top();
+        w.scroll(
+            scroll(1),
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find(body(1)).bounds().top() - w.find(scroll(1)).bounds().top() < offset);
+        w.scroll(
+            scroll(1),
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(240.))),
+            cx,
+        );
+        w.render_frame(cx);
+    })
+    .unwrap();
+    app.run_until_parked();
+    let image = app
+        .capture_screenshot(handle)
+        .expect("real WGPU expanded disclosure frame");
+    assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+    if let Some(output) = std::env::var_os("CONCLAVE_GROUP_REFERENCE_SMOKE_SCREENSHOTS") {
+        let path = std::path::PathBuf::from(output).join(format!(
+            "{width:.0}-{}-find.png",
+            if long { "virtual" } else { "eager" }
+        ));
+        image.save(path).unwrap();
+    }
+    let current = app
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("group-search-close", cx);
+            w.render_frame(cx);
+            assert!(w.find(body(0)).visible());
+            assert!(w.try_find(body(1)).is_none());
+            w.click(toggle(0), cx);
+            w.render_frame(cx);
+            assert!(w.try_find(body(0)).is_none());
+            assert!(w.try_find(body(1)).is_none());
+            // Held closed callback must not reopen after open/close ABA.
+            view.update(cx, |v, cx| v.reference_fixture_toggle(&old_control, w, cx));
+            w.render_frame(cx);
+            assert!(w.try_find(body(0)).is_none());
+            let current = view
+                .read(cx)
+                .reference_fixture_control(group, row_id, 0)
+                .unwrap();
+            // A covered current callback and a same-UUID body replacement fail
+            // closed. The altered row is literal, not reparsed as a reference.
+            use gpui_kit::{ParentElement as _, component::WindowExt as _};
+            let cover = w.open_dialog(cx, |d, _, _| {
+                d.title("Synthetic cover").child(gpui_kit::div())
+            });
+            w.render_frame(cx);
+            view.update(cx, |v, cx| v.reference_fixture_toggle(&current, w, cx));
+            w.close_dialog_by_id(cover, cx);
+            w.render_frame(cx);
+            assert!(w.try_find(body(0)).is_none());
+            current
+        })
+        .unwrap();
+    app.advance_clock(std::time::Duration::from_secs(1));
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            let row = v
+                .data
+                .rooms
+                .iter_mut()
+                .find(|r| r.id == group)
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap();
+            row.text = "Changed exact body [Reference: notes.txt]".into();
+            v.reference_fixture_toggle(&current, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(toggle(0)).is_none());
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.text() == "Changed exact body [Reference: notes.txt]")
+        );
+        view.update(cx, |v, cx| {
+            v.data
+                .rooms
+                .iter_mut()
+                .find(|r| r.id == group)
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap()
+                .text = expected.clone();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(toggle(0)).visible());
+        assert!(w.try_find(body(0)).is_none());
+        view.update(cx, |v, cx| {
+            v.invalidate_profile_switch_route();
+            v.reference_fixture_toggle(&current, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(body(0)).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let v = view.read(cx);
+        let r = v.data.rooms.iter().find(|r| r.id == group).unwrap();
+        assert_eq!(r.messages.last().unwrap().text, expected);
+        assert_eq!(r.queue.len(), 2);
+        assert!(r.queue.iter().all(|t| t.prompt == expected));
+        assert!(v.group_watch.is_none() && v.busy.is_empty());
+        assert!(v.group_observation_leases.is_empty());
+        // Stock public transcript Copy action operates on the canonical
+        // unopened body, not the visually separated caption or private DM.
+        w.click("workbench-export", cx);
+        w.render_frame(cx);
+        let copy = w.find_by_label("Copy as Markdown");
+        w.within("popup-menu")
+            .click(copy.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap();
+        assert!(copied.contains(&expected));
+        assert!(copied.contains(legacy));
+        assert!(!copied.contains("PRIVATE_DISCLOSURE_FIXTURE"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    })
+    .unwrap();
+    app.run_until_parked();
+    let image = app
+        .capture_screenshot(handle)
+        .expect("real WGPU disclosure frame");
+    assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+    if let Some(output) = std::env::var_os("CONCLAVE_GROUP_REFERENCE_SMOKE_SCREENSHOTS") {
+        let path = std::path::PathBuf::from(output).join(format!(
+            "{width:.0}-{}-collapsed.png",
+            if long { "virtual" } else { "eager" }
+        ));
+        image.save(path).unwrap();
+    }
+}
