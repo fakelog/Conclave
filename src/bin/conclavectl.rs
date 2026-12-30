@@ -454,17 +454,26 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-library-download", id, node, file, output] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
+            data.active_account(id, RouteUse::Management)?;
             let destination =
                 conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
-            let roster = adapter.dot_library(a, secret, 25)?;
-            let target = roster.download_target(a, node, file)?;
-            let item = adapter.dot_download(a, secret, &target, &AtomicBool::new(false))?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let adapter = worker.pin.adapter()?;
+            let item = execute_cli_library_download(
+                &store,
+                &mut data,
+                &worker,
+                || adapter.dot_library(worker.pin.account(), Some(worker.secret.as_str()), 25),
+                |roster| {
+                    let target = roster.download_target(worker.pin.account(), node, file)?;
+                    adapter.dot_download(
+                        worker.pin.account(),
+                        Some(worker.secret.as_str()),
+                        &target,
+                        &worker.cancel,
+                    )
+                },
+            )?;
             item.save_pinned(&destination)?;
             println!(
                 "{}",
@@ -1702,6 +1711,15 @@ impl CliDotWorker {
         })
     }
 
+    fn require_current(&self, state: &conclave::Snapshot) -> conclave::Result<()> {
+        let lease = self.leases.get(&self.pin.account().id);
+        if !lease.is_some_and(|registered| std::sync::Arc::ptr_eq(registered, &self.cancel)) {
+            return Err(conclave::Error::Conflict);
+        }
+        self.pin
+            .require_current_callback(state, &self.credentials, lease)
+    }
+
     /// Only an actual typed first-party challenge can pause this account's
     /// future schedules. Preserve every original result (including the
     /// challenge itself if its durable local pause fails).
@@ -1789,6 +1807,22 @@ impl CliDotWorker {
             .require_current_callback(state, &self.credentials, lease)?;
         store.finish_dot_image_message(state, id, expected, result)
     }
+}
+
+/// Library download is one explicit two-step workflow under the same
+/// Management worker. A rejected roster (including a reported challenge)
+/// is never followed by file lookup/download or any alternate route.
+fn execute_cli_library_download<R, T>(
+    store: &Store,
+    state: &mut conclave::Snapshot,
+    worker: &CliDotWorker,
+    roster: impl FnOnce() -> conclave::Result<R>,
+    fetch: impl FnOnce(R) -> conclave::Result<T>,
+) -> conclave::Result<T> {
+    worker.require_current(state)?;
+    let roster = worker.finish_passive(store, state, roster())?;
+    worker.require_current(state)?;
+    worker.finish_passive(store, state, fetch(roster))
 }
 
 fn report_cli_challenge_pause(committed: bool) {
