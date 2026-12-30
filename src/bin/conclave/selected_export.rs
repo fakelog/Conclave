@@ -2390,4 +2390,520 @@ mod native_tests {
         assert!(!wrong.exists() && !stale.exists() && !retired.exists());
         assert_eq!(fs::read(&workspace).unwrap(), baseline);
     }
+
+    #[::core::prelude::v1::test]
+    fn native_selected_export_verified_reference_pair_at_both_sizes() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let dispatcher = gpui_kit::TestDispatcher::new(0);
+                    let mut cx = gpui_kit::TestAppContext::build(
+                        dispatcher,
+                        Some("selected-export-verified-reference-pair"),
+                    );
+                    exercise_reference_pair(&mut cx, width, height);
+                    cx.run_until_parked();
+                    cx.quit();
+                    cx.run_until_parked();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise_reference_pair(cx: &mut gpui_kit::TestAppContext, width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace.json");
+        let store = Store::new(workspace.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Reference pair fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let account_id = account.id;
+        data.add_account(account.clone()).unwrap();
+        let user_text = "EXACT REFERENCED USER Ω";
+        let assistant_text = "Exact referencing Assistant result";
+        let sentinel_text = "PRIVATE ADJACENT SENTINEL";
+        let mut append_observed =
+            |remote: &str, member: &str, text: &str, reference: Option<&str>| {
+                let mut wire = serde_json::json!({
+                    "id":remote,
+                    "room_id":account.remote_room,
+                    "account_user_id":member,
+                    "text":text,
+                    "created_at":"2026-01-01T00:00:03.000000001Z",
+                });
+                if let Some(target) = reference {
+                    wire["reply_to"] = serde_json::json!({"message_id":target});
+                }
+                let row =
+                    conclave::dot::verified_message_for_desktop_fixture(&account, &wire).unwrap();
+                data.append(account_id, row).unwrap()
+            };
+        let user = append_observed("target-user", "fixture-human", user_text, None);
+        let sentinel = append_observed("intervening-user", "fixture-human", sentinel_text, None);
+        let assistant = append_observed(
+            "source-assistant",
+            "fixture-dot-member",
+            assistant_text,
+            Some("target-user"),
+        );
+        data.append(
+            account_id,
+            Message::new(
+                Role::User,
+                "Legacy adjacent prompt".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let legacy = data
+            .append(
+                account_id,
+                Message::new(
+                    Role::Assistant,
+                    "Legacy assistant reply".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            conclave::dot_reply::direct_user_reference(&data, account_id, assistant),
+            Some(user)
+        );
+        assert_eq!(
+            conclave::dot_reply::direct_user_reference(&data, account_id, legacy),
+            None
+        );
+        data.validate().unwrap();
+        store.save(&data).unwrap();
+        let baseline = fs::read(&workspace).unwrap();
+        let stale_chooser = dir.path().join("stale pair chooser.md");
+        let stale_mode = dir.path().join("stale pair mode.html");
+        let retired = dir.path().join("retired pair.json");
+        let output = dir.path().join("Referenced Ω.json");
+
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click(SharedString::from(format!("account-{account_id}")), app);
+        })
+        .unwrap();
+        let open = |cx: &mut gpui_kit::TestAppContext, id: Id| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                let share = SharedString::from(format!("direct-share-message-{id}"));
+                // At the compact size the exact assistant may be above
+                // the initial tail or below the current reading anchor.
+                // Reveal the actual button through the stock transcript
+                // scroll region; never bypass its clicked source pin.
+                let mut visible = false;
+                for _ in 0..20 {
+                    let button = w.find(share.clone());
+                    let b = button.bounds();
+                    let pane = w.find("messages").bounds();
+                    if button.visible() && b.top() >= pane.top() && b.bottom() <= pane.bottom() {
+                        visible = true;
+                        break;
+                    }
+                    let dy = if b.top() < pane.top() { 120. } else { -120. };
+                    w.scroll("messages", ScrollDelta::Pixels(point(px(0.), px(dy))), app);
+                    w.render_frame(app);
+                }
+                assert!(
+                    visible,
+                    "Unable to reveal exact share action at {width}x{height} for {}",
+                    if id == assistant {
+                        "verified reply"
+                    } else {
+                        "legacy reply"
+                    }
+                );
+                w.click(share, app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let click = |cx: &mut gpui_kit::TestAppContext, id: &'static str| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                reveal_destination_control(w, app, id);
+                w.click(id, app);
+                w.render_frame(app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let pair = |cx: &mut gpui_kit::TestAppContext| {
+            click(cx, "selected-export-referenced-pair");
+            cx.update(|app| {
+                let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+                assert_eq!(d.mode, Mode::ReferencedPair);
+                assert!(d.source.is_none() && d.destination.is_none());
+                assert!(d.preview.read(app).value().is_empty());
+                assert_eq!(
+                    d.chosen(),
+                    Some(ExportSelection::Messages {
+                        ids: vec![user, assistant]
+                    })
+                );
+            });
+        };
+        let review =
+            |cx: &mut gpui_kit::TestAppContext, format: Format, expected_ids: &[Id]| -> String {
+                let exact = cx
+                    .update_window(window, |_, w, app| {
+                        w.render_frame(app);
+                        w.click("selected-export-review-source", app);
+                        w.render_frame(app);
+                        let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+                        let source = d.source.as_ref().unwrap();
+                        assert_eq!(source.summary().message_ids(), expected_ids);
+                        assert_eq!(source.summary().format(), format);
+                        assert_eq!(d.preview.read(app).value().as_ref(), source.body());
+                        assert!(source.body().contains(assistant_text));
+                        assert_eq!(
+                            source.body().contains(user_text),
+                            expected_ids.contains(&user)
+                        );
+                        assert!(!source.body().contains(sentinel_text));
+                        assert!(!source.body().contains("Legacy adjacent prompt"));
+                        if format == Format::Json {
+                            let value: serde_json::Value =
+                                serde_json::from_str(source.body()).unwrap();
+                            let messages = value["messages"].as_array().unwrap();
+                            assert_eq!(messages.len(), 2);
+                            assert_eq!(messages[0]["text"], user_text);
+                            assert_eq!(messages[1]["text"], assistant_text);
+                        }
+                        source.body().to_owned()
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                exact
+            };
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
+            click(cx, "selected-export-choose-destination");
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<PathBuf>| {
+            cx.simulate_new_path_selection(|_| path);
+            cx.run_until_parked();
+        };
+        let mutate_sentinel = |cx: &mut gpui_kit::TestAppContext, remote: &str| {
+            cx.update(|app| {
+                view.update(app, |v, _| {
+                    v.data
+                        .conversations
+                        .get_mut(&account_id)
+                        .unwrap()
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.id == sentinel)
+                        .unwrap()
+                        .remote_id = Some(remote.into());
+                })
+            });
+        };
+
+        open(cx, assistant);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(w.find("selected-export-referenced-pair").visible());
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.mode, Mode::Single);
+            assert_eq!(d.referenced_user, Some(user));
+            assert!(d.preview.read(app).value().is_empty());
+            assert!(d.source.is_none());
+        })
+        .unwrap();
+        let choose_single = |cx: &mut gpui_kit::TestAppContext, index: usize, expected: Id| {
+            click(cx, "selected-export-message");
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click(
+                    SharedString::from(format!("list-item-{}", IndexPath::new(index))),
+                    app,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|app| {
+                let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+                assert_eq!(d.single_choice, Some(expected));
+            });
+        };
+        choose_single(cx, 1, sentinel);
+        cx.update_window(window, |_, w, app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(d.pair_choice().is_none());
+            let (handle, generation) = (d.handle, d.generation);
+            view.update(app, |v, cx| {
+                v.selected_export_mode(handle, generation, Mode::ReferencedPair, w, cx);
+                assert_eq!(
+                    v.selected_export_dialog.as_ref().unwrap().mode,
+                    Mode::Single
+                );
+            });
+        })
+        .unwrap();
+        choose_single(cx, 2, assistant);
+        let _single = review(cx, Format::Html, &[assistant]);
+        pair(cx);
+        let _html_pair = review(cx, Format::Html, &[user, assistant]);
+        choose(cx);
+        click(cx, "selected-export-single");
+        answer(cx, Some(stale_mode.clone()));
+        cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.mode, Mode::Single);
+            assert!(
+                d.chooser.is_none()
+                    && d.source.is_none()
+                    && d.destination.is_none()
+                    && d.path_value.is_empty()
+            );
+        });
+        assert!(!stale_mode.exists());
+
+        pair(cx);
+        click(cx, "selected-export-markdown");
+        let markdown = review(cx, Format::Markdown, &[user, assistant]);
+        click(cx, "selected-export-copy-markdown");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(markdown.as_str())
+        );
+        choose(cx);
+        // This ambiguity changes only a third row. The ordinary explicit
+        // two-ID review is still byte-for-byte current, but the relationship
+        // authorizing the opt-in pair no longer resolves.
+        cx.update_window(window, |_, _, app| {
+            app.write_to_clipboard(ClipboardItem::new_string("pair copy sentinel".into()));
+        })
+        .unwrap();
+        mutate_sentinel(cx, "target-user");
+        cx.update(|app| {
+            let v = view.read(app);
+            let d = v.selected_export_dialog.as_ref().unwrap();
+            let source = d.source.as_ref().unwrap();
+            assert!(source.matches_current(&v.data));
+            assert_eq!(
+                conclave::dot_reply::direct_user_reference(&v.data, account_id, assistant),
+                None
+            );
+            let pin = (
+                d.handle,
+                d.generation,
+                source.summary().approval_sha256().to_owned(),
+            );
+            view.update(app, |v, cx| {
+                assert!(!v.copy_selected_markdown(pin.0, pin.1, &pin.2, cx));
+            });
+        });
+        answer(cx, Some(stale_chooser.clone()));
+        cx.update(|app| {
+            if let Some(d) = view.read(app).selected_export_dialog.as_ref() {
+                assert!(d.path_value.is_empty() && d.destination.is_none());
+            }
+        });
+        assert!(!stale_chooser.exists());
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("pair copy sentinel")
+        );
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| v.invalidate_selected_export(w, cx));
+            assert!(view.read(app).selected_export_dialog.is_none());
+        })
+        .unwrap();
+        mutate_sentinel(cx, "intervening-user");
+        cx.run_until_parked();
+
+        open(cx, assistant);
+        pair(cx);
+        click(cx, "selected-export-json");
+        let _json_stale = review(cx, Format::Json, &[user, assistant]);
+        choose(cx);
+        answer(cx, Some(retired.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("selected-export-review-destination", app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(d.destination.is_some());
+            let pin = (d.handle, d.generation);
+            view.update(app, |v, cx| {
+                v.data
+                    .conversations
+                    .get_mut(&account_id)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == sentinel)
+                    .unwrap()
+                    .remote_id = Some("target-user".into());
+                let d = v.selected_export_dialog.as_ref().unwrap();
+                assert!(d.source.as_ref().unwrap().matches_current(&v.data));
+                v.save_selected_export(pin.0, pin.1, w, cx);
+                assert!(!retired.exists());
+                v.invalidate_selected_export(w, cx);
+                assert!(v.selected_export_dialog.is_none());
+                v.data
+                    .conversations
+                    .get_mut(&account_id)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == sentinel)
+                    .unwrap()
+                    .remote_id = Some("intervening-user".into());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        open(cx, assistant);
+        pair(cx);
+        click(cx, "selected-export-json");
+        let json = review(cx, Format::Json, &[user, assistant]);
+        choose(cx);
+        answer(cx, Some(output.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            w.click("selected-export-review-destination", app);
+            assert!(!output.exists());
+            w.click("selected-export-save", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&output).unwrap(), json);
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // A changed referenced row revision is stale even when the immediate
+        // edge still resolves to the same exact user ID.
+        open(cx, assistant);
+        pair(cx);
+        let _ = review(cx, Format::Html, &[user, assistant]);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.data
+                    .conversations
+                    .get_mut(&account_id)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == user)
+                    .unwrap()
+                    .text
+                    .push_str(" edited");
+                assert_eq!(
+                    conclave::dot_reply::direct_user_reference(&v.data, account_id, assistant),
+                    Some(user)
+                );
+                v.invalidate_selected_export(w, cx);
+                assert!(v.selected_export_dialog.is_none());
+                v.data
+                    .conversations
+                    .get_mut(&account_id)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == user)
+                    .unwrap()
+                    .text = user_text.into();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Legacy adjacency is not a verified pair; no new choice is shown.
+        open(cx, legacy);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.mode, Mode::Single);
+            assert!(d.referenced_user.is_none());
+            assert!(w.try_find("selected-export-referenced-pair").is_none());
+            w.click("selected-export-cancel", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // In Matches-only, opening the exact observed assistant cannot
+        // expose a hidden earlier user candidate, even when the relation exists.
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("direct-search-toggle", app);
+            view.update(app, |v, cx| {
+                v.direct_search_query
+                    .update(cx, |input, cx| input.set_value(assistant_text, w, cx))
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("direct-search-filter", app);
+            w.render_frame(app);
+        })
+        .unwrap();
+        open(cx, assistant);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(!d.range_allowed() && d.referenced_user.is_none());
+            assert!(w.try_find("selected-export-referenced-pair").is_none());
+            let pin = (d.handle, d.generation);
+            view.update(app, |v, cx| {
+                v.selected_export_mode(pin.0, pin.1, Mode::ReferencedPair, w, cx);
+                assert_eq!(
+                    v.selected_export_dialog.as_ref().unwrap().mode,
+                    Mode::Single
+                );
+            });
+            w.click("selected-export-cancel", app);
+        })
+        .unwrap();
+        assert!(!retired.exists() && !stale_chooser.exists() && !stale_mode.exists());
+        assert_eq!(fs::read(&workspace).unwrap(), baseline);
+    }
 }
