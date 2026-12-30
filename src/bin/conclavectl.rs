@@ -2343,4 +2343,189 @@ mod direct_dot_cli_tests {
         );
         assert!(disk.native_journal.is_empty());
     }
+
+    #[test]
+    fn management_cli_read_marker_pauses_only_its_current_direct_account() {
+        let (_dir, store, mut state, id, first, other) = fixture();
+        let worker = CliDotWorker::capture_for(
+            &state,
+            id,
+            RouteUse::Management,
+            "synthetic-management-token",
+        )
+        .unwrap();
+        let prior = std::fs::read(store.path()).unwrap();
+        let ordinary: conclave::Result<()> =
+            worker.finish_passive(&store, &mut state, Err(Error::Http(403)));
+        assert!(matches!(ordinary, Err(Error::Http(403))));
+        assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+        let success = worker.finish_passive(&store, &mut state, Ok("exact observed payload"));
+        assert_eq!(success.unwrap(), "exact observed payload");
+        assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+        let challenge: conclave::Result<()> =
+            worker.finish_passive(&store, &mut state, Err(Error::DotChallenge));
+        assert!(matches!(challenge, Err(Error::DotChallenge)));
+        let bytes = std::fs::read(store.path()).unwrap();
+        let disk: Snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            disk.schedules
+                .iter()
+                .find(|s| s.id == first)
+                .unwrap()
+                .next_at_ms
+                .is_none()
+        );
+        assert!(
+            disk.schedules
+                .iter()
+                .find(|s| s.id == other)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+        assert!(disk.native_journal.is_empty());
+        assert!(disk.messages(id).is_empty());
+        assert!(
+            !String::from_utf8(bytes)
+                .unwrap()
+                .contains("synthetic-management-token")
+        );
+    }
+
+    #[test]
+    fn management_cli_group_owner_and_epoch_are_exact_without_direct_access() {
+        use conclave::room_ownership::RoomOwner;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        let mut account = Account::new(
+            "fixture group member",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-group-member-profile".into());
+        account.remote_room = Some("fixture-group-member-room".into());
+        let id = account.id;
+        let mut other = account.clone();
+        other.id = Uuid::new_v4();
+        other.remote_profile = Some("fixture-independent-profile".into());
+        other.remote_room = Some("fixture-independent-room".into());
+        state.add_account(account.clone()).unwrap();
+        state.add_account(other.clone()).unwrap();
+        let first = state
+            .add_schedule(Schedule::new(account, "first", "prompt", 0, 1, Some(10)).unwrap())
+            .unwrap();
+        let second = state
+            .add_schedule(Schedule::new(other, "second", "prompt", 0, 1, Some(10)).unwrap())
+            .unwrap();
+        state.pause_schedule(first).unwrap();
+        let room = state
+            .create_owned_room("fixture group", vec![id], conclave::RoomMode::Manual)
+            .unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(state.room_owner(id).unwrap(), RoomOwner::Group(room));
+        let old_epoch = state
+            .rooms
+            .iter()
+            .find(|r| r.id == room)
+            .unwrap()
+            .member_epoch(id)
+            .unwrap();
+        assert!(CliDotWorker::capture(&state, id, "synthetic-management-token").is_err());
+        assert!(
+            CliDotWorker::capture_for(
+                &state,
+                id,
+                RouteUse::Group(room),
+                "synthetic-management-token"
+            )
+            .is_err()
+        );
+        let worker = CliDotWorker::capture_for(
+            &state,
+            id,
+            RouteUse::Management,
+            "synthetic-management-token",
+        )
+        .unwrap();
+        assert!(
+            worker
+                .pin
+                .require_current_callback(&state, &worker.credentials, worker.leases.get(&id))
+                .is_ok()
+        );
+        let prior = std::fs::read(store.path()).unwrap();
+        let challenge: conclave::Result<()> =
+            worker.finish_passive(&store, &mut state, Err(Error::DotChallenge));
+        assert!(matches!(challenge, Err(Error::DotChallenge)));
+        assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+        assert_eq!(state.room_owner(id).unwrap(), RoomOwner::Group(room));
+
+        state.remove_owned_member(room, id).unwrap();
+        state.resume_schedule(first, 100).unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(state.room_owner(id).unwrap(), RoomOwner::Direct);
+        assert!(
+            worker
+                .pin
+                .require_current_callback(&state, &worker.credentials, worker.leases.get(&id))
+                .is_err()
+        );
+        let prior = std::fs::read(store.path()).unwrap();
+        let challenge: conclave::Result<()> =
+            worker.finish_passive(&store, &mut state, Err(Error::DotChallenge));
+        assert!(matches!(challenge, Err(Error::DotChallenge)));
+        assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+        assert!(
+            state
+                .schedules
+                .iter()
+                .find(|s| s.id == first)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+
+        state.pause_schedule(first).unwrap();
+        state.add_owned_member(room, id).unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(state.room_owner(id).unwrap(), RoomOwner::Group(room));
+        assert_ne!(
+            state
+                .rooms
+                .iter()
+                .find(|r| r.id == room)
+                .unwrap()
+                .member_epoch(id)
+                .unwrap(),
+            old_epoch
+        );
+        assert!(
+            worker
+                .pin
+                .require_current_callback(&state, &worker.credentials, worker.leases.get(&id))
+                .is_err()
+        );
+        let prior = std::fs::read(store.path()).unwrap();
+        let challenge: conclave::Result<()> =
+            worker.finish_passive(&store, &mut state, Err(Error::DotChallenge));
+        assert!(matches!(challenge, Err(Error::DotChallenge)));
+        assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+        assert!(
+            state
+                .schedules
+                .iter()
+                .find(|s| s.id == second)
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+        assert!(CliDotWorker::capture(&state, id, "synthetic-management-token").is_err());
+        assert!(state.messages(id).is_empty());
+        assert!(state.native_journal.is_empty());
+    }
 }
