@@ -426,6 +426,147 @@ mod tests {
         assert!(Endpoint::muse_gateway("fixture", "fake", Some("delegation.ticket")).is_err());
     }
     #[test]
+    fn dot_upgrade_http_rejections_are_redacted_and_never_reconnected() {
+        use crate::HttpFailureClass::*;
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        for (status, headers, class) in [
+            (401, "", Some(AuthenticationRejected)),
+            (403, "", Some(AccessDenied)),
+            (403, "cf-mitigated: challenge\r\n", Some(ChallengeBlocked)),
+            (403, "cf-mitigated: Challenge\r\n", Some(AccessDenied)),
+            (
+                403,
+                "cf-mitigated: challenge, other\r\n",
+                Some(AccessDenied),
+            ),
+            (
+                403,
+                "cf-mitigated: challenge\r\ncf-mitigated: challenge\r\n",
+                Some(AccessDenied),
+            ),
+            (
+                403,
+                "cf-mitigated: challenge\r\ncf-mitigated: other\r\n",
+                Some(AccessDenied),
+            ),
+            (
+                401,
+                "cf-mitigated: challenge\r\n",
+                Some(AuthenticationRejected),
+            ),
+            (
+                429,
+                "cf-mitigated: challenge\r\nRetry-After: 1\r\n",
+                Some(RateLimited),
+            ),
+            (503, "", Some(ServerError)),
+            // Malformed success cannot masquerade as a challenge. No body
+            // inspection (all responses have an untrusted HTML body).
+            (200, "cf-mitigated: challenge\r\n", None),
+            // Unfollowed redirect always points to the private fixture itself.
+            (302, "", Some(Other)),
+        ] {
+            for endpoint_kind in 0..3 {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = thread::spawn(move || {
+                    let (mut tcp, _) = listener.accept().unwrap();
+                    tcp.set_read_timeout(Some(IO)).unwrap();
+                    tcp.set_write_timeout(Some(IO)).unwrap();
+                    {
+                        let mut reader = BufReader::new(&mut tcp);
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        assert!(line.starts_with("GET "));
+                        loop {
+                            line.clear();
+                            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                    }
+                    let body = "<html>captcha synthetic-private-body-cookie-url</html>";
+                    let location = if status == 302 {
+                        format!("Location: ws://{addr}/untrusted-redirect\r\n")
+                    } else {
+                        String::new()
+                    };
+                    write!(
+                        tcp,
+                        "HTTP/1.1 {status} fixture\r\n{headers}{location}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    drop(tcp);
+                    listener.set_nonblocking(true).unwrap();
+                    thread::sleep(Duration::from_millis(30));
+                    assert!(listener.accept().is_err(), "unexpected second upgrade");
+                });
+                // Native and Celsius loopback fixtures carry the same closed
+                // Dot capability as the real fixed constructors. Generic
+                // fixtures represent unchanged non-Dot upgrade handling.
+                let endpoint = match endpoint_kind {
+                    0 => Endpoint::dot_fixture(addr, "synthetic-bearer-token"),
+                    1 => Endpoint::celsius_fixture(addr),
+                    _ => Endpoint::loopback(addr),
+                };
+                let error = match Socket::connect(endpoint, None) {
+                    Ok(_) => panic!("unexpected accepted upgrade"),
+                    Err(error) => error,
+                };
+                if endpoint_kind == 2 || class.is_none() {
+                    assert!(matches!(error, Error::Transport));
+                } else {
+                    assert_eq!(error.http_status(), Some(status));
+                    assert_eq!(error.http_failure_class(), class);
+                    if class == Some(ChallengeBlocked) {
+                        assert!(matches!(error, Error::DotChallenge));
+                        assert!(error.to_string().contains("official ChatGPT site"));
+                    } else {
+                        assert!(matches!(error, Error::Http(s) if s == status));
+                    }
+                }
+                let diagnostic = format!("{error} {error:?}");
+                for secret in [
+                    "synthetic-private-body",
+                    "synthetic-bearer-token",
+                    "untrusted-redirect",
+                    "127.0.0.1",
+                ] {
+                    assert!(!diagnostic.contains(secret));
+                }
+                server.join().unwrap();
+            }
+        }
+        // Real constructors set family without a connection or origin guess.
+        assert!(Endpoint::dot_app_server("fixture").unwrap().family == EndpointFamily::Dot);
+        assert!(
+            Endpoint::dot_celsius("wss://ws.chatgpt.com/p20/ws/user/fixture")
+                .unwrap()
+                .family
+                == EndpointFamily::Dot
+        );
+        assert!(
+            Endpoint::slack_socket("wss://wss-primary.slack.com/link/?ticket=fixture")
+                .unwrap()
+                .family
+                == EndpointFamily::Other
+        );
+        assert!(
+            Endpoint::muse_gateway("fixture", "fixture", None)
+                .unwrap()
+                .family
+                == EndpointFamily::Other
+        );
+    }
+
+    #[test]
     fn actual_loopback_upgrade_text_binary_and_close() {
         use std::{net::TcpListener, thread};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
