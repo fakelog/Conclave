@@ -147,6 +147,8 @@ mod direct_task_inspect;
 mod dot_challenge_hold;
 #[path = "conclave/dot_file_challenge.rs"]
 mod dot_file_challenge;
+#[path = "conclave/group_dispatch_challenge.rs"]
+mod group_dispatch_challenge;
 #[path = "conclave/group_queue_removal.rs"]
 mod group_queue_removal;
 #[path = "conclave/group_queue_resume.rs"]
@@ -8282,6 +8284,20 @@ impl View {
         if self.busy.contains_key(&id) || self.busy.contains_key(&member) {
             return;
         }
+        let front = {
+            let mut rooms = self.data.rooms.iter().filter(|room| room.id == id);
+            let first = rooms.next();
+            first
+                .filter(|_| rooms.next().is_none())
+                .and_then(|room| room.queue.front())
+                .filter(|turn| turn.member == member && id != member)
+                .map(|turn| turn.id)
+        };
+        let Some(front) = front else {
+            self.status = "Group Dot target changed; nothing sent.".into();
+            cx.notify();
+            return;
+        };
         let Ok(challenge_pin) = conclave::active_route::WorkerRoutePin::capture(
             &self.data,
             &self.credentials,
@@ -8290,11 +8306,16 @@ impl View {
         ) else {
             return;
         };
-        let secret = self.credentials.get(member);
-        let dispatch = match self
-            .store
-            .claim_dot_room_turn(&mut self.data, id, secret.is_some())
-        {
+        let Ok(Some(secret)) = challenge_pin.credential(&self.data, &self.credentials) else {
+            self.status = "Group Dot dispatch not sent: missing current credential.".into();
+            cx.notify();
+            return;
+        };
+        let view_scope = (
+            self.profile_switch_route_generation,
+            self.app_settings_scope_generation,
+        );
+        let dispatch = match self.store.claim_dot_room_turn(&mut self.data, id, true) {
             Ok(Some(d)) => d,
             Ok(None) => {
                 cx.notify();
@@ -8306,6 +8327,18 @@ impl View {
                 return;
             }
         };
+        if dispatch.room() != id
+            || dispatch.account() != challenge_pin.account()
+            || dispatch.turn() != front
+        {
+            // An inconsistent durable claim must never use another
+            // account's credential. Preserve it for normal local recovery.
+            self.status =
+                "Group Dot durable claim changed; nothing sent. Recovery is required; no retry."
+                    .into();
+            cx.notify();
+            return;
+        }
         let flag = challenge_pin.cancellation();
         self.busy.insert(id, flag.clone());
         self.busy.insert(member, flag.clone());
@@ -8314,30 +8347,14 @@ impl View {
         let worker_flag = flag.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { dispatch.send(secret.as_ref().map(|s| s.as_str()), &worker_flag) });
-        cx.spawn(async move|weak,cx|{
-            let completion=task.await;
-            let _=weak.update(cx,|this,cx|{
-                let owns_room=this.busy.get(&id).is_some_and(|current| Arc::ptr_eq(current,&flag));
-                let owns_member=challenge_pin.owns_lease(this.busy.get(&member));
-                let typed_challenge=completion.reported_challenge(challenge_pin.account(), id);
-                let current=owns_room && owns_member && challenge_pin.require_current_callback(&this.data,&this.credentials,Some(&flag)).is_ok();
-                if current && typed_challenge { this.record_dot_challenge(&challenge_pin,Some(&flag),&Error::DotChallenge); }
-                if owns_room { this.busy.remove(&id); }
-                if owns_member { this.busy.remove(&member); }
-                let result=this.store.finish_dot_room_dispatch(&mut this.data,completion);
-                if !owns_room || !owns_member {cx.notify();return;}
-                this.status=match result{
-                    Ok(_)=>"Dot accepted group message; observing actual incoming responses. ACK is not a reply.".into(),
-                    Err(e)=>format!("Dot group delivery uncertain: {e}. No retry."),
-                };
-                if current && !typed_challenge && this.selection==Selection::Room(id)&&let Some((room,_,offset,generation))=this.group_watch&&room==id {
-                    this.set_group_watch(Some((id,0,offset,generation)));
-                    this.group_watch_tick(cx);
-                }
-                cx.notify();
+            .spawn(async move { dispatch.send(Some(secret.as_str()), &worker_flag) });
+        cx.spawn(async move |weak, cx| {
+            let completion = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.finish_dot_room_worker(id, member, &challenge_pin, view_scope, completion, cx);
             });
-        }).detach();
+        })
+        .detach();
     }
     fn dispatch_painted_group_target(
         &mut self,
