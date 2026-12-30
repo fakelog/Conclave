@@ -549,3 +549,746 @@ impl View {
         }
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc, thread, time::Duration};
+    fn fixture(path: &std::path::Path, color: [u8; 3]) {
+        ::image::RgbImage::from_pixel(72, 48, ::image::Rgb(color))
+            .save(path)
+            .unwrap();
+    }
+    fn account(data: &mut Snapshot, name: &str, route: &str) -> Id {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("fixture-profile-{route}"));
+        a.remote_room = Some(format!("fixture-room-{route}"));
+        let id = a.id;
+        data.add_account(a).unwrap();
+        id
+    }
+    #[::core::prelude::v1::test]
+    fn native_photo_system_chooser_preview_save_reset_exact_scope() {
+        for (w, h, mode) in [
+            (1440., 900., ThemeMode::Light),
+            (1024., 768., ThemeMode::Dark),
+        ] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let mut app = gpui_kit::TestAppContext::build(
+                        gpui_kit::TestDispatcher::new(0),
+                        Some("avatar-chooser"),
+                    );
+                    exercise_picker(&mut app, w, h, mode);
+                    app.run_until_parked();
+                    app.quit();
+                    app.run_until_parked();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_picker(
+        app: &mut gpui_kit::TestAppContext,
+        width: f32,
+        height: f32,
+        mode: ThemeMode,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("синтетический-портрет.png");
+        let jpg = dir.path().join("second.jpg");
+        let invalid = dir.path().join("not-image.png");
+        fixture(&png, [240, 18, 31]);
+        fixture(&jpg, [20, 224, 39]);
+        std::fs::write(&invalid, b"not an image").unwrap();
+        let expected_png = AvatarPhoto::decode(&std::fs::read(&png).unwrap()).unwrap();
+        let expected_jpg = AvatarPhoto::decode(&std::fs::read(&jpg).unwrap()).unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        data.local_settings.appearance = if mode.is_dark() {
+            AppearancePreference::Dark
+        } else {
+            AppearancePreference::Light
+        };
+        let a = account(&mut data, "Same name", "one");
+        let b = account(&mut data, "Same name", "two");
+        let c = account(&mut data, "Group member", "three");
+        let room = data
+            .create_owned_room("Local fixture group", vec![c], RoomMode::Manual)
+            .unwrap();
+        let accounts = data.accounts.clone();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let photo = SharedString::from(format!("app-account-photo-{a}"));
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Room(room),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.open_app_settings(w, cx);
+            });
+            w.render_frame(cx);
+            crate::app_settings::click_settings_page(w, "Bot Connections", cx);
+            view.update(cx, |v, cx| {
+                v.app_settings_state
+                    .update(cx, |state, cx| state.set_query(a.to_string(), w, cx))
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        let open = |app: &mut gpui_kit::TestAppContext| {
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find(photo.clone()).visible());
+                assert_ne!(w.find(photo.clone()).disabled(), Some(true));
+                w.click(photo.clone(), cx);
+                w.render_frame(cx);
+                assert!(w.find("account-photo-preview").visible());
+                assert_eq!(w.find("account-photo-save").disabled(), Some(true));
+            })
+            .unwrap();
+            app.run_until_parked();
+        };
+        let choose = |app: &mut gpui_kit::TestAppContext| {
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("account-photo-pick", cx);
+                w.render_frame(cx);
+                assert!(matches!(
+                    view.read(cx).avatar_dialog.as_ref().unwrap().phase,
+                    Phase::Choosing(_)
+                ));
+                assert_eq!(w.find("account-photo-save").disabled(), Some(true));
+            })
+            .unwrap();
+            assert!(app.did_prompt_for_paths());
+        };
+        let answer = |app: &mut gpui_kit::TestAppContext, paths: Option<Vec<PathBuf>>| {
+            app.simulate_path_prompt_response(|o| {
+                assert!(o.files && !o.directories && !o.multiple);
+                paths
+            });
+            app.run_until_parked();
+        };
+        open(app);
+        choose(app);
+        answer(app, None);
+        app.update(|cx| {
+            assert!(matches!(
+                view.read(cx).avatar_dialog.as_ref().unwrap().phase,
+                Phase::Idle
+            ));
+        });
+        choose(app);
+        // Stock test platform enforces multiple=false and cannot return
+        // two paths. Inject the defensive typed error at its exact current
+        // pending callback; retire the outstanding simulated chooser.
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                let d = v.avatar_dialog.as_ref().unwrap();
+                let pin = PickerPin {
+                    dialog: d.id,
+                    action: d.action,
+                    scope: d.scope.clone(),
+                };
+                v.finish_account_photo_picker(&pin, Err(PickerFailure::Count), w, cx);
+                assert!(v.avatar_dialog.as_ref().unwrap().error.is_some());
+            })
+        })
+        .unwrap();
+        answer(app, None);
+        choose(app);
+        answer(app, Some(vec![invalid.clone()]));
+        app.update(|cx| {
+            assert!(
+                view.read(cx)
+                    .avatar_dialog
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .is_some()
+            );
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        choose(app);
+        let cover = app
+            .update_window(window, |_, w, cx| {
+                w.open_dialog(cx, |d, _, _| d.title("Synthetic chooser cover"))
+            })
+            .unwrap();
+        answer(app, Some(vec![png.clone()]));
+        app.update(|cx| assert!(view.read(cx).avatar_dialog.is_none()));
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        app.update_window(window, |_, w, cx| w.close_dialog_by_id(cover, cx))
+            .unwrap();
+        app.run_until_parked();
+        open(app);
+        choose(app);
+        // Park a synthetic decoded result at the exact production callback.
+        // The covered dialog cannot accept this result or commit any bytes.
+        app.update_window(window, |_, w, cx| {
+            let pin = view.update(cx, |v, _| {
+                let d = v.avatar_dialog.as_mut().unwrap();
+                let pin = PickerPin {
+                    dialog: d.id,
+                    action: d.action,
+                    scope: d.scope.clone(),
+                };
+                d.phase = Phase::Decoding(pin.action);
+                pin
+            });
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic decoder cover"));
+            view.update(cx, |v, cx| {
+                v.finish_account_photo_decode(&pin, Ok(expected_png.clone()), w, cx)
+            });
+            assert!(view.read(cx).avatar_dialog.is_none());
+            w.close_dialog_by_id(cover, cx);
+        })
+        .unwrap();
+        answer(app, None);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        open(app);
+        // A late chooser response after an exact closed/reopened dialog
+        // neither reads nor changes the new editor.
+        choose(app);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| v.close_current_account_photo(w, cx))
+        })
+        .unwrap();
+        app.run_until_parked();
+        open(app);
+        answer(app, Some(vec![png.clone()]));
+        app.update(|cx| {
+            assert!(matches!(
+                view.read(cx).avatar_dialog.as_ref().unwrap().phase,
+                Phase::Idle
+            ));
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        choose(app);
+        // Real UI ownership mutation paths with actual Store commits. Both
+        // return the account to Direct before the stale picker callback.
+        app.update_window(window, |_, _, cx| {
+            view.update(cx, |v, cx| {
+                let old = v.avatar_dialog.as_ref().unwrap().scope.clone();
+                v.change_group_member(room, a, true, cx);
+                assert_eq!(
+                    v.data.room_owner(a).unwrap(),
+                    conclave::room_ownership::RoomOwner::Group(room)
+                );
+                v.change_group_member(room, a, false, cx);
+                assert_eq!(
+                    v.data.room_owner(a).unwrap(),
+                    conclave::room_ownership::RoomOwner::Direct
+                );
+                assert!(old.core.matches_current(&v.data));
+                assert_ne!(v.account_fact_scope_generation, old.management_revision);
+            })
+        })
+        .unwrap();
+        let after_aba = std::fs::read(&path).unwrap();
+        answer(app, Some(vec![png.clone()]));
+        app.update(|cx| {
+            assert!(view.read(cx).avatar_dialog.is_none());
+            assert!(view.read(cx).data.account_avatar(a).is_none());
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), after_aba);
+        open(app);
+        choose(app);
+        answer(app, Some(vec![png.clone()]));
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let d = v.avatar_dialog.as_ref().unwrap();
+            assert!(matches!(&d.phase,Phase::Review(r,Some(_)) if r.photo()==Some(&expected_png)));
+            assert!(v.data.account_avatar(a).is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), after_aba);
+            assert_ne!(w.find("account-photo-save").disabled(), Some(true));
+            let id = d.id;
+            let review = match &d.phase {
+                Phase::Review(r, _) => r.id(),
+                _ => panic!("no review"),
+            };
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic Save cover"));
+            view.update(cx, |v, cx| {
+                assert!(!v.confirm_account_photo(id, review, w, cx))
+            });
+            assert_eq!(std::fs::read(&path).unwrap(), after_aba);
+            w.close_dialog_by_id(cover, cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        // The real Store must refuse an externally replaced synthetic file.
+        // Restore the exact fixture only after proving it was not overwritten.
+        std::fs::write(&path, b"invalid synthetic store").unwrap();
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("account-photo-save", cx);
+            assert!(view.read(cx).data.account_avatar(a).is_none());
+            assert!(
+                view.read(cx)
+                    .avatar_dialog
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .is_some()
+            );
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid synthetic store");
+        std::fs::write(&path, &after_aba).unwrap();
+        choose(app);
+        answer(app, Some(vec![png.clone()]));
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("account-photo-save", cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.data.account_avatar(a).unwrap().1, &expected_png);
+            assert!(v.data.account_avatar(b).is_none() && v.avatar_cache.visual(b).is_none());
+            assert!(v.avatar_cache.visual(a).is_some());
+            assert_eq!(v.data.accounts, accounts);
+            let raw = std::fs::read(&path).unwrap();
+            let persisted: Snapshot = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(persisted.account_avatar(a).unwrap().1, &expected_png);
+            assert!(!String::from_utf8_lossy(&raw).contains("синтетический-портрет"));
+        });
+        // Current photo remains unchanged in the replacement review.
+        open(app);
+        choose(app);
+        answer(app, Some(vec![jpg.clone()]));
+        app.update_window(window,|_,w,cx|{
+            w.render_frame(cx);
+            let v=view.read(cx);
+            assert_eq!(v.data.account_avatar(a).unwrap().1,&expected_png);
+            assert!(matches!(&v.avatar_dialog.as_ref().unwrap().phase,Phase::Review(r,Some(_)) if r.photo()==Some(&expected_jpg)));
+            w.click("account-photo-save",cx);
+        }).unwrap();
+        app.run_until_parked();
+        let old_visual = app.update(|cx| view.read(cx).avatar_cache.visual(a).unwrap());
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).avatar_cache.visual(a), Some(old_visual));
+            assert_eq!(
+                view.read(cx).data.account_avatar(a).unwrap().1,
+                &expected_jpg
+            );
+        })
+        .unwrap();
+        open(app);
+        app.update_window(window,|_,w,cx|{
+            w.click("account-photo-reset",cx);w.render_frame(cx);
+            assert!(matches!(&view.read(cx).avatar_dialog.as_ref().unwrap().phase,Phase::Review(r,None) if r.photo().is_none()));
+            assert_eq!(view.read(cx).data.account_avatar(a).unwrap().1,&expected_jpg);
+            w.click("account-photo-cancel",cx);
+        }).unwrap();
+        app.run_until_parked();
+        open(app);
+        app.update_window(window, |_, w, cx| {
+            w.click("account-photo-reset", cx);
+            w.render_frame(cx);
+            w.click("account-photo-save", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).data.account_avatar(a).is_none());
+            assert!(view.read(cx).avatar_cache.visual(a).is_none());
+            let raw: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(raw.account_avatar(a).is_none());
+            assert_eq!(raw.accounts, accounts);
+            assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+            assert!(view.read(cx).dot_live.is_none() && view.read(cx).dot_watch.is_none());
+        })
+        .unwrap();
+    }
+    #[::core::prelude::v1::test]
+    fn native_photo_exact_bot_pixel_at_eager_virtual_and_group_rows() {
+        for (width, height, mode, retained) in [
+            (1440., 900., ThemeMode::Light, false),
+            (1024., 768., ThemeMode::Dark, true),
+        ] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_pixels(width, height, mode, retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn photo_pixels(
+        image: &::image::RgbaImage,
+        bounds: Bounds<Pixels>,
+        scale: f32,
+        green: bool,
+    ) -> usize {
+        let left = (f32::from(bounds.left()) * scale).round().max(0.) as u32;
+        let right = ((f32::from(bounds.right()) * scale).round() as u32).min(image.width());
+        let top = (f32::from(bounds.top()) * scale).round().max(0.) as u32;
+        let bottom = ((f32::from(bounds.bottom()) * scale).round() as u32).min(image.height());
+        (top..bottom)
+            .flat_map(|y| (left..right).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b, _] = image.get_pixel(x, y).0;
+                if green {
+                    g > 180 && r < 70 && b < 80
+                } else {
+                    r > 200 && g < 65 && b < 75
+                }
+            })
+            .count()
+    }
+    fn exercise_pixels(width: f32, height: f32, mode: ThemeMode, retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("synthetic.png");
+        fixture(&source, [240, 18, 31]);
+        let photo = AvatarPhoto::decode(&std::fs::read(&source).unwrap()).unwrap();
+        let red = photo.clone();
+        let replacement = dir.path().join("replacement.png");
+        fixture(&replacement, [20, 224, 39]);
+        let green = AvatarPhoto::decode(&std::fs::read(&replacement).unwrap()).unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        data.local_settings.appearance = if mode.is_dark() {
+            AppearancePreference::Dark
+        } else {
+            AppearancePreference::Light
+        };
+        let a = account(&mut data, "Same name", "one");
+        let b = account(&mut data, "Same name", "two");
+        if retained {
+            for n in 0..600 {
+                data.append(
+                    a,
+                    Message::new(
+                        Role::User,
+                        format!("Earlier row {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let direct = data
+            .append(
+                a,
+                Message::new(
+                    Role::Assistant,
+                    "Exact direct photo author".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        if retained {
+            for n in 0..50 {
+                data.append(
+                    a,
+                    Message::new(
+                        Role::User,
+                        format!("Later local row {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        store.save(&data).unwrap();
+        let review = AccountAvatarReview::prepare_set(
+            AccountAvatarScope::capture(&data, a).unwrap(),
+            &data,
+            photo,
+        )
+        .unwrap();
+        let nonce = review.id();
+        store
+            .confirm_account_avatar(&mut data, review, nonce, true)
+            .unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let direct_id = SharedString::from(format!("chat-run-avatar-{direct}"));
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(a),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.inspector = false;
+            })
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        let (a_bounds, b_bounds, header, row, scale) = app
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                if retained {
+                    view.update(cx, |v, cx| {
+                        let t = v.virtual_direct.as_ref().unwrap();
+                        let index = t.ids().iter().position(|id| *id == direct).unwrap();
+                        t.state().update(cx, |state, cx| {
+                            state.scroll_to_offset(
+                                ListOffset {
+                                    item_ix: index,
+                                    offset_in_item: px(8.),
+                                },
+                                cx,
+                            )
+                        });
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                }
+                for _ in 0..12 {
+                    if w.try_find(direct_id.clone()).is_some_and(|e| e.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "messages",
+                        ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                        cx,
+                    );
+                    w.render_frame(cx);
+                }
+                assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+                assert!(w.find(direct_id.clone()).visible());
+                (
+                    w.find(SharedString::from(format!("account-{a}"))).bounds(),
+                    w.find(SharedString::from(format!("account-{b}"))).bounds(),
+                    w.find("conversation-identity-pill").bounds(),
+                    w.find(direct_id.clone()).bounds(),
+                    w.scale_factor(),
+                )
+            })
+            .unwrap();
+        app.run_until_parked();
+        let frame = app.capture_screenshot(window).unwrap();
+        for bounds in [a_bounds, header, row] {
+            assert!(photo_pixels(&frame, bounds, scale, false) > 40);
+        }
+        assert_eq!(photo_pixels(&frame, b_bounds, scale, false), 0);
+        if retained {
+            let exact = app.update(|cx| view.read(cx).data.messages(a).to_vec());
+            let anchor = app.update(|cx| {
+                let t = view.read(cx).virtual_direct.as_ref().unwrap();
+                let offset = t.state().read(cx).logical_scroll_top();
+                (t.ids()[offset.item_ix], offset.offset_in_item)
+            });
+            assert_eq!(anchor.0, direct);
+            assert!(anchor.1 > px(0.));
+            for (next, expect_red, expect_green) in [
+                (Some(green), false, true),
+                (None, false, false),
+                (Some(red), true, false),
+            ] {
+                let (bounds, scale) = app
+                    .update_window(window, |_, w, cx| {
+                        view.update(cx, |v, cx| {
+                            let scope = AccountAvatarScope::capture(&v.data, a).unwrap();
+                            let review = if let Some(photo) = next {
+                                AccountAvatarReview::prepare_set(scope, &v.data, photo).unwrap()
+                            } else {
+                                AccountAvatarReview::prepare_reset(scope, &v.data).unwrap()
+                            };
+                            let nonce = review.id();
+                            v.store
+                                .confirm_account_avatar(&mut v.data, review, nonce, true)
+                                .unwrap();
+                            cx.notify();
+                        });
+                        w.render_frame(cx);
+                        let v = view.read(cx);
+                        let t = v.virtual_direct.as_ref().unwrap();
+                        let offset = t.state().read(cx).logical_scroll_top();
+                        assert_eq!((t.ids()[offset.item_ix], offset.offset_in_item), anchor);
+                        assert_eq!(v.data.messages(a), exact);
+                        (w.find(direct_id.clone()).bounds(), w.scale_factor())
+                    })
+                    .unwrap();
+                app.run_until_parked();
+                app.advance_clock(Duration::from_secs(1));
+                app.run_until_parked();
+                let frame = app.capture_screenshot(window).unwrap();
+                assert_eq!(photo_pixels(&frame, bounds, scale, false) > 40, expect_red);
+                assert_eq!(photo_pixels(&frame, bounds, scale, true) > 40, expect_green);
+            }
+        }
+
+        let (group, one, two) = app
+            .update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    let mut next = v.data.clone();
+                    let group = next
+                        .create_owned_room("Public photo group", vec![a, b], RoomMode::Manual)
+                        .unwrap();
+                    let room = next.rooms.iter_mut().find(|r| r.id == group).unwrap();
+                    if retained {
+                        for n in 0..600 {
+                            room.messages.push(
+                                Message::new(
+                                    Role::User,
+                                    format!("Earlier public row {n}"),
+                                    None,
+                                    Delivery::Accepted,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
+                    let first = Message::new(
+                        Role::Assistant,
+                        "Exact photo group author".into(),
+                        Some(a),
+                        Delivery::Accepted,
+                    )
+                    .unwrap();
+                    let second = Message::new(
+                        Role::Assistant,
+                        "Other same-name group author".into(),
+                        Some(b),
+                        Delivery::Accepted,
+                    )
+                    .unwrap();
+                    let one = first.id;
+                    let two = second.id;
+                    room.messages.extend([first, second]);
+                    v.store.save(&next).unwrap();
+                    v.data = next;
+                    v.reconcile_local_drafts();
+                    v.navigate_inner_with_mode(
+                        Selection::Room(group),
+                        false,
+                        NavigationMode::LocalHistory,
+                        w,
+                        cx,
+                    );
+                    (group, one, two)
+                })
+            })
+            .unwrap();
+        app.run_until_parked();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        let (one_bounds, two_bounds, scale) = app
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let one_id = SharedString::from(format!("group-run-avatar-{one}"));
+                let two_id = SharedString::from(format!("group-run-avatar-{two}"));
+                if retained {
+                    view.update(cx, |v, cx| {
+                        let t = v.virtual_group.as_ref().expect("retained group");
+                        t.state().scroll_to_end();
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                }
+                for _ in 0..12 {
+                    if w.try_find(one_id.clone()).is_some_and(|e| e.visible())
+                        && w.try_find(two_id.clone()).is_some_and(|e| e.visible())
+                    {
+                        break;
+                    }
+                    w.scroll(
+                        "messages",
+                        ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                        cx,
+                    );
+                    w.render_frame(cx);
+                }
+                assert!(w.find(one_id.clone()).visible() && w.find(two_id.clone()).visible());
+                assert!(view.read(cx).selection == Selection::Room(group));
+                (
+                    w.find(one_id).bounds(),
+                    w.find(two_id).bounds(),
+                    w.scale_factor(),
+                )
+            })
+            .unwrap();
+        app.run_until_parked();
+        let frame = app.capture_screenshot(window).unwrap();
+        assert!(photo_pixels(&frame, one_bounds, scale, false) > 40);
+        assert_eq!(photo_pixels(&frame, two_bounds, scale, false), 0);
+        app.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.data.account_avatar(a).is_some() && v.data.account_avatar(b).is_none());
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+            assert!(v.dot_live.is_none() && v.dot_watch.is_none() && v.group_watch.is_none());
+        });
+    }
+}
