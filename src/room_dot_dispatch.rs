@@ -3,11 +3,15 @@
 //! Group ownership is UI routing; per-member conversations remain canonical,
 //! while the group shows its user prompt and separately observed new replies.
 use crate::{
-    Account, Adapter, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome, Snapshot,
-    Store,
+    Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, Result, Role,
+    SendOutcome, Snapshot, Store,
+    active_route::{RouteUse, WorkerRoutePin},
     room::{PauseReason, Room, RoomTurn},
 };
-use std::{collections::BTreeSet, sync::atomic::AtomicBool};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 /// Single-use capability returned only after the Sending row is committed.
 pub struct DotRoomDispatch {
@@ -25,6 +29,115 @@ pub struct DotRoomCompletion {
     result: Result<SendOutcome>,
 }
 impl DotRoomCompletion {
+    /// Exact typed transport marker, not current authorization. A caller
+    /// must not fall through to ordinary completion if its proof is stale.
+    pub fn is_dot_challenge(&self) -> bool {
+        matches!(&self.result, Err(Error::DotChallenge))
+    }
+
+    /// Current ephemeral proof for installing an in-memory hold before the
+    /// durable write. The two leases must be the actual registered room and
+    /// member entries belonging to the same original worker pin.
+    pub fn current_dot_challenge_account(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        room_lease: Option<&Arc<AtomicBool>>,
+        member_lease: Option<&Arc<AtomicBool>>,
+    ) -> Option<Id> {
+        self.require_current_challenge(state, credentials, pin, room_lease, member_lease)
+            .ok()
+            .map(|()| self.dispatch.account.id)
+    }
+
+    fn require_current_challenge(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        room_lease: Option<&Arc<AtomicBool>>,
+        member_lease: Option<&Arc<AtomicBool>>,
+    ) -> Result<()> {
+        let d = &self.dispatch;
+        let aid = d.account.id;
+        let mid = d.message.id;
+        if !self.is_dot_challenge()
+            || d.room == aid
+            || pin.account() != &d.account
+            || pin.purpose() != RouteUse::Group(d.room)
+            || !pin.owns_lease(room_lease)
+            || !credentials.contains(aid)
+            || mid.is_nil()
+            || d.turn.id != mid
+            || d.turn.member != aid
+            || d.turn.depth != 0
+            || d.turn.invoked_by.is_some()
+            || d.turn.prompt != d.message.text
+            || d.message.role != Role::User
+            || d.message.delivery != Delivery::Sending
+            || d.message.member != Some(aid)
+            || d.message.remote_id.is_some()
+            || d.message.image.is_some()
+            || d.message.dot_image_approval.is_some()
+            || d.message.dot_file_upload.is_some()
+            || d.message.dot_reply_send.is_some()
+            || d.message.dot_observation.is_some()
+            || d.message.outbox_reviewed_at_ms.is_some()
+            || d.message.final_deliverable
+            || !d.message.dot_attachments.is_empty()
+            || !state.conversations.get(&aid).is_some_and(|conversation| {
+                conversation.account == aid
+                    && conversation
+                        .messages
+                        .iter()
+                        .filter(|row| row.id == mid)
+                        .eq(std::iter::once(&d.message))
+            })
+            || state
+                .conversations
+                .iter()
+                .filter(|(id, _)| **id != aid)
+                .flat_map(|(_, conversation)| &conversation.messages)
+                .chain(
+                    state
+                        .saved_sessions
+                        .values()
+                        .flat_map(|conversation| &conversation.messages),
+                )
+                .chain(state.rooms.iter().flat_map(|room| &room.messages))
+                .any(|row| row.id == mid)
+            || state
+                .schedules
+                .iter()
+                .any(|job| job.history.iter().any(|run| run.id == mid))
+            || state.dot_unsent.items().iter().any(|item| item.id() == mid)
+        {
+            return Err(Error::Conflict);
+        }
+        dot_target(&d.account)?;
+        pin.require_current_callback(state, credentials, member_lease)?;
+        let mut rooms = state.rooms.iter().filter(|room| room.id == d.room);
+        let room = rooms.next().ok_or(Error::Conflict)?;
+        if rooms.next().is_some()
+            || room.member_epoch(aid)? != d.epoch
+            || room.paused.is_some()
+            || room.active.as_ref() != Some(&d.turn)
+            || state.rooms.iter().any(|other| {
+                other.queue.iter().any(|turn| turn.id == mid)
+                    || (other.id != d.room
+                        && other.active.as_ref().is_some_and(|turn| turn.id == mid))
+                    || other
+                        .member_deliveries
+                        .values()
+                        .any(|delivery| delivery.turn == mid)
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     /// Coarse first-party diagnostic only. The UI must still prove the exact
     /// current worker, route, ownership, credential and lease before pausing.
     pub fn reported_challenge(&self, account: &Account, room: Id) -> bool {
@@ -201,6 +314,30 @@ impl Store {
         }))
     }
 
+    /// Settle an exact current challenge in one durable transaction, before
+    /// retiring the worker leases. No ACK or automatic queue advancement.
+    /// A stale/failed proof leaves the original pending and never falls back
+    /// to ordinary completion. Recovery remains conservative after restart.
+    pub fn finish_dot_room_challenge(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        room_lease: Option<&Arc<AtomicBool>>,
+        member_lease: Option<&Arc<AtomicBool>>,
+        completion: &DotRoomCompletion,
+    ) -> Result<usize> {
+        completion.require_current_challenge(state, credentials, pin, room_lease, member_lease)?;
+        let d = &completion.dispatch;
+        let mut next = state.clone();
+        next.transition(d.account.id, d.message.id, Delivery::Unknown)?;
+        room_at_mut(&mut next, d.room)?.fail(d.turn.id, true)?;
+        let paused = next.pause_enabled_dot_schedules(&d.account);
+        self.save_schedule_challenge_exact(state, &next)?;
+        *state = next;
+        Ok(paused)
+    }
+
     /// Commit only a correlated ACK (user delivery). Do not call Room::finish,
     /// parse mentions, make a reply, or automatically advance on success.
     /// The caller may later present *observed* assistant messages through its
@@ -210,6 +347,11 @@ impl Store {
         state: &mut Snapshot,
         completion: DotRoomCompletion,
     ) -> Result<DotRoomAck> {
+        // A true challenge needs the separate exact route/lease and CAS
+        // transaction. Never silently settle it through the ordinary path.
+        if completion.is_dot_challenge() {
+            return Err(Error::DotChallenge);
+        }
         let DotRoomCompletion {
             dispatch: d,
             result,

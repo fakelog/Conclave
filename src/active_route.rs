@@ -131,6 +131,9 @@ impl WorkerRoutePin {
     pub fn account(&self) -> &Account {
         &self.account
     }
+    pub(crate) fn purpose(&self) -> RouteUse {
+        self.purpose
+    }
     /// Unique cancellation/ownership witness for the UI's in-flight map.
     pub fn cancellation(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
