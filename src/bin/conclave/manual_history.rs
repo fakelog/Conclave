@@ -374,3 +374,322 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "desktop-smoke"))]
+mod challenge_tests {
+    use super::*;
+    use conclave::{
+        active_route::{RouteUse, WorkerRoutePin},
+        dot_history_older::OlderHistoryScope,
+        schedule::Schedule,
+    };
+    use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, size};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Operation {
+        Verified,
+        Older,
+        Primary,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Case {
+        Current,
+        Generic,
+        Replacement,
+        Rekey,
+        Cancelled,
+        Navigation,
+        Generation,
+        Pending,
+        Anchor,
+        StaleDisk,
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_explicit_history_and_primary_challenges_exact_current_only() {
+        std::thread::Builder::new()
+            .name("explicit-history-challenge".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for operation in [Operation::Verified, Operation::Older, Operation::Primary] {
+                    for case in [
+                        Case::Current,
+                        Case::Generic,
+                        Case::Replacement,
+                        Case::Rekey,
+                        Case::Cancelled,
+                        Case::Navigation,
+                        Case::Generation,
+                        Case::Pending,
+                        Case::Anchor,
+                        Case::StaleDisk,
+                    ] {
+                        if (operation == Operation::Verified
+                            && matches!(case, Case::Pending | Case::Anchor))
+                            || (operation == Operation::Primary && case == Case::Anchor)
+                        {
+                            continue;
+                        }
+                        exercise(operation, case);
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn exercise(operation: Operation, case: Case) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let witness = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        witness.set_nonblocking(true).unwrap();
+        let make_account = |suffix: &str| {
+            let mut a =
+                Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("fixture-profile-{suffix}"));
+            a.remote_room = Some(format!("fixture-room-{suffix}"));
+            a.proxy = Some(format!("http://{}", witness.local_addr().unwrap()));
+            a
+        };
+        let a = make_account("one");
+        let b = make_account("two");
+        let (aid, bid) = (a.id, b.id);
+        let mut data = Snapshot::default();
+        data.add_account(a.clone()).unwrap();
+        data.add_account(b.clone()).unwrap();
+        let row=conclave::dot::verified_message_for_desktop_fixture(&a,&serde_json::json!({"id":"fixture-history-one","room_id":"fixture-room-one","account_user_id":"fixture-dot-member","content":{"text":"Local history fixture"},"created_at":"2026-01-02T00:00:10Z"})).unwrap();
+        data.append(aid, row).unwrap();
+        let now = conclave::now_ms();
+        let sid = data
+            .add_schedule(Schedule::new(a, "future", "literal", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let other = data
+            .add_schedule(Schedule::new(b, "other", "literal", now, 120, Some(120)).unwrap())
+            .unwrap();
+        let schedules = data.schedules.clone();
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1024.), px(768.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.credentials
+                    .set(aid, "synthetic-explicit-history-token".into())
+                    .unwrap();
+                v.dot_pane = if operation == Operation::Primary {
+                    DotPane::Profiles
+                } else {
+                    DotPane::Chat
+                };
+                v.inspector = true;
+                v.stop_dot_watch();
+                v.set_group_watch(None);
+                v.reset_older_history();
+                let pin = WorkerRoutePin::capture(&v.data, &v.credentials, aid, RouteUse::Direct)
+                    .unwrap();
+                let lease = pin.cancellation();
+                let generation = v.credentials.generation(aid).unwrap();
+                let request = Id::new_v4();
+                if operation == Operation::Older {
+                    let (scope, _) =
+                        OlderHistoryScope::capture(&v.data, &v.credentials, aid).unwrap();
+                    v.older_history_progress = Some(scope.pending_progress(request));
+                } else if operation == Operation::Primary {
+                    v.dot_primary_pending =
+                        Some((pin.account().clone(), generation, lease.clone()));
+                }
+                let history_scope = HistoryChallengePin::capture(v);
+                let primary_scope = dot_challenge_hold::ManagementReadViewPin::capture(v);
+                v.busy.insert(aid, lease.clone());
+                let replacement = Arc::new(AtomicBool::new(false));
+                match case {
+                    Case::Replacement => {
+                        v.busy.insert(aid, replacement.clone());
+                    }
+                    Case::Rekey => {
+                        v.credentials.set(aid, "synthetic-rekeyed".into()).unwrap();
+                    }
+                    Case::Cancelled => lease.store(true, Ordering::Release),
+                    Case::Navigation => {
+                        v.profile_switch_route_generation = Id::new_v4();
+                    }
+                    Case::Generation => {
+                        if operation == Operation::Primary {
+                            v.dot_primary_pending.as_mut().unwrap().1 = Id::new_v4();
+                        } else {
+                            v.older_history_generation = Id::new_v4();
+                        }
+                    }
+                    Case::Pending => {
+                        if operation == Operation::Primary {
+                            v.dot_primary_pending.as_mut().unwrap().2 = replacement.clone();
+                        } else {
+                            let (scope, _) =
+                                OlderHistoryScope::capture(&v.data, &v.credentials, aid).unwrap();
+                            v.older_history_progress = Some(scope.pending_progress(Id::new_v4()));
+                        }
+                    }
+                    Case::Anchor => v.data.conversations.get_mut(&aid).unwrap().messages[0]
+                        .text
+                        .push('!'),
+                    Case::StaleDisk => {
+                        let mut newer = v.data.clone();
+                        newer
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.id == bid)
+                            .unwrap()
+                            .name = "newer fixture".into();
+                        v.store.save(&newer).unwrap();
+                    }
+                    _ => {}
+                }
+                let before = std::fs::read(&path).unwrap();
+                let history = v.data.messages(aid).to_vec();
+                let pending = v.older_history_progress.as_ref().map(|p| {
+                    (
+                        p.pending_id(),
+                        p.revision(),
+                        p.stop_reason(),
+                        p.can_continue(),
+                    )
+                });
+                v.status = "unchanged fixture".into();
+                // This is the same actual callback boundary used by the
+                // inspected workers; never construct an Adapter here.
+                let result: conclave::Result<usize> = Err(if case == Case::Generic {
+                    Error::Http(403)
+                } else {
+                    Error::DotChallenge
+                });
+                let handled = if operation == Operation::Primary {
+                    v.finish_primary_read_challenge(&pin, &primary_scope, generation, &result, cx)
+                } else {
+                    v.finish_explicit_history_challenge(
+                        &pin,
+                        &history_scope,
+                        (operation == Operation::Older).then_some(request),
+                        &result,
+                        cx,
+                    )
+                };
+                assert_eq!(handled, case != Case::Generic, "{operation:?} {case:?}");
+                assert_eq!(v.data.messages(aid), history);
+                assert!(v.data.messages(bid).is_empty());
+                assert_eq!(
+                    v.older_history_progress.as_ref().map(|p| (
+                        p.pending_id(),
+                        p.revision(),
+                        p.stop_reason(),
+                        p.can_continue()
+                    )),
+                    pending
+                );
+                assert!(
+                    v.last_dot_history_read.is_none()
+                        && v.dot_primary_observed.is_none()
+                        && v.dots.is_empty()
+                );
+                assert_eq!(
+                    v.data.schedules.iter().find(|s| s.id == other),
+                    schedules.iter().find(|s| s.id == other)
+                );
+                assert!(!v.dot_challenge_holds.blocks_automatic(bid));
+                let current = matches!(case, Case::Current | Case::StaleDisk);
+                assert_eq!(
+                    v.dot_challenge_holds.blocks_automatic(aid),
+                    current,
+                    "{operation:?} {case:?}"
+                );
+                if case == Case::Current {
+                    assert!(!v.dot_challenge_holds.schedule_pause_pending(aid));
+                    assert!(v.status.contains("No retry"));
+                    assert!(
+                        v.data
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .unwrap()
+                            .next_at_ms
+                            .is_none()
+                    );
+                    let persisted: Snapshot =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(persisted.schedules, v.data.schedules);
+                } else {
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                    assert_eq!(v.data.schedules, schedules);
+                    assert_eq!(
+                        v.dot_challenge_holds.schedule_pause_pending(aid),
+                        case == Case::StaleDisk
+                    );
+                    if case == Case::StaleDisk {
+                        assert!(v.status.contains("pause not saved"));
+                    } else {
+                        assert_eq!(v.status, "unchanged fixture");
+                    }
+                }
+                if case == Case::Replacement {
+                    assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &replacement));
+                } else if case == Case::Generic {
+                    assert!(pin.owns_lease(v.busy.get(&aid)));
+                } else {
+                    assert!(!v.busy.contains_key(&aid));
+                }
+                if operation == Operation::Primary
+                    && matches!(
+                        case,
+                        Case::Pending | Case::Generation | Case::Replacement | Case::Generic
+                    )
+                {
+                    assert!(v.dot_primary_pending.is_some());
+                }
+                v.busy.clear();
+                v.dot_primary_pending = None;
+            });
+        })
+        .unwrap();
+        assert!(
+            witness.accept().is_err(),
+            "no real provider or fixture transport request"
+        );
+    }
+}
