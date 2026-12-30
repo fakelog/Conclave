@@ -1939,3 +1939,305 @@ fn exercise_direct_settings_anchor() {
     })
     .unwrap();
 }
+
+/// Recorded message clocks are exact presentation, never inferred from the
+/// machine, role, deleted body, or surrounding messages.
+#[test]
+fn native_direct_recorded_clock_eager_virtual_and_exact_anchor() {
+    for retained in [false, true] {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_recorded_clock(retained))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_recorded_clock(retained: bool) {
+    use gpui_kit::base::test_support::texts;
+    const DAY: u64 = 86_400_000;
+    const MINUTE: u64 = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut account = Account::new(
+        "Recorded clock fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("clock-profile".into());
+    account.remote_room = Some("clock-room".into());
+    let aid = account.id;
+    data.add_account(account.clone()).unwrap();
+    if retained {
+        for n in 0..600 {
+            let mut row = Message::new(
+                Role::User,
+                format!("Earlier cached row {n}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            row.created_at_ms = DAY + n;
+            data.append(aid, row).unwrap();
+        }
+    }
+    let mut append = |role, body: &str, stamp, remote: Option<&str>| {
+        let mut row = Message::new(role, body.into(), None, Delivery::Accepted).unwrap();
+        row.created_at_ms = stamp;
+        row.remote_id = remote.map(str::to_owned);
+        data.append(aid, row).unwrap()
+    };
+    let user = append(
+        Role::User,
+        "Recorded local user message",
+        DAY + 9 * 60 * MINUTE + 41 * MINUTE + 59_999,
+        None,
+    );
+    let assistant = append(
+        Role::Assistant,
+        "Recorded assistant message",
+        2 * DAY - 1,
+        None,
+    );
+    let absent = append(Role::Assistant, "Missing remote timestamp", 0, None);
+    let invalid = append(Role::Assistant, "Invalid remote timestamp", u64::MAX, None);
+    let system = append(
+        Role::System,
+        "Local system notice",
+        DAY + 10 * 60 * MINUTE,
+        None,
+    );
+    let deleted = append(
+        Role::Assistant,
+        "Remote deleted clock fixture",
+        DAY + 12 * 60 * MINUTE + 34 * MINUTE,
+        Some("clock-deleted"),
+    );
+    let anchor = append(
+        Role::User,
+        "Clock reading anchor",
+        DAY + 12 * 60 * MINUTE + 35 * MINUTE,
+        None,
+    );
+    if retained {
+        for n in 0..20 {
+            append(
+                Role::User,
+                &format!("Following cached row {n}"),
+                DAY + 13 * 60 * MINUTE + n,
+                None,
+            );
+        }
+    }
+    let original = data.clone();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut app = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    app.update(gpui_kit::init);
+    let opening = app.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(
+                        px(if retained { 1024. } else { 1440. }),
+                        px(if retained { 768. } else { 900. }),
+                    ),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    app.run_until_parked();
+    let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    let assert_clock = |id: Id, clock: &str, w: &gpui_kit::Window| {
+        let node = button("direct-recorded-clock", id);
+        let painted = w.find(node.clone());
+        assert!(painted.visible() && painted.focused().is_none());
+        assert!(
+            texts(w).iter().any(|text| text.visible()
+                && text.text() == clock
+                && text.path().contains(&node.clone().into())),
+            "{id}: {clock}"
+        );
+    };
+    app.update_window(window, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_inner_with_mode(
+                Selection::Account(aid),
+                false,
+                super::NavigationMode::LocalHistory,
+                w,
+                cx,
+            );
+            v.dot_pane = super::DotPane::Chat;
+            v.inspector = false;
+            cx.notify();
+        });
+        w.set_view_retention(false);
+        w.render_frame(cx);
+        reveal_old_row(&view, aid, "Recorded local user message", w, cx);
+        assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+        assert_clock(user, "09:41 UTC", w);
+        reveal_old_row(&view, aid, "Recorded assistant message", w, cx);
+        assert_clock(assistant, "23:59 UTC", w);
+        for (id, query) in [
+            (absent, "Missing remote timestamp"),
+            (invalid, "Invalid remote timestamp"),
+            (system, "Local system notice"),
+        ] {
+            reveal_old_row(&view, aid, query, w, cx);
+            assert!(w.find(button("chat-message", id)).visible());
+            assert!(w.try_find(button("direct-recorded-clock", id)).is_none());
+        }
+        reveal_old_row(&view, aid, "Remote deleted clock fixture", w, cx);
+        assert_clock(deleted, "12:34 UTC", w);
+        assert!(
+            super::direct_message_hits(view.read(cx).data.messages(aid), "09:41 UTC").is_empty()
+        );
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update_window(window, |_, w, cx| {
+        if retained {
+            view.update(cx, |v, cx| {
+                let t = v.virtual_direct.as_ref().unwrap();
+                let index = t.ids().iter().position(|id| *id == anchor).unwrap();
+                t.state().update(cx, |state, cx| {
+                    state.scroll_to_offset(
+                        gpui_kit::ListOffset {
+                            item_ix: index,
+                            offset_in_item: px(8.),
+                        },
+                        cx,
+                    )
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+        }
+        let before = if retained {
+            let t = view.read(cx).virtual_direct.as_ref().unwrap();
+            let offset = t.state().read(cx).logical_scroll_top();
+            Some((
+                t.ids()[offset.item_ix],
+                offset.offset_in_item,
+                t.layout_revision(),
+            ))
+        } else {
+            None
+        };
+        if let Some((id, _, _)) = before {
+            assert_eq!(id, anchor);
+        }
+        // Same UUID, new exact recorded time (minute boundary). Row equality
+        // must remeasure the changed footer without losing another row anchor.
+        view.update(cx, |v, cx| {
+            let row = v
+                .data
+                .conversations
+                .get_mut(&aid)
+                .unwrap()
+                .messages
+                .iter_mut()
+                .find(|m| m.id == user)
+                .unwrap();
+            row.created_at_ms = DAY + 9 * 60 * MINUTE + 42 * MINUTE;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        if let Some((anchor, offset, revision)) = before {
+            let t = view.read(cx).virtual_direct.as_ref().unwrap();
+            let now = t.state().read(cx).logical_scroll_top();
+            assert_eq!((t.ids()[now.item_ix], now.offset_in_item), (anchor, offset));
+            assert_ne!(t.layout_revision(), revision);
+        }
+        reveal_old_row(&view, aid, "Recorded local user message", w, cx);
+        assert_clock(user, "09:42 UTC", w);
+        // Remote deletion retains only recorded timing metadata in the
+        // redacted Direct row, not the removed literal body.
+        view.update(cx, |v, cx| {
+            v.data
+                .merge_dot_page(
+                    aid,
+                    conclave::dot::tombstone_page_for_desktop_fixture(&account, "clock-deleted")
+                        .unwrap(),
+                )
+                .unwrap();
+            cx.notify();
+        });
+        reveal_old_row(&view, aid, conclave::export::REMOTE_DELETED_NOTICE, w, cx);
+        assert_clock(deleted, "12:34 UTC", w);
+        assert!(
+            !texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text().contains("Remote deleted clock fixture"))
+        );
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update_window(window, |_, w, cx| {
+        // Original group component has no per-row clock. The retained private
+        // row remains local and visible, but this Direct-only affordance is absent.
+        view.update(cx, |v, cx| {
+            v.data = original.clone();
+            v.data
+                .conversations
+                .get_mut(&aid)
+                .unwrap()
+                .messages
+                .retain(|m| m.id == user || m.id == assistant);
+            let group = v
+                .data
+                .create_owned_room("Group fixture", vec![aid], conclave::RoomMode::Manual)
+                .unwrap();
+            v.navigate_inner_with_mode(
+                Selection::Room(group),
+                false,
+                super::NavigationMode::LocalHistory,
+                w,
+                cx,
+            );
+            v.room_history_limits.insert(aid, 20);
+            v.set_group_watch(None);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(button("group-retained-row", user)).visible());
+        assert!(w.try_find(button("direct-recorded-clock", user)).is_none());
+        assert!(
+            w.try_find(button("direct-recorded-clock", assistant))
+                .is_none()
+        );
+        let v = view.read(cx);
+        assert!(
+            v.credentials.is_empty()
+                && v.busy.is_empty()
+                && v.dot_watch.is_none()
+                && v.dot_live.is_none()
+                && v.group_watch.is_none()
+        );
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), baseline);
+}
