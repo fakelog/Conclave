@@ -957,6 +957,278 @@ mod native_tests {
         panic!("Cannot reveal selected export action {id}");
     }
 
+    #[::core::prelude::v1::test]
+    fn native_selected_export_explicit_single_picker_at_both_sizes() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let dispatcher = gpui_kit::TestDispatcher::new(0);
+                    let mut cx = gpui_kit::TestAppContext::build(
+                        dispatcher,
+                        Some("selected-export-explicit-single"),
+                    );
+                    exercise_single_picker(&mut cx, width, height);
+                    cx.run_until_parked();
+                    cx.quit();
+                    cx.run_until_parked();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_single_picker(cx: &mut gpui_kit::TestAppContext, width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace.json");
+        let store = Store::new(workspace.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Single picker fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("single-picker-profile".into());
+        account.remote_room = Some("single-picker-room".into());
+        let account_id = account.id;
+        data.add_account(account).unwrap();
+        let human = "Exact older human text Ω";
+        let anchor = "Exact selected anchor";
+        let unrelated = "NEVER_INCLUDE_NEIGHBOR_PRIVATE_PROMPT";
+        let mut ids = Vec::new();
+        for (role, text) in [
+            (Role::User, human),
+            (Role::User, unrelated),
+            (Role::Assistant, anchor),
+        ] {
+            let row = Message::new(role, text.into(), None, Delivery::Accepted).unwrap();
+            ids.push(row.id);
+            data.append(account_id, row).unwrap();
+        }
+        // Metadata-only user row is valid only with its typed local
+        // approved file journal. Do not manufacture a blank legacy row.
+        let account = data.account(account_id).unwrap();
+        let journal = conclave::DotFileJournal::new(
+            account,
+            "",
+            &[conclave::dot_upload::FileReceipt {
+                name: "exact-single-file.txt".into(),
+                mime_type: "text/plain".into(),
+                bytes: 1,
+                sha256: "a".repeat(64),
+                sanitized_image: None,
+            }],
+        )
+        .unwrap();
+        let mut file = Message::new_dot_file(account, String::new(), journal).unwrap();
+        file.delivery = Delivery::Accepted;
+        file.remote_id = Some("single-file-row".into());
+        ids.push(file.id);
+        data.append(account_id, file).unwrap();
+        store.save(&data).unwrap();
+        let baseline = fs::read(&workspace).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let share = SharedString::from(format!("direct-share-message-{}", ids[2]));
+        let open = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click(share.clone(), app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let choose = |cx: &mut gpui_kit::TestAppContext, control: &'static str, index: usize| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                reveal_destination_control(w, app, control);
+                w.click(control, app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click(
+                    SharedString::from(format!("list-item-{}", IndexPath::new(index))),
+                    app,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click(SharedString::from(format!("account-{account_id}")), app);
+        })
+        .unwrap();
+        open(cx);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(w.find("selected-export-message").visible());
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.single_choice, Some(ids[2]));
+            assert_eq!(
+                d.chosen(),
+                Some(ExportSelection::Messages { ids: vec![ids[2]] })
+            );
+            w.click("selected-export-range", app);
+        })
+        .unwrap();
+        choose(cx, "selected-export-first", 1);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app)
+                    .selected_export_dialog
+                    .as_ref()
+                    .unwrap()
+                    .boundaries
+                    .0,
+                Some(ids[1])
+            );
+            w.click("selected-export-single", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (old_handle, old_generation) = cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.single_choice, Some(ids[2]));
+            (d.handle, d.generation)
+        });
+        choose(cx, "selected-export-message", 0);
+        let (old_gen, old_approval, body) = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                view.update(app, |v, cx| {
+                    v.review_selected_source(old_handle, old_generation, w, cx);
+                    assert!(v.selected_export_dialog.as_ref().unwrap().source.is_none());
+                });
+                reveal_destination_control(w, app, "selected-export-markdown");
+                w.click("selected-export-markdown", app);
+                w.render_frame(app);
+                w.click("selected-export-review-source", app);
+                w.render_frame(app);
+                let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+                let source = d.source.as_ref().unwrap();
+                assert_eq!(source.summary().message_ids(), &[ids[0]]);
+                assert!(source.body().contains(human));
+                assert!(!source.body().contains(anchor) && !source.body().contains(unrelated));
+                let body = source.body().to_owned();
+                let approval = source.summary().approval_sha256().to_owned();
+                let generation = d.generation;
+                reveal_destination_control(w, app, "selected-export-copy-markdown");
+                w.click("selected-export-copy-markdown", app);
+                assert_eq!(
+                    app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some(body.as_str())
+                );
+                (generation, approval, body)
+            })
+            .unwrap();
+        choose(cx, "selected-export-message", 3);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            app.write_to_clipboard(ClipboardItem::new_string("clipboard sentinel".into()));
+            view.update(app, |v, cx| {
+                assert!(!v.copy_selected_markdown(old_handle, old_gen, &old_approval, cx));
+                assert!(v.selected_export_dialog.as_ref().unwrap().source.is_none());
+            });
+            assert_eq!(
+                app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("clipboard sentinel")
+            );
+            // Existing Markdown is literal text only; JSON includes approved
+            // file metadata, so review the file-only row in that format.
+            reveal_destination_control(w, app, "selected-export-json");
+            w.click("selected-export-json", app);
+            w.render_frame(app);
+            w.click("selected-export-review-source", app);
+            w.render_frame(app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            let source = d.source.as_ref().unwrap();
+            assert_eq!(source.summary().message_ids(), &[ids[3]]);
+            assert!(source.body().contains("exact-single-file.txt"));
+            assert!(
+                !source.body().contains(human)
+                    && !source.body().contains(unrelated)
+                    && source.body() != body
+            );
+            view.update(app, |v, cx| v.close_selected_export(w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // Change an unselected candidate after the menu captured its label;
+        // the old label must not approve the new private content.
+        open(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.data.conversations.get_mut(&account_id).unwrap().messages[0]
+                    .text
+                    .push_str(" CHANGED AFTER PAINT");
+                cx.notify();
+            });
+            w.render_frame(app);
+        })
+        .unwrap();
+        choose(cx, "selected-export-message", 0);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(view.read(app).selected_export_dialog.is_none());
+            assert!(!w.has_active_dialog(app));
+            view.update(app, |v, cx| {
+                v.toggle_direct_search(account_id, w, cx);
+                v.direct_search_query
+                    .update(cx, |i, cx| i.set_value(anchor, w, cx));
+                v.direct_search_changed(cx);
+            });
+            w.render_frame(app);
+            w.click("direct-search-filter", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        open(cx);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(!d.range_allowed());
+            assert_eq!(
+                d.chosen(),
+                Some(ExportSelection::Messages { ids: vec![ids[2]] })
+            );
+            assert!(w.try_find("selected-export-message").is_none());
+            view.update(app, |v, cx| v.close_selected_export(w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fs::read(&workspace).unwrap(), baseline);
+    }
+
     fn exercise_system_destination(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace.json");
