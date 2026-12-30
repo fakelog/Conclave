@@ -134,3 +134,7 @@ impl View {
         cx.notify();
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "group_dispatch_challenge_tests.rs"]
+mod tests;
