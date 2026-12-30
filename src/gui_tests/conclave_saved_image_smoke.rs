@@ -8,7 +8,7 @@ use conclave::{
 };
 use gpui_kit::{
     AppContext as _, Bounds, Entity, ScrollDelta, SharedString, WindowBounds, WindowOptions,
-    component::{Theme, ThemeMode},
+    component::{Theme, ThemeMode, WindowExt as _},
     point, px, size,
     test::TestWindowExt,
 };
@@ -50,6 +50,19 @@ fn bmp_fixture() -> Vec<u8> {
         }
     }
     bytes
+}
+fn assert_picture(cx: &gpui_kit::App, expected: &[u8]) {
+    let item = cx.read_from_clipboard().expect("mock clipboard PNG");
+    let [gpui_kit::ClipboardEntry::Image(image)] = item.entries.as_slice() else {
+        panic!("exactly one image clipboard entry");
+    };
+    assert_eq!(image.format(), gpui_kit::ImageFormat::Png);
+    assert_eq!(image.bytes(), expected);
+    assert_eq!(
+        image::guess_format(image.bytes()).unwrap(),
+        image::ImageFormat::Png
+    );
+    assert!(item.text().is_none());
 }
 fn saved(path: &std::path::Path, mime: &str, bytes: &[u8]) -> SavedPreview {
     let output = PinnedOutput::prepare(path).unwrap();
@@ -280,6 +293,77 @@ fn exercise(width: u32, height: u32) {
     .unwrap();
     screenshot(&mut cx, handle, "fit", width, height, true);
     cx.update_window(handle, |_, w, cx| {
+        assert!(!w.is_window_active());
+        let stale = view.read(cx).saved_picture_test_action().unwrap();
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "inactive sentinel".into(),
+        ));
+        view.update(cx, |v, cx| {
+            assert!(!v.copy_saved_picture_for_test(&stale, w, cx))
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("inactive sentinel")
+        );
+        w.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let old_picture = cx
+        .update_window(handle, |_, w, cx| {
+            assert!(w.is_window_active());
+            w.render_frame(cx);
+            let old = view.read(cx).saved_picture_test_action().unwrap();
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                "picture sentinel".into(),
+            ));
+            w.click("dot-saved-image-copy-picture", cx);
+            w.render_frame(cx);
+            assert_picture(cx, expected_png.png());
+            assert_eq!(
+                w.find("dot-saved-image-copy-picture").label(),
+                Some("Copy requested")
+            );
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic picture cover"));
+            w.render_frame(cx);
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                "covered sentinel".into(),
+            ));
+            view.update(cx, |v, cx| {
+                assert!(!v.copy_saved_picture_for_test(&old, w, cx))
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("covered sentinel")
+            );
+            w.close_dialog_by_id(cover, cx);
+            old
+        })
+        .unwrap();
+    finish_motion(&mut cx, handle);
+    cx.update_window(handle, |_, w, cx| {
+        // Even equal bytes in a replaced Arc cannot authorize an old painted action.
+        let original = view.update(cx, |v, cx| {
+            let a = v.replace_saved_picture_arc_for_test().unwrap();
+            cx.notify();
+            a
+        });
+        assert_eq!(original.bytes(), expected_png.png());
+        view.update(cx, |v, cx| {
+            assert!(!v.copy_saved_picture_for_test(&old_picture, w, cx))
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("covered sentinel")
+        );
+        w.render_frame(cx);
+        w.click("dot-saved-image-copy-picture", cx);
+        assert_picture(cx, expected_png.png());
+        drop(original);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, w, cx| {
         // Actual keyboard events only while the image modal owns focus.
         w.click("dot-saved-image-fit", cx);
         w.press("=", cx);
@@ -406,6 +490,18 @@ fn exercise(width: u32, height: u32) {
                 .unwrap(),
             expected_bmp
         );
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "new source sentinel".into(),
+        ));
+        view.update(cx, |v, cx| {
+            assert!(!v.copy_saved_picture_for_test(&old_picture, w, cx))
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("new source sentinel")
+        );
+        w.click("dot-saved-image-copy-picture", cx);
+        assert_picture(cx, &expected_bmp);
         w.click("dot-saved-image-actual", cx);
         assert_eq!(
             w.find("dot-saved-image-pixels").bounds().size,
@@ -440,6 +536,9 @@ fn exercise(width: u32, height: u32) {
             expected_jpeg.png()
         );
         assert_eq!(w.find("dot-saved-image-fit").selected(), Some(true));
+        let current = view.read(cx).saved_picture_test_action().unwrap();
+        w.click("dot-saved-image-copy-picture", cx);
+        assert_picture(cx, expected_jpeg.png());
         // Account switch invalidates the view independently of file content.
         view.update(cx, |v, cx| v.navigate(Selection::Account(bid), w, cx));
         w.render_frame(cx);
@@ -447,6 +546,14 @@ fn exercise(width: u32, height: u32) {
         assert!(view.read(cx).dot_saved_preview.is_none());
         assert!(w.try_find("dot-saved-image-fit-frame").is_none());
         assert!(view.read(cx).selection == Selection::Account(bid));
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("route sentinel".into()));
+        view.update(cx, |v, cx| {
+            assert!(!v.copy_saved_picture_for_test(&current, w, cx))
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("route sentinel")
+        );
         assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
     })

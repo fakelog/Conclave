@@ -674,6 +674,31 @@ impl View {
         cx.notify();
         true
     }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn saved_picture_test_action(&self) -> Option<SavedPictureAction> {
+        self.saved_picture_action(self.saved_document.as_ref()?)
+            .map(|(pin, _)| pin)
+    }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn copy_saved_picture_for_test(
+        &mut self,
+        pin: &SavedPictureAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.copy_saved_picture(pin, w, cx)
+    }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn replace_saved_picture_arc_for_test(&mut self) -> Option<Arc<Image>> {
+        let SavedView::Image(view) = &mut self.saved_document.as_mut()?.view else {
+            return None;
+        };
+        let replacement = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            view.image.bytes().to_vec(),
+        ));
+        Some(std::mem::replace(&mut view.image, replacement))
+    }
     /// Explicit action on the exact currently painted document. Never read
     /// the clipboard or saved path; copy the immutable allowlisted source.
     fn copy_saved_source(

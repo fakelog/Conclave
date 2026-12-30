@@ -788,6 +788,126 @@ mod tests {
                 .unwrap();
         }
     }
+    fn picture_action(v: &View) -> HistoryPictureAction {
+        let d = v.group_preview_dialog.as_ref().unwrap();
+        let Phase::Ready {
+            snapshot: SavedPreview::Image(snapshot),
+            image: Some(image),
+            ..
+        } = &d.phase
+        else {
+            panic!("ready image")
+        };
+        HistoryPictureAction {
+            handle: d.handle,
+            id: d.id,
+            owner: d.picture_owner.as_ref().unwrap().nonce(),
+            picture: PictureClipboardPin::new(snapshot, image),
+        }
+    }
+    fn assert_picture(app: &App, expected: &[u8]) {
+        let item = app.read_from_clipboard().expect("mock PNG");
+        let [ClipboardEntry::Image(i)] = item.entries.as_slice() else {
+            panic!("one PNG entry")
+        };
+        assert_eq!(i.format(), ImageFormat::Png);
+        assert_eq!(i.bytes(), expected);
+        assert_eq!(
+            image::load_from_memory(i.bytes())
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(0, 0)
+                .0,
+            [20, 60, 100, 128]
+        );
+        assert!(item.text().is_none());
+    }
+    fn exercise_picture_copy(
+        cx: &mut gpui_kit::TestAppContext,
+        window: AnyWindowHandle,
+        view: &Entity<View>,
+        id: &'static str,
+    ) -> HistoryPictureAction {
+        let (action, expected) = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                let v = view.read(app);
+                let action = picture_action(v);
+                let Phase::Ready {
+                    snapshot: SavedPreview::Image(snapshot),
+                    ..
+                } = &v.group_preview_dialog.as_ref().unwrap().phase
+                else {
+                    panic!("ready image")
+                };
+                let expected = snapshot.png().to_vec();
+                assert!(!w.is_window_active());
+                app.write_to_clipboard(ClipboardItem::new_string("inactive sentinel".into()));
+                view.update(app, |v, cx| {
+                    assert!(!v.copy_history_picture(&action, w, cx))
+                });
+                assert_eq!(
+                    app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("inactive sentinel")
+                );
+                w.activate_window();
+                (action, expected)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(w.is_window_active());
+            assert!(w.find(id).visible());
+            w.click(id, app);
+            w.render_frame(app);
+            assert_picture(app, &expected);
+            let cover = w.open_dialog(app, |d, _, _| d.title("Synthetic Copy picture cover"));
+            w.render_frame(app);
+            app.write_to_clipboard(ClipboardItem::new_string("covered sentinel".into()));
+            view.update(app, |v, cx| {
+                assert!(!v.copy_history_picture(&action, w, cx))
+            });
+            assert_eq!(
+                app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("covered sentinel")
+            );
+            w.close_dialog_by_id(cover, app);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let previous = view.update(app, |v, cx| {
+                let Phase::Ready {
+                    image: Some(image), ..
+                } = &mut v.group_preview_dialog.as_mut().unwrap().phase
+                else {
+                    panic!("ready image")
+                };
+                let replacement =
+                    Arc::new(Image::from_bytes(ImageFormat::Png, image.bytes().to_vec()));
+                let previous = std::mem::replace(image, replacement);
+                cx.notify();
+                previous
+            });
+            assert_eq!(previous.bytes(), expected);
+            view.update(app, |v, cx| {
+                assert!(!v.copy_history_picture(&action, w, cx))
+            });
+            assert_eq!(
+                app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("covered sentinel")
+            );
+            w.render_frame(app);
+            w.click(id, app);
+            assert_picture(app, &expected);
+            drop(previous);
+            picture_action(view.read(app))
+        })
+        .unwrap()
+    }
     fn exercise_direct_part(cx: &mut gpui_kit::TestAppContext, long: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
@@ -850,7 +970,11 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1440.), px(900.)),
+                        size: if long {
+                            size(px(1024.), px(768.))
+                        } else {
+                            size(px(1440.), px(900.))
+                        },
                     })),
                     focus: false,
                     show: false,
@@ -988,7 +1112,7 @@ mod tests {
         use image::ImageEncoder as _;
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&[20, 60, 100, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .write_image(&[20, 60, 100, 128], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
         cx.update(|app| {
             view.update(app, |v, cx| {
@@ -1004,9 +1128,53 @@ mod tests {
             assert!(w.find("direct-part-preview-image").visible());
             assert!(matches!(&view.read(app).group_preview_dialog.as_ref().unwrap().phase,Phase::Ready{snapshot:SavedPreview::Image(i),..} if i.path().is_none()&&i.dimensions()==(1,1)));
         }).unwrap();
+        let picture = exercise_picture_copy(cx, window, &view, "direct-part-preview-copy-picture");
+        cx.update_window(window, |_, w, app| {
+            app.write_to_clipboard(ClipboardItem::new_string("source sentinel".into()));
+            view.update(app, |v, cx| {
+                let row = v
+                    .data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == local)
+                    .unwrap();
+                let old = row.dot_attachments[1]
+                    .name
+                    .replace("changed synthetic name".into());
+                assert!(!v.copy_history_picture(&picture, w, cx));
+                v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == local)
+                    .unwrap()
+                    .dot_attachments[1]
+                    .name = old;
+            });
+            assert_eq!(
+                app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("source sentinel")
+            );
+        })
+        .unwrap();
         close(cx);
         // Cancel after a claim; the busy lease survives until exact completion.
         open(cx, &image_button);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.copy_history_picture(&picture, w, cx))
+            });
+            assert_eq!(
+                app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("source sentinel")
+            );
+        })
+        .unwrap();
         confirm(cx);
         close(cx);
         cx.update(|app| {
@@ -1115,7 +1283,11 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1440.), px(900.)),
+                        size: if long {
+                            size(px(1024.), px(768.))
+                        } else {
+                            size(px(1440.), px(900.))
+                        },
                     })),
                     focus: false,
                     show: false,
@@ -1334,7 +1506,7 @@ mod tests {
         use image::ImageEncoder as _;
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&[20, 60, 100, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .write_image(&[20, 60, 100, 128], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
         cx.update(|app| {
             view.update(app, |v, cx| {
@@ -1352,6 +1524,33 @@ mod tests {
             w.click("group-public-preview-zoom",app);
             assert!(matches!(&view.read(app).group_preview_dialog.as_ref().unwrap().phase,Phase::Ready{actual:true,..}));
         }).unwrap();
+        let picture = exercise_picture_copy(cx, window, &view, "group-public-preview-copy-picture");
+        cx.update_window(window, |_, w, app| {
+            app.write_to_clipboard(ClipboardItem::new_string("source sentinel".into()));
+            view.update(app, |v, cx| {
+                let row = v.data.rooms[0]
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == public)
+                    .unwrap();
+                let old = row.dot_attachments[1]
+                    .name
+                    .replace("changed synthetic name".into());
+                assert!(!v.copy_history_picture(&picture, w, cx));
+                v.data.rooms[0]
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == public)
+                    .unwrap()
+                    .dot_attachments[1]
+                    .name = old;
+            });
+            assert_eq!(
+                app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("source sentinel")
+            );
+        })
+        .unwrap();
         close(cx);
         // Pending worker cancelled explicitly: leases stay until exact result.
         cx.update(|app| {
@@ -1361,6 +1560,16 @@ mod tests {
             })
         });
         open(cx, &text_button);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.copy_history_picture(&picture, w, cx))
+            });
+            assert_eq!(
+                app.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("source sentinel")
+            );
+        })
+        .unwrap();
         confirm(cx);
         close(cx);
         cx.update(|app| {
