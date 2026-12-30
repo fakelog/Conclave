@@ -18635,6 +18635,19 @@ fn main() {
     if let Some(code) = conclave::pdf_worker::internal_worker_entry() {
         std::process::exit(i32::from(code));
     }
+    use conclave::build_identity::{BuildIdentity, StandaloneFlag, standalone_flag};
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match standalone_flag(&args, false) {
+        Some(StandaloneFlag::Version) => {
+            println!("{}", BuildIdentity::compiled().line("conclave"));
+            return;
+        }
+        Some(StandaloneFlag::Invalid | StandaloneFlag::Help) => {
+            eprintln!("Use --version as a standalone flag.");
+            std::process::exit(2);
+        }
+        None => {}
+    }
     let opened = (|| -> conclave::Result<(Store, Snapshot)> {
         let store = Store::configured_path()?.lock()?;
         let data = store.load()?;

@@ -16,6 +16,7 @@ pub mod attachment;
 pub mod audio_pcm;
 #[cfg(target_os = "linux")]
 pub mod audio_supervisor;
+pub mod build_identity;
 pub mod credential_fence;
 pub mod cue;
 pub mod direct_chronology;
