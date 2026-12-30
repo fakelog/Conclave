@@ -74,6 +74,8 @@ pub mod hermes;
 pub mod local_drafts;
 pub mod local_sections;
 pub mod local_settings;
+#[cfg(feature = "markdown-source")]
+pub mod markdown_source;
 pub mod mcp;
 pub mod mcp_import;
 pub mod mcp_remove;

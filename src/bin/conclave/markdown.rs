@@ -11,15 +11,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use markdown::{ParseOptions, mdast::Node};
+use markdown::mdast::Node;
 use std::ops::Range;
 
-const MAX_BYTES: usize = 32 * 1024;
-const MAX_LINES: usize = 512;
-const MAX_MARKERS: usize = 512;
-const MAX_NODES: usize = 512;
-const MAX_DEPTH: usize = 12;
-const MAX_COLUMNS: usize = 12;
+use conclave::markdown_source::parse;
+#[cfg(test)]
+use conclave::markdown_source::{MAX_BYTES, MAX_COLUMNS, MAX_DEPTH, MAX_LINES, MAX_MARKERS};
+
 const MAX_RICH_MESSAGES: usize = 64;
 const MAX_RICH_BYTES_PER_FRAME: usize = 256 * 1024;
 
@@ -52,45 +50,6 @@ pub(super) fn rich_start(messages: &[conclave::Message]) -> usize {
         }
     }
     0
-}
-
-fn parse(source: &str) -> Option<Node> {
-    // Bound lexical input before parser invocation, including delimiter runs
-    // and potential nested list/quote/inline constructs. The renderer does
-    // an independent iterative shape check before recursive lowering.
-    if source.len() > MAX_BYTES
-        || source.lines().take(MAX_LINES + 1).count() > MAX_LINES
-        || source
-            .bytes()
-            .filter(|b| b"*_`~#>[](|!+-.".contains(b))
-            .take(MAX_MARKERS + 1)
-            .count()
-            > MAX_MARKERS
-    {
-        return None;
-    }
-    let tree = markdown::to_mdast(source, &ParseOptions::gfm()).ok()?;
-    let mut stack = vec![(&tree, 0)];
-    let mut nodes = 0;
-    while let Some((node, depth)) = stack.pop() {
-        nodes += 1;
-        if nodes > MAX_NODES || depth > MAX_DEPTH {
-            return None;
-        }
-        if let Node::Table(table) = node
-            && (table.align.len() > MAX_COLUMNS
-                || table
-                    .children
-                    .iter()
-                    .any(|r| r.children().is_some_and(|c| c.len() > MAX_COLUMNS)))
-        {
-            return None;
-        }
-        if let Some(children) = node.children() {
-            stack.extend(children.iter().map(|child| (child, depth + 1)));
-        }
-    }
-    Some(tree)
 }
 
 #[derive(Clone, Copy)]

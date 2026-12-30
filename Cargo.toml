@@ -13,7 +13,8 @@ optional-audio = "pipewire-helper-v1"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:async-channel", "dep:markdown", "pdf-preview"]
+desktop = ["dep:gpui-kit", "dep:async-channel", "markdown-source", "pdf-preview"]
+markdown-source = ["dep:markdown"]
 pdf-preview = ["dep:hayro", "dep:conclave-pdf-sandbox"]
 desktop-smoke = ["desktop", "gpui-kit/test-support"]
 
