@@ -224,6 +224,29 @@ fn labels_for_current_room(
     room: &str,
     deleted: impl Fn(&str) -> bool,
 ) -> BTreeMap<Id, ReplyDisplay> {
+    let mut labels = BTreeMap::new();
+    visit_room_graph(messages, room, deleted, |index, resolved| {
+        let label = match resolved {
+            Some((other, kind)) => ReplyDisplay::Resolved {
+                kind,
+                snippet: snippet(&messages[other].text),
+            },
+            None => ReplyDisplay::Unresolved,
+        };
+        labels.insert(messages[index].id, label);
+    });
+    labels
+}
+
+/// One graph walker for display labels and the stricter export selection
+/// candidate. Report unresolved first, then only graph-proven edges. No
+/// text, persistence or provider action is required by the walker.
+fn visit_room_graph(
+    messages: &[crate::Message],
+    room: &str,
+    deleted: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(usize, Option<(usize, ReplyKind)>),
+) {
     let mut local = BTreeMap::<ReplyKey, Option<usize>>::new();
     let mut keys = vec![None; messages.len()];
     for (index, message) in messages.iter().enumerate() {
@@ -241,7 +264,6 @@ fn labels_for_current_room(
             .and_modify(|entry| *entry = None)
             .or_insert(Some(index));
     }
-    let mut labels = BTreeMap::new();
     let mut target = vec![None; messages.len()];
     let mut remaining = vec![0usize; messages.len()];
     let mut dependents = vec![Vec::<usize>::new(); messages.len()];
@@ -259,7 +281,7 @@ fn labels_for_current_room(
         if matches!(observed, ReplyObservation::Cleared) {
             continue;
         }
-        labels.insert(message.id, ReplyDisplay::Unresolved);
+        visit(index, None);
         let ReplyObservation::Reference {
             source,
             target: reference,
@@ -301,14 +323,8 @@ fn labels_for_current_room(
         .filter_map(|(ix, n)| (*n == 0).then_some(ix))
         .collect::<VecDeque<_>>();
     while let Some(index) = ready.pop_front() {
-        if let Some((other, kind)) = target[index] {
-            labels.insert(
-                messages[index].id,
-                ReplyDisplay::Resolved {
-                    kind,
-                    snippet: snippet(&messages[other].text),
-                },
-            );
+        if let Some(resolved) = target[index] {
+            visit(index, Some(resolved));
         }
         for &dependent in &dependents[index] {
             remaining[dependent] -= 1;
@@ -317,7 +333,116 @@ fn labels_for_current_room(
             }
         }
     }
-    labels
+}
+
+/// A strictly verified observed row is a subset of the existing selected
+/// Direct export eligibility: local accepted nonempty text, no deleted
+/// placeholder or group author, with role/room/remote identity proven by a
+/// native creation witness. An ordinary ACK or legacy inferred role is not
+/// sufficient. The witness is used for provenance, never to infer ordering.
+fn observed_export_row(message: &crate::Message, room: &str, role: Role) -> bool {
+    message.role == role
+        && message.delivery == Delivery::Accepted
+        && message.member.is_none()
+        && !message.text.trim().is_empty()
+        && message.text.len() <= crate::MAX_TEXT
+        && message.text != crate::export::REMOTE_DELETED_NOTICE
+        && message
+            .dot_observation
+            .as_ref()
+            .is_some_and(|observation| observation.validate().is_ok())
+        && crate::dot_observation::verified_created_at_ns(message, room).is_some()
+}
+
+/// The exact earlier local User message directly referenced by an observed
+/// Assistant in the current active Dot DM, if any. This is only a read-only
+/// selection candidate, not a causal prompt/reply claim or export authority.
+/// No adjacency, root-only relation, legacy role, other conversation, or
+/// timestamp ordering may substitute for the verified immediate edge.
+///
+/// Callers must explicitly opt into this two-row selection and re-evaluate
+/// the relation on every review and confirmation, in addition to the exact
+/// row revisions and ordinary selected-export guards.
+pub fn direct_user_reference(state: &Snapshot, account_id: Id, assistant_id: Id) -> Option<Id> {
+    if assistant_id.is_nil() {
+        return None;
+    }
+    let active = state
+        .active_account(account_id, crate::active_route::RouteUse::Direct)
+        .ok()?;
+    let account = active.account();
+    if account.provider != Provider::Dot {
+        return None;
+    }
+    account
+        .remote_profile
+        .as_deref()
+        .filter(|profile| valid_id(profile))?;
+    let room = account
+        .remote_room
+        .as_deref()
+        .filter(|room| valid_id(room))?;
+    let conversation = state.conversations.get(&account_id)?;
+    if conversation.account != account_id || conversation.messages.len() > 10_000 {
+        return None;
+    }
+    let messages = &conversation.messages;
+    let mut local_ids = BTreeSet::new();
+    let mut remote_ids = BTreeSet::new();
+    let mut source = None;
+    for (index, message) in messages.iter().enumerate() {
+        // Unlike ordinary display labels, reject ambiguity even if a duplicate
+        // row is ineligible or deleted. No first/last duplicate preference.
+        if message.id.is_nil() || !local_ids.insert(message.id) {
+            return None;
+        }
+        if let Some(remote) = message.remote_id.as_deref()
+            && (!valid_id(remote) || !remote_ids.insert(remote))
+        {
+            return None;
+        }
+        if message.id == assistant_id {
+            source = Some(index);
+        }
+    }
+    let source = source?;
+    let assistant = &messages[source];
+    if !observed_export_row(assistant, room, Role::Assistant)
+        || !matches!(
+            assistant.dot_observation.as_ref()?.reply.as_ref()?,
+            ReplyObservation::Reference {
+                kind: ReplyKind::Direct,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let deleted = (messages.len() > 2).then(|| state.dot_direct_deletion_index(account_id));
+    let mut resolved = None;
+    visit_room_graph(
+        messages,
+        room,
+        |remote| {
+            deleted.as_ref().map_or_else(
+                || state.dot_message_deleted_at(account_id, remote).is_some(),
+                |index| index.contains(remote),
+            )
+        },
+        |index, edge| {
+            if index == source {
+                resolved = edge;
+            }
+        },
+    );
+    let (target, ReplyKind::Direct) = resolved? else {
+        return None;
+    };
+    // Earlier in the actual local transcript only; not a time correlation.
+    if target >= source || !observed_export_row(&messages[target], room, Role::User) {
+        return None;
+    }
+    Some(messages[target].id)
 }
 
 #[cfg(test)]
