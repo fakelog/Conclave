@@ -10,6 +10,7 @@ repository = "https://github.com/fakelog/Conclave"
 
 [package.metadata.conclave.release]
 optional-audio = "pipewire-helper-v1"
+build-source = "recorded-sha-v1"
 
 [features]
 default = ["desktop"]

@@ -29,6 +29,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Select exact main ancestor
+        id: source
         shell: bash
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
@@ -42,6 +43,26 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain)"
           git ls-files --error-unmatch packaging/linux/bundle.toml packaging/linux/build_bundle.py
+          python3 - <<'PYMARKER'
+          import os, pathlib, subprocess, tomllib
+          package = tomllib.load(open("Cargo.toml", "rb"))["package"]
+          release = package.get("metadata", {}).get("conclave", {}).get("release", {})
+          if "build-source" not in release:
+              enabled = False
+          elif release["build-source"] == "recorded-sha-v1":
+              enabled = True
+              for name in ("build.rs", "src/build_identity.rs", "tests/build_identity_cli.rs",
+                           "packaging/linux/verify_build_identity.py", "packaging/linux/test_verify_build_identity.py"):
+                  path = pathlib.Path(name)
+                  if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                      raise SystemExit("Incomplete reviewed build identity source")
+                  subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                                 check=True, stdout=subprocess.DEVNULL)
+          else:
+              raise SystemExit("Unknown build identity protocol")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("build_identity=" + str(enabled).lower(), file=out)
+          PYMARKER
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fakelog/Bundle
@@ -68,19 +89,40 @@ jobs:
           cargo +1.100.1 build --locked --release --target x86_64-unknown-linux-musl -p bundle-cli -p bundle-runtime
           "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/bundle" --version
       - name: Verify core and build exact native payload
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
         run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           cargo test --locked --no-default-features
           python3 packaging/linux/test_build_appimage.py -v
           python3 packaging/linux/test_build_bundle.py -v
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/test_verify_build_identity.py -v
+            export CONCLAVE_BUILD_SOURCE_SHA="$EXPECTED_SHA"
+          elif [[ "$BUILD_IDENTITY" == false ]]; then
+            unset CONCLAVE_BUILD_SOURCE_SHA
+          else
+            exit 1
+          fi
           cargo build --locked --release --bins
       - name: Pack and verify unsigned EROFS Bundle
         shell: bash
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           mkdir dist
-          python3 packaging/linux/build_bundle.py \
+          identity_args=()
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            identity_args=(--expected-build-source-sha "$EXPECTED_SHA")
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
+          python3 packaging/linux/build_bundle.py "${identity_args[@]}" \
             --gui target/release/conclave --cli target/release/conclavectl \
             --bundle-cli "$RUNNER_TEMP/conclave-bundle-tool-target/x86_64-unknown-linux-musl/release/bundle" \
             --bundle-source bundle-toolchain --output dist/Conclave-x86_64.bundle

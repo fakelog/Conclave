@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from verify_build_identity import verify_launcher, valid_source_sha
 
 HERE = Path(__file__).resolve().parent
 BUNDLE_SHA = "0c8c096663ec265843e3a750f602fd6f473252c3"
@@ -108,6 +109,7 @@ def main():
     parser.add_argument("--bundle-cli", type=Path, required=True)
     parser.add_argument("--bundle-source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--expected-build-source-sha")
     args = parser.parse_args()
     tool = args.bundle_cli.resolve(strict=True)
     runtime = tool.with_name("bundle-runtime")
@@ -129,7 +131,13 @@ def main():
     expect(actual == BUNDLE_SHA, "unexpected Bundle source checkout")
     expect(not command(["git", "-C", source, "status", "--porcelain", "--untracked-files=no"],
                        stdout=subprocess.PIPE).stdout, "Bundle source modified")
-    version = tomllib.loads((HERE.parent.parent / "Cargo.toml").read_text())["package"]["version"]
+    package_metadata = tomllib.loads((HERE.parent.parent / "Cargo.toml").read_text())["package"]
+    version = package_metadata["version"]
+    source_sha = args.expected_build_source_sha
+    if source_sha is not None:
+        release = package_metadata.get("metadata", {}).get("conclave", {}).get("release", {})
+        expect(release.get("build-source") == "recorded-sha-v1" and valid_source_sha(source_sha),
+               "expected recorded-sha-v1 build identity and exact source SHA")
     expected = tomllib.loads((HERE / "bundle.toml").read_text())
     with tempfile.TemporaryDirectory(prefix=".conclave-bundle-", dir=output.parent) as directory:
         work = Path(directory)
@@ -182,12 +190,15 @@ def main():
         }, stdout=subprocess.PIPE)
         expect(json.loads(result.stdout) == {"accounts": 0, "rooms": 0, "messages": 0},
                "unexpected fresh CLI state")
+        if source_sha is not None:
+            verify_launcher(extracted / "AppRun", version, source_sha)
         os.chmod(package, 0o755)
         os.link(package, output)  # atomic no-overwrite, same filesystem
         print(json.dumps({"bundle_source": BUNDLE_SHA, "unsigned": True, "filesystem": "erofs",
                           "sha256": digest(output), "bundle_internal_sha256": internal_digest,
                           "minimum_detected_glibc": report["minimum_detected_glibc"],
                           "payload_verified": True, "offline_extracted_cli": True,
+                          "declared_build_source_checked": source_sha is not None,
                           "sandbox_launch": "NOT_RUN"}, sort_keys=True, indent=2))
 
 

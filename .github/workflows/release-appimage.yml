@@ -124,8 +124,25 @@ jobs:
                                  check=True, stdout=subprocess.DEVNULL)
           else:
               raise SystemExit("Unknown optional audio release protocol")
+          # Build identity is an opt-in witness of this exact selected source.
+          # Older authorized ancestors have no marker; their packaging path
+          # and version smoke remain unchanged.
+          if "build-source" not in release:
+              build_identity = False
+          elif release["build-source"] == "recorded-sha-v1":
+              build_identity = True
+              for name in ("build.rs", "src/build_identity.rs", "tests/build_identity_cli.rs",
+                           "packaging/linux/verify_build_identity.py", "packaging/linux/test_verify_build_identity.py"):
+                  path = pathlib.Path(name)
+                  if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                      raise SystemExit("Incomplete reviewed build identity source")
+                  subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                                 check=True, stdout=subprocess.DEVNULL)
+          else:
+              raise SystemExit("Unknown build identity protocol")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("optional_audio=" + str(enabled).lower(), file=out)
+              print("build_identity=" + str(build_identity).lower(), file=out)
           PY
           echo "sha=$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
       - name: Require successful push CI for the exact selected commit
@@ -217,11 +234,33 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxcb-xkb-dev libudev-dev libgl-dev libegl-dev libvulkan1
       - name: Test core and AppImage packaging
+        shell: bash
+        env:
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
         run: |
           cargo test --locked --no-default-features
           python3 packaging/linux/test_build_appimage.py -v
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/test_verify_build_identity.py -v
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
       - name: Build optimized native GUI and CLI
-        run: cargo build --locked --release --bins
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            export CONCLAVE_BUILD_SOURCE_SHA="$SOURCE_SHA"
+          elif [[ "$BUILD_IDENTITY" == false ]]; then
+            unset CONCLAVE_BUILD_SOURCE_SHA
+          else
+            exit 1
+          fi
+          cargo build --locked --release --bins
       - name: Audit optimized main binaries for optional audio dependency
         shell: bash
         run: |
@@ -312,6 +351,7 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           OPTIONAL_AUDIO: ${{ steps.source.outputs.optional_audio }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
         run: |
           test "$SOURCE_SHA" = "$EXPECTED_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -341,6 +381,12 @@ jobs:
           extracted="$smoke/squashfs-root"
           cmp target/release/conclave "$extracted/usr/bin/conclave"
           cmp target/release/conclavectl "$extracted/usr/bin/conclavectl"
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/verify_build_identity.py \
+              --version "${RELEASE_TAG#v}" --source "$SOURCE_SHA" "$extracted/AppRun"
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
           cmp LICENSE "$extracted/usr/share/licenses/conclave/LICENSE"
           test -x "$extracted/AppRun"
           test -f "$extracted/conclave.desktop"
