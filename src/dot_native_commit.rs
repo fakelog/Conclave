@@ -192,3 +192,277 @@ impl Store {
         Ok(NativeState::Unknown)
     }
 }
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+    use crate::{dot_native::NativeMessageObservation, schedule::Schedule};
+
+    #[test]
+    fn atomic_native_upgrade_challenge_exact_pristine_claim_or_no_change() {
+        for mode in [NativeMode::ExistingThread, NativeMode::ExplicitResume] {
+            for case in [
+                "current",
+                "generic403",
+                "foreign-lease",
+                "cancelled",
+                "credential",
+                "route",
+                "literal",
+                "creation",
+                "mode",
+                "stale-disk",
+                "accepted",
+                "completed",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Store::new(dir.path().join("workspace.json"))
+                    .lock()
+                    .unwrap();
+                let mut account =
+                    Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "")
+                        .unwrap();
+                account.remote_profile = Some("native-fixture-profile".into());
+                account.remote_room = Some("native-fixture-room".into());
+                let mut other = account.clone();
+                other.id = Id::new_v4();
+                other.remote_room = Some("native-other-room".into());
+                let mut state = Snapshot::default();
+                state.add_account(account.clone()).unwrap();
+                state.add_account(other.clone()).unwrap();
+                let first = state
+                    .add_schedule(
+                        Schedule::new(account.clone(), "first", "prompt", 0, 1, Some(10)).unwrap(),
+                    )
+                    .unwrap();
+                let second = state
+                    .add_schedule(Schedule::new(other, "other", "prompt", 0, 1, Some(10)).unwrap())
+                    .unwrap();
+                store.save(&state).unwrap();
+                let mut creds = Credentials::default();
+                creds
+                    .set(account.id, "synthetic-native-fixture-token".into())
+                    .unwrap();
+                let pin =
+                    WorkerRoutePin::capture(&state, &creds, account.id, RouteUse::Direct).unwrap();
+                let lease = pin.cancellation();
+                let claim = store
+                    .claim_native_turn(
+                        &mut state,
+                        NativeClaimSpec {
+                            account: &account,
+                            thread: "th-fixture",
+                            mode,
+                            model: "gpt-6-astra",
+                            effort: "medium",
+                            prompt: "literal native prompt",
+                        },
+                        100,
+                    )
+                    .unwrap();
+                let target = claim.draft().target().clone();
+                assert_eq!(
+                    state
+                        .native_journal
+                        .get(claim.id())
+                        .unwrap()
+                        .created_at_ms(),
+                    100
+                );
+                if case == "credential" {
+                    creds.set(account.id, "fixture-replaced".into()).unwrap();
+                }
+                if case == "cancelled" {
+                    lease.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if case == "route" {
+                    state.account_mut(account.id).unwrap().remote_room =
+                        Some("changed-room".into());
+                }
+                if matches!(case, "literal" | "creation" | "mode") {
+                    let mut json = serde_json::to_value(&state).unwrap();
+                    let row = &mut json["native_journal"]["records"][0];
+                    match case {
+                        "literal" => row["prompt"] = serde_json::json!("different prompt"),
+                        "creation" => {
+                            row["created_at_ms"] = serde_json::json!(101);
+                            row["updated_at_ms"] = serde_json::json!(101);
+                        }
+                        "mode" => {
+                            row["mode"] =
+                                serde_json::to_value(if mode == NativeMode::ExistingThread {
+                                    NativeMode::ExplicitResume
+                                } else {
+                                    NativeMode::ExistingThread
+                                })
+                                .unwrap()
+                        }
+                        _ => unreachable!(),
+                    }
+                    state = serde_json::from_value(json).unwrap();
+                }
+                if matches!(case, "accepted" | "completed") {
+                    store
+                        .commit_native_event(
+                            &mut state,
+                            &account,
+                            claim.id(),
+                            &target,
+                            NativeTurnEvent::Accepted {
+                                turn_id: "turn-fixture".into(),
+                            },
+                            101,
+                        )
+                        .unwrap();
+                    let message = NativeMessageObservation {
+                        item_id: "item-fixture".into(),
+                        text: "durable item".into(),
+                    };
+                    store
+                        .commit_native_event(
+                            &mut state,
+                            &account,
+                            claim.id(),
+                            &target,
+                            NativeTurnEvent::Message(message.clone()),
+                            102,
+                        )
+                        .unwrap();
+                    if case == "completed" {
+                        store
+                            .commit_native_finish(
+                                &mut state,
+                                &account,
+                                claim.id(),
+                                &target,
+                                Ok(NativeTurnObservation {
+                                    target: target.clone(),
+                                    turn_id: "turn-fixture".into(),
+                                    messages: vec![message],
+                                    tools: vec![],
+                                }),
+                                103,
+                            )
+                            .unwrap();
+                    }
+                }
+                if case == "stale-disk" {
+                    let mut disk: Snapshot =
+                        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                    disk.schedules
+                        .iter_mut()
+                        .find(|s| s.id == first)
+                        .unwrap()
+                        .name = "external fixture".into();
+                    std::fs::write(store.path(), serde_json::to_vec(&disk).unwrap()).unwrap();
+                }
+                let previous = std::fs::read(store.path()).unwrap();
+                let foreign = Arc::new(AtomicBool::new(false));
+                let live = if case == "foreign-lease" {
+                    &foreign
+                } else {
+                    &lease
+                };
+                let result = Err(if case == "generic403" {
+                    Error::Http(403)
+                } else {
+                    Error::DotChallenge
+                });
+                assert_eq!(
+                    state.current_native_challenge_account(
+                        &creds,
+                        &pin,
+                        Some(live),
+                        &claim,
+                        &result
+                    ),
+                    matches!(case, "current" | "stale-disk").then_some(account.id),
+                    "ephemeral proof: {mode:?}/{case}"
+                );
+                let finish = |state: &mut Snapshot| {
+                    store.commit_native_challenge_finish(
+                        state,
+                        &creds,
+                        &pin,
+                        Some(live),
+                        NativeChallengeFinish {
+                            claim: &claim,
+                            result: &result,
+                            now: 104,
+                        },
+                    )
+                };
+                let settled = finish(&mut state);
+                if case == "current" {
+                    assert_eq!(settled.unwrap(), NativeState::Unknown);
+                    let row = state.native_journal.get(claim.id()).unwrap();
+                    assert_eq!(row.state(), NativeState::Unknown);
+                    assert_eq!(row.prompt(), "literal native prompt");
+                    assert_eq!(row.mode(), mode);
+                    assert_eq!(row.created_at_ms(), 100);
+                    assert_eq!(row.updated_at_ms(), 104);
+                    assert!(row.remote_turn_id().is_none());
+                    assert!(
+                        state
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == first)
+                            .unwrap()
+                            .next_at_ms
+                            .is_none()
+                    );
+                    let committed = std::fs::read(store.path()).unwrap();
+                    let disk: Snapshot = serde_json::from_slice(&committed).unwrap();
+                    assert_eq!(disk.native_journal, state.native_journal);
+                    assert_eq!(disk.schedules, state.schedules);
+                    assert_eq!(
+                        state.current_native_challenge_account(
+                            &creds,
+                            &pin,
+                            Some(live),
+                            &claim,
+                            &result
+                        ),
+                        None
+                    );
+                    assert!(finish(&mut state).is_err());
+                    assert_eq!(std::fs::read(store.path()).unwrap(), committed);
+                    assert!(state.messages(account.id).is_empty());
+                } else {
+                    assert!(settled.is_err(), "{mode:?}/{case}");
+                    assert_eq!(std::fs::read(store.path()).unwrap(), previous);
+                    assert!(
+                        state
+                            .schedules
+                            .iter()
+                            .find(|s| s.id == first)
+                            .unwrap()
+                            .next_at_ms
+                            .is_some()
+                    );
+                    if matches!(case, "accepted" | "completed") {
+                        let row = state.native_journal.get(claim.id()).unwrap();
+                        assert_eq!(
+                            row.state(),
+                            if case == "accepted" {
+                                NativeState::Accepted
+                            } else {
+                                NativeState::Completed
+                            }
+                        );
+                        assert_eq!(row.messages()[0].text, "durable item");
+                    }
+                }
+                assert!(
+                    state
+                        .schedules
+                        .iter()
+                        .find(|s| s.id == second)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some()
+                );
+            }
+        }
+    }
+}
