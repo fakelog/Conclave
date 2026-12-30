@@ -1679,7 +1679,7 @@ fn schedule_route_pending(state: &Snapshot, target: &Account, admitted: Option<&
                 return crate::room_dispatch_fence::pending_account(state, other.id);
             };
             let pending = |m: &Message| matches!(m.delivery, Delivery::Pending | Delivery::Sending);
-            state.native_journal.active_account(other.id)
+            crate::room_dispatch_fence::active_wire_claim(state, other.id)
                 || state
                     .messages(other.id)
                     .iter()

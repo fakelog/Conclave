@@ -8,6 +8,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 use uuid::Uuid;
 pub const MAX_STORE_BYTES: u64 = 32 * 1024 * 1024;
@@ -32,8 +33,47 @@ fn select_workspace(current: &Path, legacy: &Path) -> Result<PathBuf> {
     };
     Ok(dir.join("workspace.json"))
 }
+/// Read only the journal from a bounded prior workspace JSON. Requiring a
+/// map and a single journal field prevents ambiguous or non-object inputs
+/// from masquerading as an empty reservation history.
+fn prior_option_journal(raw: &[u8]) -> Result<crate::dot_option_send::OptionSendJournal> {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    struct JournalOnly;
+    impl<'de> Visitor<'de> for JournalOnly {
+        type Value = crate::dot_option_send::OptionSendJournal;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("workspace object with a unique option journal")
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut journal = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "option_send_journal" {
+                    if journal.is_some() {
+                        return Err(serde::de::Error::duplicate_field("option_send_journal"));
+                    }
+                    journal = Some(map.next_value()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(journal.unwrap_or_default())
+        }
+    }
+    let mut parser = serde_json::Deserializer::from_slice(raw);
+    let journal =
+        serde::Deserializer::deserialize_map(&mut parser, JournalOnly).map_err(|_| Error::Local)?;
+    parser.end().map_err(|_| Error::Local)?;
+    Ok(journal)
+}
+
 pub struct Store {
     path: PathBuf,
+    // Serialize metadata read/check/replace even through shared &Store.
+    commit: Mutex<()>,
+    instance: Uuid,
     lease: Option<fs::File>,
     #[cfg(target_os = "linux")]
     directory: Option<fs::File>,
@@ -59,6 +99,8 @@ impl Store {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            commit: Mutex::new(()),
+            instance: Uuid::new_v4(),
             lease: None,
             #[cfg(target_os = "linux")]
             directory: None,
@@ -293,6 +335,7 @@ impl Store {
         }
         crate::room_dispatch_fence::pause_group_owned_schedules(&mut s);
         s.native_journal.recover_after_restart(crate::now_ms());
+        s.option_send_journal.recover_after_restart();
         Ok(s)
     }
     /// Persist a local bot tile pin with the locked workspace. In-memory state
@@ -357,6 +400,28 @@ impl Store {
         Ok(route)
     }
     pub fn save(&self, s: &Snapshot) -> Result<()> {
+        self.save_metadata(s, None)
+    }
+
+    pub(crate) fn option_claim_store_identity(&self) -> Result<Uuid> {
+        self.require_lock()?;
+        Ok(self.instance)
+    }
+
+    /// A rare new reservation requires the exact actual prior Snapshot, not
+    /// merely a matching journal. This stops a stale local clone overwriting
+    /// a newer question or other persisted workspace changes.
+    pub(crate) fn save_option_claim(&self, prior: &Snapshot, s: &Snapshot) -> Result<()> {
+        self.save_metadata(s, Some((prior, true)))
+    }
+
+    /// The consumed completion cannot publish a stale whole workspace.
+    pub(crate) fn save_option_finish(&self, prior: &Snapshot, s: &Snapshot) -> Result<()> {
+        self.save_metadata(s, Some((prior, false)))
+    }
+
+    fn save_metadata(&self, s: &Snapshot, expected: Option<(&Snapshot, bool)>) -> Result<()> {
+        let _commit = self.commit.lock().map_err(|_| Error::Local)?;
         self.require_lock()?;
         s.validate()?;
         crate::room_projected_provenance::validate_persisted_contents(s)?;
@@ -364,6 +429,33 @@ impl Store {
         if b.len() as u64 > MAX_STORE_BYTES {
             return Err(Error::Limit);
         }
+        let prior = self.read_locked_bytes(MAX_STORE_BYTES)?;
+        let old = match (prior, expected) {
+            (Some(raw), Some((expected, _))) => {
+                let persisted: Snapshot = serde_json::from_slice(&raw).map_err(|_| Error::Local)?;
+                persisted.validate()?;
+                crate::room_projected_provenance::validate_persisted_contents(&persisted)?;
+                // Recovered state may be saved explicitly first. A stale
+                // prior snapshot is never authority to append a reservation.
+                if serde_json::to_vec(&persisted).map_err(|_| Error::Local)?
+                    != serde_json::to_vec(expected).map_err(|_| Error::Local)?
+                {
+                    return Err(Error::Conflict);
+                }
+                persisted.option_send_journal
+            }
+            (Some(raw), None) => prior_option_journal(&raw)?,
+            (None, Some((expected, append)))
+                if !append || !expected.option_send_journal.is_empty() =>
+            {
+                return Err(Error::Conflict);
+            }
+            (None, _) => Default::default(),
+        };
+        old.require_successor(
+            &s.option_send_journal,
+            expected.is_some_and(|(_, append)| append),
+        )?;
         self.replace_locked_bytes(&b)
     }
 

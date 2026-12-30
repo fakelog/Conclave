@@ -40,6 +40,7 @@ pub mod dot_native_journal;
 pub mod dot_observation;
 pub mod dot_option_inspect;
 pub mod dot_option_picker;
+pub mod dot_option_send;
 pub mod dot_outbox;
 pub mod dot_primary;
 pub mod dot_profile_switch;

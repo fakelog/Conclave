@@ -1014,6 +1014,11 @@ pub struct Snapshot {
     pub native_journal: crate::dot_native_journal::NativeJournal,
     #[serde(
         default,
+        skip_serializing_if = "crate::dot_option_send::OptionSendJournal::is_empty"
+    )]
+    pub(crate) option_send_journal: crate::dot_option_send::OptionSendJournal,
+    #[serde(
+        default,
         skip_serializing_if = "crate::room_pending_observation::PendingObservationLedger::is_empty"
     )]
     pub group_pending: crate::room_pending_observation::PendingObservationLedger,
@@ -1055,6 +1060,7 @@ impl Default for Snapshot {
             slack: Default::default(),
             prompts: Default::default(),
             native_journal: Default::default(),
+            option_send_journal: Default::default(),
             group_pending: Default::default(),
             local_settings: Default::default(),
             dot_unsent: Default::default(),
@@ -1290,6 +1296,7 @@ impl Snapshot {
         self.slack.validate(&room_ids)?;
         self.prompts.validate()?;
         self.native_journal.validate()?;
+        self.option_send_journal.validate_for_snapshot(self)?;
         self.dot_tombstones.validate_for_snapshot(self)?;
         self.group_pending.validate_for_snapshot(self)?;
         self.dot_unsent.validate_for_snapshot(self)?;
@@ -1333,6 +1340,7 @@ impl Snapshot {
         if self.accounts.iter().any(|b| {
             crate::room_dispatch_fence::dot_alias(&a, b)
                 && (self.is_account_archived(b.id)
+                    || self.option_send_journal.active_account(b.id)
                     || !matches!(
                         self.room_owner(b.id),
                         Ok(crate::room_ownership::RoomOwner::Direct)
@@ -1441,6 +1449,9 @@ impl Snapshot {
     /// and routes cannot be edited through this low-level helper.
     pub fn account_mut(&mut self, id: Id) -> Result<&mut Account> {
         self.active_account(id, crate::active_route::RouteUse::Management)?;
+        if crate::room_dispatch_fence::option_claim_on_route(self, id) {
+            return Err(Error::Conflict);
+        }
         self.accounts
             .iter_mut()
             .find(|a| a.id == id)
@@ -1456,6 +1467,9 @@ impl Snapshot {
         if old == Some(new) {
             return Ok(());
         }
+        if crate::room_dispatch_fence::option_claim_on_route(self, id) {
+            return Err(Error::Conflict);
+        }
         if new.is_empty() || new.len() > 256 || self.saved_sessions.len() >= 2048 {
             return Err(Error::Limit);
         }
@@ -1469,12 +1483,20 @@ impl Snapshot {
         }
         Ok(())
     }
+    pub fn option_send_journal(&self) -> &crate::dot_option_send::OptionSendJournal {
+        &self.option_send_journal
+    }
     pub fn messages(&self, id: Id) -> &[Message] {
         self.conversations.get(&id).map_or(&[], |c| &c.messages)
     }
     pub fn append(&mut self, id: Id, m: Message) -> Result<Id> {
         self.account(id)?;
         self.require_active_lifecycle(id)?;
+        if matches!(m.delivery, Delivery::Pending | Delivery::Sending)
+            && crate::room_dispatch_fence::option_claim_on_route(self, id)
+        {
+            return Err(Error::Conflict);
+        }
         let c = self
             .conversations
             .entry(id)
@@ -1491,6 +1513,11 @@ impl Snapshot {
     }
     pub fn transition(&mut self, account: Id, message: Id, next: Delivery) -> Result<()> {
         self.require_active_lifecycle(account)?;
+        if next == Delivery::Sending
+            && crate::room_dispatch_fence::option_claim_on_route(self, account)
+        {
+            return Err(Error::Conflict);
+        }
         let m = self
             .conversations
             .get_mut(&account)

@@ -221,7 +221,7 @@ fn valid_name(s: &str) -> bool {
 }
 fn pending(state: &Snapshot, id: Id) -> bool {
     let in_flight = |m: &Message| matches!(m.delivery, Delivery::Pending | Delivery::Sending);
-    state.native_journal.active_account(id)
+    crate::room_dispatch_fence::active_wire_claim(state, id)
         || state.messages(id).iter().any(in_flight)
         || state
             .saved_sessions

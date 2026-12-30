@@ -88,6 +88,9 @@ pub(crate) fn require_archive_idle_for(
             .any(|r| selected_id(&r.account()) && r.state().active())
         || selected
             .keys()
+            .any(|id| state.option_send_journal.active_account(*id))
+        || selected
+            .keys()
             .any(|id| state.messages(*id).iter().any(|m| pending(m.delivery)))
         || state
             .saved_sessions

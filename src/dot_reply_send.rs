@@ -501,6 +501,11 @@ impl ReplyHistoryEvidence {
         room: &str,
         row: &Message,
     ) -> Option<Self> {
+        // Native option selections are a distinct operation and can never
+        // reconcile an ordinary text-reply claim.
+        if raw.pointer("/message_metadata/option_picker").is_some() {
+            return None;
+        }
         let request = history_request(raw)?;
         let remote = raw.get("id")?.as_str()?;
         if row.role != Role::User
@@ -563,7 +568,8 @@ impl ReplyHistoryEvidence {
         account: &Account,
         row: &Message,
     ) -> Option<&'a ReplySendJournal> {
-        if state.active_account_for(account, RouteUse::Direct).is_err()
+        if state.option_send_journal.contains_request(self.request)
+            || state.active_account_for(account, RouteUse::Direct).is_err()
             || state
                 .dot_message_deleted_at(account.id, &self.remote)
                 .is_some()

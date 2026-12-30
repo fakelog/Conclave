@@ -16,7 +16,7 @@ pub struct AccountRenameReview {
 
 fn require_idle(state: &Snapshot, id: Id, busy: &BTreeSet<Id>) -> Result<()> {
     if busy.contains(&id)
-        || state.native_journal.active_account(id)
+        || crate::room_dispatch_fence::active_wire_claim(state, id)
         || state
             .messages(id)
             .iter()

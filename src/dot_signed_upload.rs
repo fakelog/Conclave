@@ -85,7 +85,7 @@ impl SignedScope {
         self.identity_current(state, credentials)
             && state.messages(id).last() == Some(message)
             && !blocked.contains(&id)
-            && !state.native_journal.active_account(id)
+            && !crate::room_dispatch_fence::active_wire_claim(state, id)
             && !state.messages(id).iter().any(|row| {
                 row.id != message.id
                     && matches!(row.delivery, Delivery::Pending | Delivery::Sending)

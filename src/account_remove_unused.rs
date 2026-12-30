@@ -44,6 +44,7 @@ pub fn unused_dot_account<'a>(
         // target. Snapshot validation alone is insufficient for this fence.
         || state.schedules.iter().any(|s| s.target.id == id)
         || state.native_journal.records().iter().any(|r| r.account() == id)
+        || state.option_send_journal.has_account(id)
         || state.dot_unsent.items().iter().any(|item| item.target().id == id)
     {
         return Err(Error::Conflict);

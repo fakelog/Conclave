@@ -277,7 +277,8 @@ impl Store {
                     .rooms
                     .iter()
                     .any(|r| r.members.contains(id) && (r.active.is_some() || !r.queue.is_empty()))
-                || state.native_journal.active_account(*id)
+                || crate::room_dispatch_fence::active_wire_claim(state, *id)
+                || crate::room_dispatch_fence::option_claim_on_route(state, *id)
             {
                 return Err(Error::Conflict);
             }

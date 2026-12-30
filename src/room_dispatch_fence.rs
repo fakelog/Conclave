@@ -52,7 +52,24 @@ pub fn require_group_member(s: &Snapshot, room: Id, member: Id) -> Result<()> {
         .map(|_| ())
 }
 
+/// Native turns and local native-option reservations are independent
+/// durable wire locks, not transcript rows.
+pub fn active_wire_claim(s: &Snapshot, id: Id) -> bool {
+    s.native_journal.active_account(id) || s.option_send_journal.active_account(id)
+}
+/// A local option claim blocks route mutation even through an alias.
+pub(crate) fn option_claim_on_route(s: &Snapshot, id: Id) -> bool {
+    s.option_send_journal.active_account(id)
+        || s.account(id).is_ok_and(|a| {
+            s.accounts
+                .iter()
+                .any(|other| dot_alias(a, other) && s.option_send_journal.active_account(other.id))
+        })
+}
 pub(crate) fn pending_account(s: &Snapshot, id: Id) -> bool {
+    s.option_send_journal.active_account(id) || pending_account_without_option(s, id)
+}
+pub(crate) fn pending_account_without_option(s: &Snapshot, id: Id) -> bool {
     s.native_journal.active_account(id)
         || s.messages(id)
             .iter()

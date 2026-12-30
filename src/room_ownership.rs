@@ -129,7 +129,7 @@ impl Snapshot {
 
     fn require_owner_idle(&self, account: Id) -> Result<()> {
         self.account(account)?;
-        if self.native_journal.active_account(account) {
+        if crate::room_dispatch_fence::active_wire_claim(self, account) {
             return Err(Error::Conflict);
         }
         let active_message =
