@@ -269,7 +269,7 @@ mod tests {
             for (width, height) in [(1440., 900.), (1024., 768.)] {
                 std::thread::Builder::new()
                     .stack_size(64 * 1024 * 1024)
-                    .spawn(move || exercise(width, height, theme, false))
+                    .spawn(move || exercise(width, height, theme, false, false))
                     .unwrap()
                     .join()
                     .unwrap();
@@ -280,12 +280,21 @@ mod tests {
     fn native_virtual_group_goal_jump_exact_public_row() {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
-            .spawn(|| exercise(1024., 768., ThemeMode::Dark, true))
+            .spawn(|| exercise(1024., 768., ThemeMode::Dark, true, false))
             .unwrap()
             .join()
             .unwrap();
     }
-    fn exercise(width: f32, height: f32, theme: ThemeMode, long: bool) {
+    #[::core::prelude::v1::test]
+    fn native_group_goal_reviewed_reference_header_and_exact_jump() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| exercise(1024., 768., ThemeMode::Dark, false, true))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise(width: f32, height: f32, theme: ThemeMode, long: bool, tagged: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -317,7 +326,49 @@ mod tests {
             .create_owned_room("Synthetic tasks", vec![a, b], RoomMode::Manual)
             .unwrap();
         let prompt = "Exact current public group prompt Ω";
-        state.rooms[0].submit(prompt.into(), &[b, a]).unwrap();
+        if tagged {
+            use conclave::group_text_reference::{
+                OutboundReferenceInput, OutboundReferenceReview, PreparedReferences,
+                Selection as ReferenceSelection,
+            };
+            let reference = dir.path().join("reference.txt");
+            std::fs::write(&reference, "HIDDEN REFERENCE BODY").unwrap();
+            let mut credentials = Credentials::default();
+            credentials.set(a, "synthetic-alpha".into()).unwrap();
+            credentials.set(b, "synthetic-beta".into()).unwrap();
+            let prepared = PreparedReferences::open_picker_selection(
+                &state,
+                room,
+                &[ReferenceSelection::new(
+                    &reference,
+                    "reference.txt",
+                    "text/plain",
+                )],
+                std::slice::from_ref(&reference),
+                0,
+                true,
+            )
+            .unwrap();
+            let ids = [prepared.added()[0].id()];
+            let input = OutboundReferenceInput {
+                caption: prompt,
+                targets: &[b, a],
+                explicit_selected_target: true,
+                reference_ids: &ids,
+                credentials: &credentials,
+                busy: &BTreeSet::new(),
+            };
+            let review = OutboundReferenceReview::prepare(&state, &prepared, &input).unwrap();
+            let id = review.id();
+            let body = review.body().to_owned();
+            let candidate = review.confirm(id, &state, &prepared, &input, true).unwrap();
+            store
+                .enqueue_group_text_reference(&mut state, candidate, &prepared, &input)
+                .unwrap();
+            assert!(state.rooms[0].queue.iter().all(|turn| turn.prompt == body));
+        } else {
+            state.rooms[0].submit(prompt.into(), &[b, a]).unwrap();
+        }
         let goal = state.rooms[0].messages[0].id;
         let first = state.rooms[0].queue[0].id;
         let second = state.rooms[0].queue[1].id;
@@ -392,13 +443,15 @@ mod tests {
             );
             assert!(labels.iter().any(|t| t.visible()
                 && t.path().contains(&strip_scope)
-                && t.text() == "2 queued · 0 claimed"));
-            assert!(
-                !labels
-                    .iter()
-                    .any(|t| t.path().contains(&strip_scope)
-                        && t.text().contains("PRIVATE RETAINED"))
-            );
+                && t.text()
+                    == if tagged {
+                        "2 queued · 0 claimed · 1 reference"
+                    } else {
+                        "2 queued · 0 claimed"
+                    }));
+            assert!(!labels.iter().any(|t| t.path().contains(&strip_scope)
+                && (t.text().contains("PRIVATE RETAINED")
+                    || t.text().contains("HIDDEN REFERENCE BODY"))));
             let strip = w.find("group-goal-strip").bounds();
             let transcript = w.find("messages").bounds();
             assert!(strip.origin.y + strip.size.height <= transcript.origin.y);
@@ -446,16 +499,18 @@ mod tests {
             let labels = gpui_kit::base::test_support::texts(w);
             assert!(labels.iter().any(|t| t.visible()
                 && t.path().contains(&strip_scope)
-                && t.text() == "1 queued · 1 claimed"));
+                && t.text()
+                    == if tagged {
+                        "1 queued · 1 claimed · 1 reference"
+                    } else {
+                        "1 queued · 1 claimed"
+                    }));
             assert!(labels.iter().any(|t| t.visible()
                 && t.path().contains(&strip_scope)
                 && t.text() == "Sending (claimed)"));
-            assert!(
-                !labels
-                    .iter()
-                    .any(|t| t.path().contains(&strip_scope)
-                        && t.text().contains("PRIVATE RETAINED"))
-            );
+            assert!(!labels.iter().any(|t| t.path().contains(&strip_scope)
+                && (t.text().contains("PRIVATE RETAINED")
+                    || t.text().contains("HIDDEN REFERENCE BODY"))));
             let claimed = std::fs::read(&path).unwrap();
             w.click("group-goal-toggle", cx);
             w.render_frame(cx);
