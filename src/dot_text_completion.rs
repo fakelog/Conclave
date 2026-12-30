@@ -107,6 +107,20 @@ impl Store {
         expected: &Message,
         result: Result<SendOutcome>,
     ) -> Result<DotTextCompletionReport> {
+        self.finish_dot_text_message_ref(state, credentials, leases, pin, expected, &result)
+    }
+
+    /// Borrow the actual transport result so synchronous CLI callers can
+    /// preserve their original typed error after durable completion.
+    pub fn finish_dot_text_message_ref(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        leases: &mut BTreeMap<Id, Arc<AtomicBool>>,
+        pin: &WorkerRoutePin,
+        expected: &Message,
+        result: &Result<SendOutcome>,
+    ) -> Result<DotTextCompletionReport> {
         if !state.exact_dot_text_claim(pin, expected) {
             return Err(Error::Conflict);
         }
@@ -114,13 +128,13 @@ impl Store {
         let id = account.id;
         let owns = pin.owns_lease(leases.get(&id));
         let current = state.current_dot_text_route(credentials, pin, leases.get(&id));
-        let challenge = current && matches!(&result, Err(Error::DotChallenge));
+        let challenge = current && matches!(result, Err(Error::DotChallenge));
         let remote = match result {
             Ok(SendOutcome::Accepted {
                 remote_id: Some(remote),
             }) if current
-                && crate::dot::valid_id(&remote)
-                && state.dot_message_deleted_at(id, &remote).is_none()
+                && crate::dot::valid_id(remote)
+                && state.dot_message_deleted_at(id, remote).is_none()
                 && !state
                     .messages(id)
                     .iter()
@@ -142,7 +156,7 @@ impl Store {
                 .get_mut(&id)
                 .and_then(|c| c.messages.iter_mut().find(|row| row.id == expected.id))
                 .ok_or(Error::Conflict)?
-                .remote_id = Some(remote);
+                .remote_id = Some(remote.clone());
         }
         if challenge {
             next.pause_enabled_dot_schedules(account);

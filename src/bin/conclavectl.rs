@@ -1551,19 +1551,37 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.active_account(id, RouteUse::Direct)?.account().clone();
+            if a.provider == Provider::Dot {
+                let secret = data
+                    .active_account_for(&a, RouteUse::Direct)?
+                    .cli_credential();
+                let remote_id = send_cli_dot_text(
+                    &store,
+                    &mut data,
+                    id,
+                    secret.as_deref().map(String::as_str),
+                    text,
+                    |pin, secret, expected, cancel| {
+                        pin.adapter()?.send(
+                            pin.account(),
+                            Some(secret),
+                            std::slice::from_ref(expected),
+                            expected.id,
+                            cancel,
+                        )
+                    },
+                )?;
+                println!(
+                    "{}",
+                    serde_json::json!({"status":"accepted","remote_id":remote_id})
+                );
+                return Ok(());
+            }
             let adapter = data.adapter_for_active(&a, RouteUse::Direct)?;
-            let mid = if a.provider == Provider::Dot {
-                let msg = Message::new(Role::User, (*text).into(), None, Delivery::Sending)?;
-                let mid = msg.id;
-                store.claim_dot_text_message(&mut data, id, msg)?;
-                mid
-            } else {
-                let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;
-                let mid = data.append(id, msg)?;
-                data.transition(id, mid, Delivery::Sending)?;
-                store.save(&data)?;
-                mid
-            };
+            let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;
+            let mid = data.append(id, msg)?;
+            data.transition(id, mid, Delivery::Sending)?;
+            store.save(&data)?;
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?
                 .cli_credential();
@@ -1574,11 +1592,6 @@ fn run() -> conclave::Result<()> {
                 mid,
                 &AtomicBool::new(false),
             ) {
-                Ok(SendOutcome::Reply(_)) if a.provider == Provider::Dot => {
-                    data.transition(id, mid, Delivery::Unknown)?;
-                    store.save(&data)?;
-                    return Err(conclave::Error::Protocol);
-                }
                 Ok(SendOutcome::Reply(text)) => {
                     data.transition(id, mid, Delivery::Accepted)?;
                     data.append(
@@ -1589,27 +1602,7 @@ fn run() -> conclave::Result<()> {
                     println!("{text}");
                 }
                 Ok(SendOutcome::Accepted { remote_id }) => {
-                    if a.provider == Provider::Dot {
-                        let remote = remote_id.as_deref().filter(|r| conclave::dot::valid_id(r));
-                        if remote.is_none()
-                            || data
-                                .messages(id)
-                                .iter()
-                                .any(|m| m.remote_id.as_deref() == remote)
-                        {
-                            data.transition(id, mid, Delivery::Unknown)?;
-                            store.save(&data)?;
-                            return Err(conclave::Error::Protocol);
-                        }
-                    }
                     data.transition(id, mid, Delivery::Accepted)?;
-                    if a.provider == Provider::Dot {
-                        data.conversations
-                            .get_mut(&id)
-                            .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
-                            .ok_or(conclave::Error::Conflict)?
-                            .remote_id = remote_id.clone();
-                    }
                     store.save(&data)?;
                     println!(
                         "{}",
@@ -1626,6 +1619,76 @@ fn run() -> conclave::Result<()> {
         _ => return Err(conclave::Error::Invalid("arguments; use --help")),
     }
     Ok(())
+}
+
+/// Synchronous CLI owns the locked workspace and one session-only worker.
+/// The supplied operation is invoked once, only after the exact claim saves.
+fn send_cli_dot_text(
+    store: &Store,
+    state: &mut conclave::Snapshot,
+    id: Uuid,
+    secret: Option<&str>,
+    text: &str,
+    send: impl FnOnce(
+        &conclave::active_route::WorkerRoutePin,
+        &str,
+        &Message,
+        &AtomicBool,
+    ) -> conclave::Result<SendOutcome>,
+) -> conclave::Result<String> {
+    use conclave::{Credentials, Error, active_route::WorkerRoutePin};
+    let secret = secret
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Error::MissingCredential)?;
+    // Credentials normalizes whitespace. Never silently send a different
+    // credential from the explicit CLI input.
+    if secret.trim() != secret {
+        return Err(Error::Invalid("credential"));
+    }
+    let mut credentials = Credentials::default();
+    credentials.set(id, secret.to_owned())?;
+    let pin = WorkerRoutePin::capture(state, &credentials, id, RouteUse::Direct)?;
+    if pin.account().provider != Provider::Dot {
+        return Err(Error::Conflict);
+    }
+    let secret = pin
+        .credential(state, &credentials)?
+        .ok_or(Error::MissingCredential)?;
+    let cancel = pin.cancellation();
+    let mut leases = std::collections::BTreeMap::from([(id, cancel.clone())]);
+    let message = Message::new(Role::User, text.into(), None, Delivery::Sending)?;
+    store.claim_dot_text_message(state, id, message.clone())?;
+    let result = send(&pin, secret.as_str(), &message, &cancel);
+    let completion = store.finish_dot_text_message_ref(
+        state,
+        &credentials,
+        &mut leases,
+        &pin,
+        &message,
+        &result,
+    );
+    if matches!(&result, Err(Error::DotChallenge)) {
+        if completion
+            .as_ref()
+            .is_ok_and(|report| report.challenge_account == Some(id))
+        {
+            eprintln!(
+                "Dot challenge reported; future enabled schedules for this account were paused. No retry."
+            );
+        } else {
+            eprintln!(
+                "Dot challenge reported; schedule pause not saved. Manually pause this account's enabled schedules before running scheduled work. Complete verification on the official ChatGPT site if requested. No retry."
+            );
+        }
+    }
+    let report = completion?;
+    match result {
+        Ok(SendOutcome::Accepted {
+            remote_id: Some(remote),
+        }) if report.delivery == Delivery::Accepted => Ok(remote),
+        Ok(_) => Err(Error::Protocol),
+        Err(error) => Err(error),
+    }
 }
 
 fn prepare_dot_files(
