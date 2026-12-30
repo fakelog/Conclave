@@ -2294,6 +2294,8 @@ struct View {
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
     dot_auth_hints_open: bool,
     unsent_ui: unsent::UnsentUi,
+    unsent_edit_dialog: Option<unsent::unsent_edit::UnsentEditDialog>,
+    unsent_edit_generation: Id,
     quarantine_settings: quarantine::QuarantineSettings,
     unsent_dispatches: BTreeMap<Id, Account>,
     dot_outbox_open: bool,
@@ -3348,6 +3350,8 @@ impl View {
             dot_goal_observed: None,
             dot_auth_hints_open: false,
             unsent_ui: unsent::UnsentUi::default(),
+            unsent_edit_dialog: None,
+            unsent_edit_generation: Id::new_v4(),
             quarantine_settings: quarantine::QuarantineSettings::default(),
             unsent_dispatches: BTreeMap::new(),
             dot_outbox_open: false,
@@ -3610,6 +3614,7 @@ impl View {
         self.cancel_direct_option_scope(w, cx);
         #[cfg(all(target_os = "linux", feature = "portal-open"))]
         self.cancel_reader_link_scope(w, cx);
+        self.close_unsent_edit(w, cx);
         self.close_group_links(w, cx);
         self.close_workbench_tool(w, cx);
         self.clean_add_dialog(w, cx);
@@ -10685,6 +10690,7 @@ impl View {
         }
         self.close_workbench_tool(w, cx);
         self.close_group_final_dialog(w, cx);
+        self.close_unsent_edit(w, cx);
         self.close_group_links(w, cx);
         self.close_selected_export(w, cx);
         self.close_metadata_dialog(w, cx);
@@ -16006,6 +16012,7 @@ impl View {
             || self.dot_batch_dialog.is_some()
             || self.group_final_dialog.is_some()
             || self.group_links_dialog.is_some()
+            || self.unsent_edit_dialog.is_some()
             || self.room_caps_dialog.is_some()
             || self.room_rename_dialog.is_some()
             || self.room_move_dialog.is_some()
@@ -16247,6 +16254,7 @@ impl View {
             self.stop_dot_watch();
         }
         if self.dot_pane != pane {
+            self.close_unsent_edit(w, cx);
             self.cancel_direct_task_scope(w, cx);
             self.cancel_direct_option_scope(w, cx);
             #[cfg(all(target_os = "linux", feature = "portal-open"))]
@@ -18373,6 +18381,7 @@ impl Render for View {
         let group_find_paint = self.sync_group_find(cx);
         self.sync_virtual_group();
         self.invalidate_group_links(window, cx);
+        self.invalidate_unsent_edit(window, cx);
         self.reconcile_mention_keyboard(window, cx);
         self.reconcile_slash_keyboard(window, cx);
         let center = if self.app_settings_open {

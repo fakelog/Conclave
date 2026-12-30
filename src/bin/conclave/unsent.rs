@@ -3,6 +3,8 @@
 use super::*;
 use conclave::dot_unsent::{QueueMove, QueueReview};
 use gpui_kit::component::{ActiveTheme, WindowExt as _};
+#[path = "unsent_edit.rs"]
+pub(crate) mod unsent_edit;
 
 #[derive(Clone, PartialEq, Eq)]
 struct UnsentSendAction {
@@ -55,6 +57,9 @@ impl View {
         id: Id,
         cx: &Context<Self>,
     ) -> Option<&'static str> {
+        if self.unsent_edit_dialog.is_some() {
+            return Some("Finish or cancel the local unsent edit first");
+        }
         let Some(a) = self.unsent_account(id) else {
             return Some("Queue is available only in direct Dot chat");
         };
@@ -126,6 +131,13 @@ impl View {
         self.enqueue_unsent_current(id, w, cx);
     }
     fn enqueue_unsent_current(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.unsent_edit_dialog.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+        {
+            return false;
+        }
         if !self.restored_draft_send_ok(cx) {
             return false;
         }
@@ -184,6 +196,7 @@ impl View {
     }
     fn open_unsent_review(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if !self.unsent_ui.open
+            || self.unsent_edit_dialog.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || w.has_active_prompt()
@@ -213,7 +226,8 @@ impl View {
         cx.notify();
     }
     fn move_unsent(&mut self, id: Id, item: Id, direction: QueueMove, cx: &mut Context<Self>) {
-        if self.unsent_account(id).is_none() || self.vault_busy {
+        if self.unsent_account(id).is_none() || self.vault_busy || self.unsent_edit_dialog.is_some()
+        {
             return;
         }
         self.unsent_ui.review = None;
@@ -228,7 +242,8 @@ impl View {
         cx.notify();
     }
     fn copy_unsent(&mut self, id: Id, item: Id, cx: &mut Context<Self>) {
-        if self.unsent_account(id).is_none() || self.vault_busy {
+        if self.unsent_account(id).is_none() || self.vault_busy || self.unsent_edit_dialog.is_some()
+        {
             return;
         }
         if let Some(item) = self
@@ -244,7 +259,8 @@ impl View {
         }
     }
     fn cancel_unsent(&mut self, id: Id, item: Id, cx: &mut Context<Self>) {
-        if self.unsent_account(id).is_none() || self.vault_busy {
+        if self.unsent_account(id).is_none() || self.vault_busy || self.unsent_edit_dialog.is_some()
+        {
             return;
         }
         self.unsent_ui.review = None;
@@ -265,6 +281,7 @@ impl View {
         cx: &mut App,
     ) -> bool {
         self.unsent_ui.open
+            && self.unsent_edit_dialog.is_none()
             && self.profile_switch_route_generation == action.navigation
             && self.app_settings_scope_generation == action.settings
             && self.dot_pane == action.pane
@@ -390,6 +407,21 @@ impl View {
         })
         .detach();
     }
+    fn toggle_unsent_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.unsent_edit_dialog.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+        {
+            return false;
+        }
+        self.close_unsent_edit(w, cx);
+        self.unsent_ui.open = !self.unsent_ui.open;
+        self.unsent_ui.review = None;
+        self.unsent_ui.cancel = None;
+        cx.notify();
+        true
+    }
     pub(super) fn unsent_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self
             .data
@@ -412,11 +444,8 @@ impl View {
                     if self.unsent_ui.open { "Hide" } else { "Show" }
                 ))
                 .aria_expanded(self.unsent_ui.open)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.unsent_ui.open = !this.unsent_ui.open;
-                    this.unsent_ui.review = None;
-                    this.unsent_ui.cancel = None;
-                    cx.notify();
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.toggle_unsent_panel(w, cx);
                 })),
         );
         if !self.unsent_ui.open {
@@ -430,12 +459,14 @@ impl View {
                 let key=item.id();
                 let invalid=item.route_invalidated();
                 let cancel=self.unsent_ui.cancel==Some((id,key));
+                let edit=self.unsent_edit_button(item,cx);
                 v_flex().id(SharedString::from(format!("unsent-row-{key}"))).gap_1().border_1().border_color(cx.theme().border).rounded_md().p_2()
                     .child(div().text_xs().child(format!("{} • {}",ix+1,if invalid {"Target changed; cannot send"}else{"Unsent locally"})))
                     .child(div().text_sm().child(item.text().chars().take(180).collect::<String>()))
                     .child(h_flex().gap_1().flex_wrap()
                         .child(Button::new(SharedString::from(format!("unsent-up-{key}"))).small().ghost().label("Up").disabled(ix==0||self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.move_unsent(id,key,QueueMove::Up,cx))))
                         .child(Button::new(SharedString::from(format!("unsent-down-{key}"))).small().ghost().label("Down").disabled(ix+1==count||self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.move_unsent(id,key,QueueMove::Down,cx))))
+                        .when_some(edit,|p,b|p.child(b))
                         .child(Button::new(SharedString::from(format!("unsent-copy-{key}"))).small().ghost().label("Copy text").disabled(self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.copy_unsent(id,key,cx))))
                         .child(Button::new(SharedString::from(format!("unsent-cancel-{key}"))).small().label(if cancel{"Confirm remove unsent"}else{"Remove"}).disabled(self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.cancel_unsent(id,key,cx))))
                         .when(cancel,|p|p.child(Button::new(SharedString::from(format!("unsent-keep-{key}"))).small().ghost().label("Keep").on_click(cx.listener(|this,_,_,cx|{this.unsent_ui.cancel=None;cx.notify();})))))
