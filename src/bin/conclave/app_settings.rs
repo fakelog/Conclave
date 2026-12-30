@@ -1,7 +1,7 @@
 //! The actual GPUI Kit Settings component owns navigation, search, resize and
 //! group scrolling. Domain action handlers and exact account pins remain ours.
 use super::*;
-use conclave::room_ownership::RoomOwner;
+use conclave::{build_identity::BuildIdentity, room_ownership::RoomOwner};
 use gpui_kit::component::{
     ActiveTheme as _,
     group_box::GroupBoxVariant,
@@ -1215,7 +1215,35 @@ impl View {
                     ),
             )
     }
+    fn copy_build_info(
+        &mut self,
+        pin: &SettingsScopePin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        if !self.app_settings_open
+            || pin.page != AppSettingsPage::General
+            || self.app_settings_scope_pin(cx) != *pin
+            || self.vault_busy
+            || !w.is_window_active()
+            || !self.shortcut_focus.contains_focused(w, cx)
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+        {
+            return false;
+        }
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            BuildIdentity::compiled().line("Conclave"),
+        ));
+        true
+    }
+
     fn settings_general_page(&self, weak: &WeakEntity<View>, cx: &App) -> SettingPage {
+        let about_weak = weak.clone();
+        let about_scope = self.app_settings_scope_pin(cx);
+        let identity = BuildIdentity::compiled();
         let prompt_weak = weak.clone();
         let meta_weak = weak.clone();
         let notice_value = weak.clone();
@@ -1307,8 +1335,19 @@ impl View {
                     .description("Desktop support and delivery depend on your system; no provider connection is made.")
                     .keywords(["General & Security","notifications","desktop","test"])))
             .group(SettingGroup::new().title("About")
-                .item(SettingItem::new("Current version",SettingField::render(|_,_,_|div().text_sm().child(format!("Conclave {}",env!("CARGO_PKG_VERSION")))))
-                    .id("settings-current-version").keywords(["General & Security","version","about"])))
+                .item(SettingItem::new("Current version",SettingField::render(move|_,_,_|div().text_sm().child(format!("Conclave {}",identity.version()))))
+                    .id("settings-current-version").keywords(["General & Security","version","about","build info"]))
+                .item(SettingItem::new("Build source",SettingField::render(move|_,_,app|{
+                    let disabled=about_weak.upgrade().is_none_or(|e|e.read(app).vault_busy);
+                    let pin=about_scope.clone();
+                    let source=identity.source_sha().unwrap_or("unrecorded");
+                    h_flex().flex_wrap().gap_2()
+                        .child(div().id("settings-build-source-value").test_support().text_sm().child(source.test_text(source)))
+                        .child(Button::new("settings-copy-build-info").small().label("Copy build info").disabled(disabled)
+                            .on_click(settings_click(&about_weak, move|view,w,cx|{view.copy_build_info(&pin,w,cx);})))
+                })).id("settings-build-source").layout(Axis::Vertical)
+                    .description("Recorded at build time, not a signature.")
+                    .keywords(["General & Security","version","about","build info","source","SHA"])))
             .group(SettingGroup::new().title("Credential security")
                 .item(SettingItem::new("Export sanitized workspace metadata",SettingField::render(move|_,_,app|{
                     let disabled=!cfg!(target_os="linux")||meta_weak.upgrade().is_none_or(|e|e.read(app).vault_busy);
