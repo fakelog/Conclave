@@ -1196,4 +1196,212 @@ mod tests {
         assert_eq!(std::fs::read(store.path()).unwrap(), before);
         assert!(state.native_journal.is_empty());
     }
+
+    #[test]
+    fn manual_native_thread_marker_pause_is_exact_and_preserves_original_error() {
+        use crate::{dot_native::NativeThreadObservation, schedule::Schedule};
+        for case in [
+            "challenge",
+            "generic403",
+            "success",
+            "zero",
+            "stale-disk",
+            "zero-stale",
+        ] {
+            let (_dir, store, mut state, id) = fixture();
+            let account = state.account(id).unwrap().clone();
+            let mut other = account.clone();
+            other.id = Id::new_v4();
+            other.remote_room = Some("fixture-other-room".into());
+            state.add_account(other.clone()).unwrap();
+            let first = state
+                .add_schedule(
+                    Schedule::new(account.clone(), "first", "prompt", 0, 1, Some(10)).unwrap(),
+                )
+                .unwrap();
+            let second = state
+                .add_schedule(Schedule::new(other, "second", "prompt", 0, 1, Some(10)).unwrap())
+                .unwrap();
+            if case.starts_with("zero") {
+                state.pause_schedule(first).unwrap();
+            }
+            store.save(&state).unwrap();
+            let worker =
+                NativeCliWorker::capture(&state, &account, "synthetic-native-manual-token")
+                    .unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            let mut external_bytes = Vec::new();
+            let mut calls = 0;
+            let result = execute_native_thread_operation(
+                &mut state,
+                &store,
+                &worker,
+                |captured, secret, cancel| {
+                    calls += 1;
+                    assert_eq!(captured, &account);
+                    assert_eq!(secret, "synthetic-native-manual-token");
+                    assert!(std::ptr::eq(cancel, worker.lease.as_ref()));
+                    assert!(!cancel.load(Ordering::Acquire));
+                    if case.ends_with("stale") || case == "stale-disk" {
+                        let mut disk = raw(&store);
+                        disk.schedules
+                            .iter_mut()
+                            .find(|s| s.id == first)
+                            .unwrap()
+                            .name = "external fixture".into();
+                        external_bytes = serde_json::to_vec(&disk).unwrap();
+                        std::fs::write(store.path(), &external_bytes).unwrap();
+                    }
+                    match case {
+                        "generic403" => Err(Error::Http(403)),
+                        "success" => Ok(NativeThreadObservation {
+                            target: NativeThreadTarget::new(captured, "fixture-native-thread")
+                                .unwrap(),
+                            status: "idle".into(),
+                        }),
+                        _ => Err(Error::DotChallenge),
+                    }
+                },
+            );
+            assert_eq!(calls, 1);
+            match case {
+                "generic403" => assert!(matches!(result, Err(Error::Http(403)))),
+                "success" => assert_eq!(result.unwrap().status, "idle"),
+                _ => assert!(matches!(result, Err(Error::DotChallenge))),
+            }
+            let bytes = std::fs::read(store.path()).unwrap();
+            if case.ends_with("stale") || case == "stale-disk" {
+                assert_eq!(bytes, external_bytes, "{case}");
+            } else if case != "challenge" {
+                assert_eq!(bytes, before, "{case}");
+            }
+            let durable: Snapshot = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                durable
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == first)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some(),
+                !matches!(case, "challenge" | "zero" | "zero-stale")
+            );
+            assert!(
+                durable
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == second)
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+            assert!(durable.native_journal.is_empty());
+            assert!(durable.messages(id).is_empty());
+            assert!(
+                !String::from_utf8(bytes)
+                    .unwrap()
+                    .contains("synthetic-native-manual-token")
+            );
+        }
+    }
+
+    #[test]
+    fn manual_native_thread_preflight_rejects_foreign_cancelled_or_changed_scope() {
+        use crate::dot_native::NativeThreadObservation;
+        for case in ["foreign-lease", "cancelled", "credential", "route"] {
+            let (_dir, store, mut state, id) = fixture();
+            let account = state.account(id).unwrap().clone();
+            let mut worker =
+                NativeCliWorker::capture(&state, &account, "synthetic-native-manual-token")
+                    .unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            match case {
+                "foreign-lease" => worker.lease = Arc::new(AtomicBool::new(false)),
+                "cancelled" => worker.lease.store(true, Ordering::Release),
+                "credential" => worker
+                    .credentials
+                    .set(id, "replacement-token".into())
+                    .unwrap(),
+                "route" => state.account_mut(id).unwrap().remote_room = Some("changed-room".into()),
+                _ => unreachable!(),
+            }
+            let result: Result<NativeThreadObservation> =
+                execute_native_thread_operation(&mut state, &store, &worker, |_, _, _| {
+                    panic!("must not invoke stale worker")
+                });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(store.path()).unwrap(), before);
+            assert!(state.native_journal.is_empty());
+        }
+    }
+
+    #[test]
+    fn manual_native_challenge_persists_exact_initial_recovery_witness_without_new_claim() {
+        use crate::{
+            dot_native::NativeThreadObservation, dot_native_commit::NativeClaimSpec,
+            schedule::Schedule,
+        };
+        let (dir, store, mut state, id) = fixture();
+        let account = state.account(id).unwrap().clone();
+        let scheduled = state
+            .add_schedule(
+                Schedule::new(account.clone(), "fixture", "prompt", 0, 1, Some(10)).unwrap(),
+            )
+            .unwrap();
+        store.save(&state).unwrap();
+        let claim = store
+            .claim_native_turn(
+                &mut state,
+                NativeClaimSpec {
+                    account: &account,
+                    thread: "fixture-native-thread",
+                    mode: NativeMode::ExistingThread,
+                    model: "fixture-model",
+                    effort: "medium",
+                    prompt: "previous claim",
+                },
+                100,
+            )
+            .unwrap();
+        let record = claim.id();
+        assert_eq!(
+            raw(&store).native_journal.get(record).unwrap().state(),
+            NativeState::Claimed
+        );
+        drop(store);
+        let store = Store::new(dir.path().join("state.json")).lock().unwrap();
+        let mut recovered = store.load().unwrap();
+        assert_eq!(
+            recovered.native_journal.get(record).unwrap().state(),
+            NativeState::Unknown
+        );
+        assert_eq!(
+            raw(&store).native_journal.get(record).unwrap().state(),
+            NativeState::Claimed
+        );
+        assert_eq!(account_for_native(&recovered, id).unwrap(), account);
+        let worker =
+            NativeCliWorker::capture(&recovered, &account, "synthetic-native-manual-token")
+                .unwrap();
+        let result: Result<NativeThreadObservation> =
+            execute_native_thread_operation(&mut recovered, &store, &worker, |_, _, _| {
+                Err(Error::DotChallenge)
+            });
+        assert!(matches!(result, Err(Error::DotChallenge)));
+        let disk = raw(&store);
+        assert_eq!(disk.native_journal.records().len(), 1);
+        assert_eq!(
+            disk.native_journal.get(record).unwrap().state(),
+            NativeState::Unknown
+        );
+        assert!(
+            disk.schedules
+                .iter()
+                .find(|s| s.id == scheduled)
+                .unwrap()
+                .next_at_ms
+                .is_none()
+        );
+        assert!(disk.messages(id).is_empty());
+    }
 }
