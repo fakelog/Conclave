@@ -3354,3 +3354,278 @@ mod tests {
         assert!(once.schedules[0].next_at_ms.is_none());
     }
 }
+
+#[cfg(test)]
+mod direct_run_provenance_tests {
+    use super::*;
+
+    fn fixture() -> (Snapshot, Account, Id) {
+        let mut account = Account::new(
+            "Scheduled fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("schedule-profile".into());
+        account.remote_room = Some("schedule-room".into());
+        let mut snapshot = Snapshot::default();
+        snapshot.add_account(account.clone()).unwrap();
+        let sid = snapshot
+            .add_schedule(
+                Schedule::new(
+                    account.clone(),
+                    "Job fixture",
+                    "Canonical prompt",
+                    0,
+                    1,
+                    Some(2),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        (snapshot, account, sid)
+    }
+    fn claim_accepted(state: &mut Snapshot, sid: Id, now: u64, remote: &str) -> Id {
+        let dispatch = state
+            .claim_schedule(sid, now, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch.run, dispatch.message.id);
+        state
+            .finish_schedule(
+                sid,
+                dispatch.run,
+                Ok(SendOutcome::Accepted {
+                    remote_id: Some(remote.into()),
+                }),
+                now + 1,
+            )
+            .unwrap();
+        dispatch.run
+    }
+    #[test]
+    fn direct_run_provenance_exact_claim_outcomes_and_trigger_types() {
+        let (mut state, account, sid) = fixture();
+        let timed = state
+            .claim_schedule(sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(timed.message.id, timed.run);
+        assert_eq!(
+            direct_run_provenance(&state, account.id),
+            BTreeMap::from([(timed.run, DirectRunProvenance::Scheduled)])
+        );
+        state
+            .finish_schedule(
+                sid,
+                timed.run,
+                Ok(SendOutcome::Accepted {
+                    remote_id: Some("scheduled-receipt".into()),
+                }),
+                MINUTE + 1,
+            )
+            .unwrap();
+        let manual = state
+            .claim_manual_schedule(sid, 2 * MINUTE, false, true)
+            .unwrap();
+        assert_eq!(
+            direct_run_provenance(&state, account.id).get(&manual.run),
+            Some(&DirectRunProvenance::Manual)
+        );
+        state
+            .finish_schedule(sid, manual.run, Err(Error::Transport), 2 * MINUTE + 1)
+            .unwrap();
+        let failed = state
+            .claim_manual_schedule(sid, 3 * MINUTE, false, true)
+            .unwrap();
+        state
+            .finish_schedule(
+                sid,
+                failed.run,
+                Err(Error::Invalid("fixture")),
+                3 * MINUTE + 1,
+            )
+            .unwrap();
+        assert_eq!(
+            state.messages(account.id).last().unwrap().delivery,
+            Delivery::Failed
+        );
+        assert_eq!(
+            direct_run_provenance(&state, account.id),
+            BTreeMap::from([
+                (timed.run, DirectRunProvenance::Scheduled),
+                (manual.run, DirectRunProvenance::Manual),
+                (failed.run, DirectRunProvenance::Manual)
+            ])
+        );
+        // Exact same text/time is insufficient; historical prompt edits are
+        // unrelated to the source attribution of the existing claims.
+        let unrelated = state
+            .append(
+                account.id,
+                Message::new(
+                    Role::User,
+                    "Canonical prompt".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(!direct_run_provenance(&state, account.id).contains_key(&unrelated));
+        state
+            .edit_schedule(sid, "Renamed job", "New prompt")
+            .unwrap();
+        assert_eq!(direct_run_provenance(&state, account.id).len(), 3);
+        // Existing claim outcome/delivery are distinct from remote completion.
+        assert!(
+            state
+                .messages(account.id)
+                .iter()
+                .any(|m| m.id == manual.run && m.delivery == Delivery::Unknown)
+        );
+        assert!(
+            state
+                .messages(account.id)
+                .iter()
+                .any(|m| m.id == timed.run && m.delivery == Delivery::Accepted)
+        );
+        state.validate().unwrap();
+    }
+    #[test]
+    fn direct_run_provenance_skips_non_claim_runs_and_exact_malformed_ledger() {
+        for (now, busy, credential, outcome) in [
+            (3 * MINUTE, false, true, Outcome::Missed),
+            (MINUTE, true, true, Outcome::Busy),
+            (MINUTE, false, false, Outcome::MissingCredential),
+        ] {
+            let (mut state, account, sid) = fixture();
+            assert!(
+                state
+                    .claim_schedule(sid, now, busy, credential)
+                    .unwrap()
+                    .is_none()
+            );
+            let run = state.schedules[0].history[0].clone();
+            assert_eq!(run.outcome, outcome);
+            let mut fabricated = Message::new(
+                Role::User,
+                "Canonical prompt".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            fabricated.id = run.id;
+            state.append(account.id, fabricated).unwrap();
+            assert!(direct_run_provenance(&state, account.id).is_empty());
+        }
+        let (mut state, account, sid) = fixture();
+        let mid = claim_accepted(&mut state, sid, MINUTE, "receipt");
+        let pristine = state.clone();
+        for mutation in 0..13 {
+            let mut s = pristine.clone();
+            match mutation {
+                0 => s.schedules[0].history[0].decision_at_ms = None,
+                1 => s.schedules[0].history[0].decision_at_ms = Some(0),
+                2 => s.schedules[0].history[0].finished_ms = None,
+                3 => s.schedules[0].history[0].outcome = Outcome::Failed,
+                4 => s.schedules[0].history.clear(),
+                5 => s.schedules.clear(),
+                6 => {
+                    s.conversations.get_mut(&account.id).unwrap().messages[0].role = Role::Assistant
+                }
+                7 => {
+                    s.conversations.get_mut(&account.id).unwrap().messages[0].member =
+                        Some(account.id)
+                }
+                8 => {
+                    s.conversations.get_mut(&account.id).unwrap().messages[0].delivery =
+                        Delivery::Unknown
+                }
+                9 => s
+                    .conversations
+                    .get_mut(&account.id)
+                    .unwrap()
+                    .messages
+                    .push(pristine.messages(account.id)[0].clone()),
+                10 => s.schedules.push(pristine.schedules[0].clone()),
+                11 => s.conversations.get_mut(&account.id).unwrap().account = Id::new_v4(),
+                12 => {
+                    s.schedules[0].history[0].manual = true;
+                    s.schedules[0].history[0].decision_at_ms = Some(MINUTE + 1);
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                !direct_run_provenance(&s, account.id).contains_key(&mid),
+                "mutation {mutation}"
+            );
+        }
+        // A duplicate run UUID in another target (even a different otherwise
+        // valid job identity) defeats attribution in the original selected DM.
+        let mut other = account.clone();
+        other.id = Id::new_v4();
+        other.remote_profile = Some("other-profile".into());
+        other.remote_room = Some("other-room".into());
+        state.add_account(other.clone()).unwrap();
+        // Local message UUIDs are scoped to the selected conversation.
+        // The same local ID in another owner cannot acquire this badge.
+        state
+            .append(other.id, pristine.messages(account.id)[0].clone())
+            .unwrap();
+        assert_eq!(
+            direct_run_provenance(&state, account.id).get(&mid),
+            Some(&DirectRunProvenance::Scheduled)
+        );
+        assert!(direct_run_provenance(&state, other.id).is_empty());
+        let mut foreign = pristine.schedules[0].clone();
+        foreign.id = Id::new_v4();
+        foreign.target = other;
+        state.schedules.push(foreign);
+        assert!(direct_run_provenance(&state, account.id).is_empty());
+        assert_eq!(state.messages(account.id), pristine.messages(account.id));
+    }
+    #[test]
+    fn direct_run_provenance_current_direct_owner_exact_route_and_tombstone() {
+        let (mut state, account, sid) = fixture();
+        let mid = claim_accepted(&mut state, sid, MINUTE, "receipt");
+        let pristine = state.clone();
+        assert_eq!(
+            direct_run_provenance(&state, account.id).get(&mid),
+            Some(&DirectRunProvenance::Scheduled)
+        );
+        state.account_lifecycle = serde_json::from_value(
+            serde_json::json!([{"account":account.id,"revision":Id::new_v4(),"state":"archived"}]),
+        )
+        .unwrap();
+        assert!(direct_run_provenance(&state, account.id).is_empty());
+        // Historical ledger has no lifecycle generation; current exact
+        // restored Direct route is eligible for read-only provenance again.
+        state.account_lifecycle = serde_json::from_value(
+            serde_json::json!([{"account":account.id,"revision":Id::new_v4(),"state":"active"}]),
+        )
+        .unwrap();
+        assert_eq!(
+            direct_run_provenance(&state, account.id).get(&mid),
+            Some(&DirectRunProvenance::Scheduled)
+        );
+        state = pristine.clone();
+        state.account_mut(account.id).unwrap().remote_room = Some("changed-room".into());
+        assert!(direct_run_provenance(&state, account.id).is_empty());
+        state = pristine.clone();
+        let mut alias = account.clone();
+        alias.id = Id::new_v4();
+        state.add_account(alias).unwrap();
+        assert!(direct_run_provenance(&state, account.id).is_empty());
+        state = pristine.clone();
+        state
+            .create_owned_room("Group fixture", vec![account.id], crate::RoomMode::Manual)
+            .unwrap();
+        assert!(direct_run_provenance(&state, account.id).is_empty());
+        state = pristine.clone();
+        let tombstone=crate::dot_tombstone::RemoteTombstone::from_wire(&account,&serde_json::json!({"id":"receipt","room_id":"schedule-room","deleted_at":"2026-01-02T00:00:00Z"})).unwrap().unwrap();
+        state.dot_tombstones.insert(&account, tombstone).unwrap();
+        assert!(direct_run_provenance(&state, account.id).is_empty());
+    }
+}
