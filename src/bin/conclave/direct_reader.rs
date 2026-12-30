@@ -1067,6 +1067,26 @@ mod tests {
                 .unwrap();
         }
     }
+    fn link_action_fixture(view: &View, expanded: bool, slot: usize) -> ReaderLinkAction {
+        let reader = view.direct_reader.as_ref().unwrap();
+        let (handle, generation) = if expanded {
+            let modal = reader.expanded.as_ref().unwrap();
+            (Some(modal.handle), modal.links_generation)
+        } else {
+            (None, reader.links_generation)
+        };
+        ReaderLinkAction {
+            origin: ReaderExportOrigin {
+                reader: reader.id,
+                expanded: handle,
+                navigation: view.profile_switch_route_generation,
+                generation: reader.export_generation,
+            },
+            generation,
+            slot,
+            candidate: reader.links[slot].clone(),
+        }
+    }
     fn exercise(width: f32, height: f32, retained: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
@@ -1090,7 +1110,7 @@ mod tests {
             )
             .unwrap();
         let text = format!(
-            "# Exact reader report\n\n**Literal content** [not fetched](https://example.invalid/no-request)\n\n{}",
+            "# Exact reader report\n\n**Literal content** [not fetched](https://example.invalid/no-request)\n\n[other label](https://example.invalid/another) [signed](https://example.invalid/download?signature=synthetic)\n\n{}",
             "Local line with text and @mention.\n".repeat(90)
         );
         let message = state
@@ -1272,6 +1292,79 @@ mod tests {
                     cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
                     Some(text.as_str())
                 );
+                w.scroll(
+                    "direct-reader-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                    cx,
+                );
+                let body_offset = view
+                    .read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .scroll
+                    .offset();
+                assert!(body_offset.y < px(0.));
+                w.click("direct-reader-links", cx);
+                w.render_frame(cx);
+                assert!(w.find("direct-reader-links-body").visible());
+                assert!(w.find("direct-reader-link-copy-0").visible());
+                assert!(w.find("direct-reader-link-copy-1").visible());
+                assert!(w.try_find("direct-reader-link-copy-2").is_none());
+                assert_eq!(view.read(cx).direct_reader.as_ref().unwrap().links.len(), 2);
+                assert!(
+                    texts(w)
+                        .iter()
+                        .any(|node| node.text() == "https://example.invalid/no-request")
+                );
+                assert!(
+                    texts(w)
+                        .iter()
+                        .any(|node| node.text() == "https://example.invalid/another")
+                );
+                let stale = link_action_fixture(view.read(cx), false, 0);
+                cx.write_to_clipboard(ClipboardItem::new_string("side-link-sentinel".into()));
+                w.click("direct-reader-link-copy-0", cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("https://example.invalid/no-request")
+                );
+                w.click("direct-reader-source", cx);
+                w.render_frame(cx);
+                assert_eq!(
+                    view.read(cx)
+                        .direct_reader
+                        .as_ref()
+                        .unwrap()
+                        .scroll
+                        .offset(),
+                    body_offset
+                );
+                cx.write_to_clipboard(ClipboardItem::new_string("mode-sentinel".into()));
+                view.update(cx, |v, cx| assert!(!v.copy_reader_link(&stale, w, cx)));
+                w.click("direct-reader-links", cx);
+                w.render_frame(cx);
+                view.update(cx, |v, cx| assert!(!v.copy_reader_link(&stale, w, cx)));
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("mode-sentinel")
+                );
+                w.click("direct-reader-link-copy-1", cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("https://example.invalid/another")
+                );
+                w.click("direct-reader-source", cx);
+                w.render_frame(cx);
+                assert_eq!(
+                    view.read(cx)
+                        .direct_reader
+                        .as_ref()
+                        .unwrap()
+                        .scroll
+                        .offset(),
+                    body_offset
+                );
                 id
             })
             .unwrap();
@@ -1402,6 +1495,76 @@ mod tests {
             assert_eq!(
                 cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
                 Some(text.as_str())
+            );
+            let expanded_offset = view
+                .read(cx)
+                .direct_reader
+                .as_ref()
+                .unwrap()
+                .expanded
+                .as_ref()
+                .unwrap()
+                .scroll
+                .offset();
+            w.click("expanded-reader-links", cx);
+            w.render_frame(cx);
+            assert!(w.find("expanded-reader-links-body").visible());
+            assert!(w.find("expanded-reader-link-copy-1").visible());
+            let stale = link_action_fixture(view.read(cx), true, 1);
+            let cover = w.open_dialog(cx, |dialog, _, _| {
+                dialog
+                    .title("Link cover fixture")
+                    .child(div().child("Covered"))
+            });
+            w.render_frame(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("link-cover-sentinel".into()));
+            view.update(cx, |v, cx| assert!(!v.copy_reader_link(&stale, w, cx)));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("link-cover-sentinel")
+            );
+            w.close_dialog_by_id(cover, cx);
+            w.render_frame(cx);
+            w.click("expanded-reader-link-copy-1", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("https://example.invalid/another")
+            );
+            w.click("expanded-reader-layout", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .expanded
+                    .as_ref()
+                    .unwrap()
+                    .scroll
+                    .offset(),
+                expanded_offset
+            );
+            w.click("expanded-reader-links", cx);
+            w.render_frame(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("expanded-mode-sentinel".into()));
+            view.update(cx, |v, cx| assert!(!v.copy_reader_link(&stale, w, cx)));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("expanded-mode-sentinel")
+            );
+            w.click("expanded-reader-layout", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .expanded
+                    .as_ref()
+                    .unwrap()
+                    .scroll
+                    .offset(),
+                expanded_offset
             );
             assert_eq!(
                 view.read(cx).composer.read(cx).value().as_str(),
@@ -1594,6 +1757,33 @@ mod tests {
                 v.close_direct_reader(reader_id, w, cx);
                 assert!(v.direct_reader.is_some());
                 let current_id = v.direct_reader.as_ref().unwrap().id;
+                v.set_direct_reader_mode(current_id, ReaderMode::Links, w, cx);
+                let old_route_link = link_action_fixture(v, false, 0);
+                // Navigate away and back without changing the source row. A
+                // fresh reader cannot reuse a link action from the old route.
+                v.navigate(Selection::Workspace, w, cx);
+                assert!(v.direct_reader.is_none());
+                v.navigate(Selection::Account(account), w, cx);
+                let same_row = v
+                    .direct_copy_action(account, cx)
+                    .unwrap()
+                    .pin(
+                        v.data
+                            .messages(account)
+                            .iter()
+                            .find(|m| m.id == message)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                assert!(v.open_direct_reader(&same_row, w, cx));
+                let current_id = v.direct_reader.as_ref().unwrap().id;
+                v.set_direct_reader_mode(current_id, ReaderMode::Links, w, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("route-sentinel".into()));
+                assert!(!v.copy_reader_link(&old_route_link, w, cx));
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("route-sentinel")
+                );
                 assert!(v.open_expanded_reader(current_id, w, cx));
                 let modal = v
                     .direct_reader
@@ -1603,6 +1793,8 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .handle;
+                v.set_expanded_reader_mode(current_id, modal, ReaderMode::Links, w, cx);
+                let stale_link = link_action_fixture(v, true, 0);
                 // Same UUID content mutation invalidates both reader surfaces
                 // before the next paint and rejects the old modal and Read callbacks.
                 v.data
@@ -1615,6 +1807,12 @@ mod tests {
                     .unwrap()
                     .text = "Changed exact row".into();
                 assert!(!v.copy_expanded_reader(current_id, modal, w, cx));
+                cx.write_to_clipboard(ClipboardItem::new_string("mutation-sentinel".into()));
+                assert!(!v.copy_reader_link(&stale_link, w, cx));
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("mutation-sentinel")
+                );
                 cx.notify();
             });
             w.render_frame(cx);
@@ -1635,6 +1833,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!(v.open_direct_reader(&fresh, w, cx));
+                assert!(v.direct_reader.as_ref().unwrap().links.is_empty());
                 v.navigate(Selection::Workspace, w, cx);
                 assert!(v.direct_reader.is_none());
                 v.navigate(Selection::Account(account), w, cx);
