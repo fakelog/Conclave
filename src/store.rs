@@ -5,10 +5,11 @@ use rustix::fs::{self as at, AtFlags, FileType, Mode, OFlags};
 #[cfg(not(target_os = "linux"))]
 use std::fs::OpenOptions;
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 pub const MAX_STORE_BYTES: u64 = 32 * 1024 * 1024;
@@ -69,14 +70,89 @@ fn prior_option_journal(raw: &[u8]) -> Result<crate::dot_option_send::OptionSend
     Ok(journal)
 }
 
+fn exact_option_snapshot(raw: &[u8], expected: &Snapshot) -> Result<Snapshot> {
+    let persisted: Snapshot = serde_json::from_slice(raw).map_err(|_| Error::Local)?;
+    persisted.validate()?;
+    crate::room_projected_provenance::validate_persisted_contents(&persisted)?;
+    // Recovered state may be saved explicitly first. A stale prior
+    // snapshot is never authority to append or admit a reservation.
+    if serde_json::to_vec(&persisted).map_err(|_| Error::Local)?
+        != serde_json::to_vec(expected).map_err(|_| Error::Local)?
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(persisted)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionAdmissionState {
+    Active(Uuid),
+    Retired,
+}
+#[derive(Default)]
+struct MetadataCommit {
+    option_admissions: BTreeMap<Uuid, OptionAdmissionState>,
+}
+
+/// Private, non-cloneable session lease. The mirrored Store is private and
+/// holds the *same* file objects, mutex and instance; it keeps the actual
+/// workspace OS lock alive until the last admitted owner is dropped.
+pub(crate) struct OptionWorkerLease {
+    store: Store,
+    request: Uuid,
+    nonce: Uuid,
+}
+impl OptionWorkerLease {
+    fn belongs_to(&self, store: &Store) -> bool {
+        self.store.instance == store.instance && Arc::ptr_eq(&self.store.commit, &store.commit)
+    }
+    pub(crate) fn check_durable(
+        &self,
+        claim: &crate::dot_option_send::OptionSendClaim,
+    ) -> Result<()> {
+        let commit = self.store.commit.lock().map_err(|_| Error::Local)?;
+        self.store.require_lock()?;
+        if commit.option_admissions.get(&self.request)
+            != Some(&OptionAdmissionState::Active(self.nonce))
+            || claim.request_id() != self.request
+            || !claim.belongs_to_store(self.store.instance)
+        {
+            return Err(Error::Conflict);
+        }
+        let raw = self
+            .store
+            .read_locked_bytes(MAX_STORE_BYTES)?
+            .ok_or(Error::Conflict)?;
+        let journal = prior_option_journal(&raw)?;
+        journal.require_successor(&journal, false)?;
+        if !claim.matches_persisted_journal(&journal) {
+            return Err(Error::Conflict);
+        }
+        self.store.require_lock()
+    }
+}
+impl Drop for OptionWorkerLease {
+    fn drop(&mut self) {
+        // Retire the exact nonce even if a caller unwinds. There is no disk
+        // write in Drop: durable Claimed remains available for normal
+        // conservative recovery, but this Store can never re-admit it.
+        let mut commit = self.store.commit.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = commit.option_admissions.get_mut(&self.request)
+            && *entry == OptionAdmissionState::Active(self.nonce)
+        {
+            *entry = OptionAdmissionState::Retired;
+        }
+    }
+}
+
 pub struct Store {
     path: PathBuf,
     // Serialize metadata read/check/replace even through shared &Store.
-    commit: Mutex<()>,
+    commit: Arc<Mutex<MetadataCommit>>,
     instance: Uuid,
-    lease: Option<fs::File>,
+    lease: Option<Arc<fs::File>>,
     #[cfg(target_os = "linux")]
-    directory: Option<fs::File>,
+    directory: Option<Arc<fs::File>>,
 }
 impl Store {
     pub fn default_path() -> Result<Self> {
@@ -99,7 +175,7 @@ impl Store {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            commit: Mutex::new(()),
+            commit: Arc::new(Mutex::new(MetadataCommit::default())),
             instance: Uuid::new_v4(),
             lease: None,
             #[cfg(target_os = "linux")]
@@ -162,7 +238,7 @@ impl Store {
                 return Err(Error::Local);
             }
             lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
-            self.lease = Some(lease);
+            self.lease = Some(Arc::new(lease));
         }
         Ok(self)
     }
@@ -216,18 +292,18 @@ impl Store {
             return Err(Error::Local);
         }
         lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
-        self.lease = Some(lease);
-        self.directory = Some(directory);
+        self.lease = Some(Arc::new(lease));
+        self.directory = Some(Arc::new(directory));
         self.require_lock()?;
         Ok(())
     }
 
     pub(crate) fn require_lock(&self) -> Result<()> {
-        let lease = self.lease.as_ref().ok_or(Error::WorkspaceLocked)?;
+        let lease = self.lease.as_deref().ok_or(Error::WorkspaceLocked)?;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
-            let directory = self.directory.as_ref().ok_or(Error::WorkspaceLocked)?;
+            let directory = self.directory.as_deref().ok_or(Error::WorkspaceLocked)?;
             let parent = self.path.parent().ok_or(Error::Local)?;
             let current_parent = fs::symlink_metadata(parent).map_err(|_| Error::Local)?;
             let held_parent = directory.metadata().map_err(|_| Error::Local)?;
@@ -271,7 +347,7 @@ impl Store {
         self.require_lock()?;
         #[cfg(target_os = "linux")]
         let opened = {
-            let directory = self.directory.as_ref().ok_or(Error::WorkspaceLocked)?;
+            let directory = self.directory.as_deref().ok_or(Error::WorkspaceLocked)?;
             let name = self.path.file_name().ok_or(Error::Local)?;
             Self::check_regular_at(directory, name)?;
             at::openat(
@@ -403,6 +479,89 @@ impl Store {
         self.save_metadata(s, None)
     }
 
+    fn option_worker_store(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            commit: self.commit.clone(),
+            instance: self.instance,
+            lease: self.lease.clone(),
+            #[cfg(target_os = "linux")]
+            directory: self.directory.clone(),
+        }
+    }
+
+    /// Register a single session-local worker lease only against the actual
+    /// current durable claim and exact whole Snapshot. No transport occurs.
+    pub(crate) fn register_option_worker(
+        &self,
+        expected: &Snapshot,
+        claim: &crate::dot_option_send::OptionSendClaim,
+    ) -> Result<OptionWorkerLease> {
+        // The current directory/inode identity check is Linux-specific.
+        // Other platforms remain unsupported for this admission boundary.
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Unsupported);
+        }
+        let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
+        self.require_lock()?;
+        if !claim.belongs_to_store(self.instance)
+            || commit.option_admissions.contains_key(&claim.request_id())
+        {
+            return Err(Error::Conflict);
+        }
+        if commit.option_admissions.len() >= crate::dot_option_send::MAX_OPTION_ATTEMPTS {
+            return Err(Error::Limit);
+        }
+        let raw = self
+            .read_locked_bytes(MAX_STORE_BYTES)?
+            .ok_or(Error::Conflict)?;
+        let persisted = exact_option_snapshot(&raw, expected)?;
+        if !claim.matches_persisted_journal(&persisted.option_send_journal) {
+            return Err(Error::Conflict);
+        }
+        self.require_lock()?;
+        let store = self.option_worker_store();
+        let request = claim.request_id();
+        let nonce = Uuid::new_v4();
+        // Register only after every fallible check. Do not construct a
+        // dropping worker until after releasing the mutex: its Drop
+        // acquires this same shared mutex.
+        commit
+            .option_admissions
+            .insert(request, OptionAdmissionState::Active(nonce));
+        drop(commit);
+        Ok(OptionWorkerLease {
+            store,
+            request,
+            nonce,
+        })
+    }
+
+    /// Complete only this exact lease, holding the commit mutex across the
+    /// durable comparison/replacement and retirement. Errors leave durable
+    /// Claimed for recovery, and RAII retires the in-memory admission.
+    pub(crate) fn finish_option_worker(
+        &self,
+        prior: &Snapshot,
+        s: &Snapshot,
+        worker: &OptionWorkerLease,
+    ) -> Result<()> {
+        if !worker.belongs_to(self) {
+            return Err(Error::Conflict);
+        }
+        let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
+        if commit.option_admissions.get(&worker.request)
+            != Some(&OptionAdmissionState::Active(worker.nonce))
+        {
+            return Err(Error::Conflict);
+        }
+        self.save_metadata_locked(s, Some((prior, false)), &commit, Some(worker.request))?;
+        commit
+            .option_admissions
+            .insert(worker.request, OptionAdmissionState::Retired);
+        Ok(())
+    }
+
     pub(crate) fn option_claim_store_identity(&self) -> Result<Uuid> {
         self.require_lock()?;
         Ok(self.instance)
@@ -421,7 +580,17 @@ impl Store {
     }
 
     fn save_metadata(&self, s: &Snapshot, expected: Option<(&Snapshot, bool)>) -> Result<()> {
-        let _commit = self.commit.lock().map_err(|_| Error::Local)?;
+        let commit = self.commit.lock().map_err(|_| Error::Local)?;
+        self.save_metadata_locked(s, expected, &commit, None)
+    }
+
+    fn save_metadata_locked(
+        &self,
+        s: &Snapshot,
+        expected: Option<(&Snapshot, bool)>,
+        commit: &MetadataCommit,
+        finishing: Option<Uuid>,
+    ) -> Result<()> {
         self.require_lock()?;
         s.validate()?;
         crate::room_projected_provenance::validate_persisted_contents(s)?;
@@ -432,17 +601,7 @@ impl Store {
         let prior = self.read_locked_bytes(MAX_STORE_BYTES)?;
         let old = match (prior, expected) {
             (Some(raw), Some((expected, _))) => {
-                let persisted: Snapshot = serde_json::from_slice(&raw).map_err(|_| Error::Local)?;
-                persisted.validate()?;
-                crate::room_projected_provenance::validate_persisted_contents(&persisted)?;
-                // Recovered state may be saved explicitly first. A stale
-                // prior snapshot is never authority to append a reservation.
-                if serde_json::to_vec(&persisted).map_err(|_| Error::Local)?
-                    != serde_json::to_vec(expected).map_err(|_| Error::Local)?
-                {
-                    return Err(Error::Conflict);
-                }
-                persisted.option_send_journal
+                exact_option_snapshot(&raw, expected)?.option_send_journal
             }
             (Some(raw), None) => prior_option_journal(&raw)?,
             (None, Some((expected, append)))
@@ -456,6 +615,25 @@ impl Store {
             &s.option_send_journal,
             expected.is_some_and(|(_, append)| append),
         )?;
+        // A live worker owns its exact Claimed record until completion or
+        // drop. Even a valid recovered Snapshot cannot retire it in a
+        // different save; unrelated prefix-preserving saves remain legal.
+        for (request, admission) in &commit.option_admissions {
+            if !matches!(admission, OptionAdmissionState::Active(_)) {
+                continue;
+            }
+            let wanted = if finishing == Some(*request) {
+                crate::dot_option_send::OptionSendState::Unknown
+            } else {
+                crate::dot_option_send::OptionSendState::Claimed
+            };
+            if old.state_for_request(*request)
+                != Some(crate::dot_option_send::OptionSendState::Claimed)
+                || s.option_send_journal.state_for_request(*request) != Some(wanted)
+            {
+                return Err(Error::Conflict);
+            }
+        }
         self.replace_locked_bytes(&b)
     }
 
@@ -511,7 +689,7 @@ impl Store {
         // can still affect the original directory; this is not a hostile
         // directory-mutation sandbox.
         self.require_lock()?;
-        let directory = self.directory.as_ref().ok_or(Error::WorkspaceLocked)?;
+        let directory = self.directory.as_deref().ok_or(Error::WorkspaceLocked)?;
         let name = self.path.file_name().ok_or(Error::Local)?;
         Self::check_regular_at(directory, name)?;
         let tmp = format!(".conclave-{}.tmp", Uuid::new_v4());

@@ -230,6 +230,13 @@ impl OptionSendJournal {
     pub(crate) fn contains_request(&self, request: Id) -> bool {
         self.records.iter().any(|r| r.request == request)
     }
+    pub(crate) fn state_for_request(&self, request: Id) -> Option<OptionSendState> {
+        self.records
+            .iter()
+            .find(|r| r.request == request)
+            .map(|r| r.state)
+    }
+
     fn reserved(&self, room: &str, profile: &str) -> bool {
         self.records
             .iter()
@@ -428,6 +435,14 @@ impl OptionSendClaim {
     pub fn request_id(&self) -> Id {
         self.record.request
     }
+    pub(crate) fn belongs_to_store(&self, store: Id) -> bool {
+        self.store == store
+    }
+    pub(crate) fn matches_persisted_journal(&self, journal: &OptionSendJournal) -> bool {
+        self.record.state == OptionSendState::Claimed
+            && journal.records.iter().any(|record| record == &self.record)
+    }
+
     pub fn matches_current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
         state
             .option_send_journal
@@ -440,6 +455,41 @@ impl OptionSendClaim {
                 .get(self.record.account)
                 .is_some_and(|s| s.as_str() == self.credential.as_str())
     }
+}
+
+/// Consumed, one-shot worker admission for the same local durable claim.
+/// No transport API exists in this phase. The private Store mirror keeps
+/// the workspace lock alive and fences recovery until the lease is retired.
+pub struct OptionSendAdmission {
+    claim: OptionSendClaim,
+    worker: crate::store::OptionWorkerLease,
+}
+impl OptionSendAdmission {
+    pub fn request_id(&self) -> Id {
+        self.claim.request_id()
+    }
+
+    /// Recheck actual durable claim and lease, not just a retained local
+    /// Snapshot. The caller still owns its local UI/credential cancellation
+    /// guard. This is not a provider request or receipt.
+    pub fn check_durable(&self) -> Result<()> {
+        self.worker.check_durable(&self.claim)
+    }
+}
+
+fn unknown_successor(state: &Snapshot, claim: &OptionSendClaim) -> Result<Snapshot> {
+    let mut next = state.clone();
+    let record = next
+        .option_send_journal
+        .records
+        .iter_mut()
+        .find(|record| **record == claim.record)
+        .ok_or(Error::Conflict)?;
+    if record.state != OptionSendState::Claimed {
+        return Err(Error::Conflict);
+    }
+    record.state = OptionSendState::Unknown;
+    Ok(next)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +543,45 @@ impl Store {
             store,
         })
     }
+    /// Consume exactly one local claim and register its durable worker
+    /// lease. No remote access, retry or worker transport is implemented.
+    /// The caller supplies current in-memory conflicting worker leases.
+    pub fn admit_option_selection(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        claim: OptionSendClaim,
+        blocked: &BTreeSet<Id>,
+    ) -> Result<OptionSendAdmission> {
+        if blocked.contains(&claim.record.account)
+            || !claim.matches_current(state, credentials)
+            || !claim.belongs_to_store(self.option_claim_store_identity()?)
+        {
+            return Err(Error::Conflict);
+        }
+        let worker = self.register_option_worker(state, &claim)?;
+        Ok(OptionSendAdmission { claim, worker })
+    }
+
+    /// Consume the admitted lease and retire exactly its durable claim as
+    /// Unknown. The special Store transition is atomic with lease retirement;
+    /// failure leaves the durable reservation for conservative recovery.
+    pub fn finish_admitted_option_selection_unknown(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        admission: OptionSendAdmission,
+    ) -> Result<OptionSendCompletion> {
+        let current_scope = admission.claim.matches_current(state, credentials);
+        let next = unknown_successor(state, &admission.claim)?;
+        self.finish_option_worker(state, &next, &admission.worker)?;
+        *state = next;
+        Ok(OptionSendCompletion {
+            state: OptionSendState::Unknown,
+            current_scope,
+        })
+    }
+
     /// Retire only this exact reservation, even if its local scope is stale.
     /// No successful receipt can be manufactured by a local caller.
     pub fn finish_option_selection_unknown(
@@ -505,17 +594,7 @@ impl Store {
             return Err(Error::Conflict);
         }
         let current_scope = claim.matches_current(state, credentials);
-        let mut next = state.clone();
-        let record = next
-            .option_send_journal
-            .records
-            .iter_mut()
-            .find(|record| **record == claim.record)
-            .ok_or(Error::Conflict)?;
-        if record.state != OptionSendState::Claimed {
-            return Err(Error::Conflict);
-        }
-        record.state = OptionSendState::Unknown;
+        let next = unknown_successor(state, &claim)?;
         self.save_option_finish(state, &next)?;
         *state = next;
         Ok(OptionSendCompletion {
