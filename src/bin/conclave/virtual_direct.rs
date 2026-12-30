@@ -1659,3 +1659,408 @@ mod passive_picker_tests {
         assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod schedule_provenance_tests {
+    use super::*;
+    use gpui_kit::{base::test_support::texts, test::TestWindowExt};
+    use std::{cell::RefCell, rc::Rc};
+    const TIMED: &str = "Canonical timed prompt";
+    const MANUAL: &str = "Canonical manual prompt";
+    #[::core::prelude::v1::test]
+    fn native_direct_schedule_provenance_exact_claim_and_ledger_invalidation() {
+        for retained in [false, true] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Schedule fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("schedule-profile".into());
+        account.remote_room = Some("schedule-room".into());
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        if retained {
+            for n in 0..600 {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::User,
+                        format!("Earlier cached {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let timed_job = data
+            .add_schedule(
+                conclave::schedule::Schedule::new(
+                    account.clone(),
+                    "Timed fixture",
+                    TIMED,
+                    0,
+                    1,
+                    Some(2),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let timed = data
+            .claim_schedule(timed_job, 60000, false, true)
+            .unwrap()
+            .unwrap();
+        data.finish_schedule(
+            timed_job,
+            timed.run,
+            Ok(SendOutcome::Accepted {
+                remote_id: Some("scheduled-receipt".into()),
+            }),
+            60001,
+        )
+        .unwrap();
+        data.pause_schedule(timed_job).unwrap();
+        let manual_job = data
+            .add_schedule(
+                conclave::schedule::Schedule::new(
+                    account.clone(),
+                    "Manual fixture",
+                    MANUAL,
+                    0,
+                    5,
+                    Some(2),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let manual = data
+            .claim_manual_schedule(manual_job, 120000, false, true)
+            .unwrap();
+        data.finish_schedule(manual_job, manual.run, Err(Error::Transport), 120001)
+            .unwrap();
+        data.pause_schedule(manual_job).unwrap();
+        let timed_id = timed.run;
+        let manual_id = manual.run;
+        let same_text = data
+            .append(
+                aid,
+                Message::new(Role::User, TIMED.into(), None, Delivery::Accepted).unwrap(),
+            )
+            .unwrap();
+        let anchor = data
+            .append(
+                aid,
+                Message::new(
+                    Role::User,
+                    "Reading anchor".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        if retained {
+            for n in 0..20 {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::User,
+                        format!("Following cached {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let original = data.clone();
+        data.validate().unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(
+                            px(if retained { 1024. } else { 1440. }),
+                            px(if retained { 768. } else { 900. }),
+                        ),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let badge = |id| SharedString::from(format!("direct-schedule-provenance-{id}"));
+        let reveal = |query: &str, w: &mut Window, cx: &mut App| {
+            view.update(cx, |v, cx| {
+                if v.direct_search.is_none() {
+                    v.toggle_direct_search(aid, w, cx);
+                }
+                v.direct_search_query
+                    .update(cx, |input, cx| input.set_value(query, w, cx));
+                v.direct_search_changed(cx);
+                v.scroll_direct_search(None, cx);
+                cx.notify();
+            });
+            w.set_view_retention(false);
+            w.render_frame(cx);
+        };
+        let assert_badge = |id: Id, label: &str, w: &Window| {
+            let b = w.find(badge(id));
+            assert!(b.visible() && b.role() != Some(gpui_kit::Role::Button));
+            assert!(texts(w).iter().any(|t| t.visible() && t.text() == label));
+        };
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = DotPane::Chat;
+                v.inspector = false;
+                cx.notify();
+            });
+            reveal(TIMED, w, cx);
+            assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+            assert_badge(timed_id, "Scheduled", w);
+            assert!(w.try_find(badge(same_text)).is_none());
+            reveal(MANUAL, w, cx);
+            assert_badge(manual_id, "Manual schedule run", w);
+            let v = view.read(cx);
+            assert_eq!(
+                v.data
+                    .messages(aid)
+                    .iter()
+                    .find(|r| r.id == manual_id)
+                    .unwrap()
+                    .delivery,
+                Delivery::Unknown
+            );
+            assert!(direct_message_hits(v.data.messages(aid), "Manual schedule run").is_empty());
+            assert!(direct_message_hits(v.data.messages(aid), "Scheduled").is_empty());
+            for format in [
+                conclave::direct_export::Format::Markdown,
+                conclave::direct_export::Format::Html,
+                conclave::direct_export::Format::Json,
+            ] {
+                let source = conclave::direct_export::SelectedExportReview::prepare(
+                    &v.data,
+                    aid,
+                    conclave::direct_export::Selection::Messages {
+                        ids: vec![timed_id],
+                    },
+                    format,
+                )
+                .unwrap();
+                assert!(
+                    source.body().contains(TIMED)
+                        && !source.body().contains("Manual schedule run")
+                        && !source.body().contains("Scheduled")
+                );
+            }
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                if v.direct_search.is_some() {
+                    v.toggle_direct_search(aid, w, cx);
+                }
+                cx.notify();
+            });
+            w.render_frame(cx);
+            if retained {
+                view.update(cx, |v, cx| {
+                    let t = v.virtual_direct.as_ref().unwrap();
+                    let index = t.ids().iter().position(|id| *id == anchor).unwrap();
+                    t.state().update(cx, |state, cx| {
+                        state.scroll_to_offset(
+                            ListOffset {
+                                item_ix: index,
+                                offset_in_item: px(8.),
+                            },
+                            cx,
+                        )
+                    });
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            }
+            let before = if retained {
+                let t = view.read(cx).virtual_direct.as_ref().unwrap();
+                let offset = t.state().read(cx).logical_scroll_top();
+                Some((
+                    t.ids()[offset.item_ix],
+                    offset.offset_in_item,
+                    t.layout_revision(),
+                ))
+            } else {
+                None
+            };
+            if let Some((id, _, _)) = before {
+                assert_eq!(id, anchor);
+            }
+            // Supporting ledger deletion, with byte-identical transcript,
+            // must update retained row shape and preserve reading anchor.
+            let exact = view.read(cx).data.messages(aid).to_vec();
+            view.update(cx, |v, cx| {
+                v.data.delete_schedule(timed_job).unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).data.messages(aid), exact.as_slice());
+            if let Some((anchor, offset, revision)) = before {
+                let t = view.read(cx).virtual_direct.as_ref().unwrap();
+                let now = t.state().read(cx).logical_scroll_top();
+                assert_eq!((t.ids()[now.item_ix], now.offset_in_item), (anchor, offset));
+                assert_ne!(t.layout_revision(), revision);
+            }
+            reveal(TIMED, w, cx);
+            assert!(w.try_find(badge(timed_id)).is_none());
+            view.update(cx, |v, cx| {
+                v.data = original.clone();
+                v.toggle_direct_search_filter(cx);
+                cx.notify();
+            });
+            reveal(TIMED, w, cx);
+            assert_badge(timed_id, "Scheduled", w);
+            // Ledger-only conflicting run UUID in another distinct local job.
+            view.update(cx, |v, cx| {
+                let duplicate = v
+                    .data
+                    .schedules
+                    .iter()
+                    .find(|job| job.id == timed_job)
+                    .unwrap()
+                    .history[0]
+                    .clone();
+                let mut conflict = v
+                    .data
+                    .schedules
+                    .iter()
+                    .find(|job| job.id == timed_job)
+                    .unwrap()
+                    .clone();
+                conflict.id = Id::new_v4();
+                conflict.history = vec![duplicate];
+                v.data.schedules.push(conflict);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(badge(timed_id)).is_none());
+            assert_eq!(view.read(cx).data.messages(aid), exact.as_slice());
+            view.update(cx, |v, cx| {
+                v.data.schedules.pop();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_badge(timed_id, "Scheduled", w);
+            // An observed remote deletion strips the label, just as it strips
+            // the retained body. No claim metadata is reconstructed.
+            view.update(cx, |v, cx| {
+                if v.direct_search.is_some() {
+                    v.toggle_direct_search(aid, w, cx);
+                }
+                v.data
+                    .merge_dot_page(
+                        aid,
+                        conclave::dot::tombstone_page_for_desktop_fixture(
+                            &account,
+                            "scheduled-receipt",
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(badge(timed_id)).is_none());
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.data = original.clone();
+                v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .retain(|r| r.id == timed_id || r.id == manual_id);
+                let group = v
+                    .data
+                    .create_owned_room("Group fixture", vec![aid], RoomMode::Manual)
+                    .unwrap();
+                v.navigate_inner_with_mode(
+                    Selection::Room(group),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.room_history_limits.insert(aid, 20);
+                v.set_group_watch(None);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(
+                w.find(SharedString::from(format!("group-retained-row-{timed_id}")))
+                    .visible()
+            );
+            assert!(
+                w.try_find(badge(timed_id)).is_none() && w.try_find(badge(manual_id)).is_none()
+            );
+            let v = view.read(cx);
+            assert!(
+                v.credentials.is_empty()
+                    && v.busy.is_empty()
+                    && v.dot_watch.is_none()
+                    && v.dot_live.is_none()
+                    && v.group_watch.is_none()
+            );
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
+}
