@@ -2745,4 +2745,204 @@ mod direct_dot_cli_tests {
             );
         }
     }
+
+    /// Synthetic exact stored deletion evidence, no transport or tombstone
+    /// inference from message text. Exercise the already captured plan pin.
+    fn delete_fixture_memory_source(state: &mut Snapshot, id: Uuid) {
+        let a = state.account(id).unwrap();
+        let tombstone = serde_json::json!({"rows":[{
+            "scope": {
+                "account": id,
+                "profile": a.remote_profile,
+                "room": a.remote_room,
+                "workspace": a.dot_account_id,
+            },
+            "remote_id": "fixture-memory-source",
+            "deleted_at_ms": 100,
+        }]});
+        let mut json = serde_json::to_value(&*state).unwrap();
+        json["dot_tombstones"] = tombstone;
+        *state = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            state.dot_message_deleted_at(id, "fixture-memory-source"),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn memory_snapshot_cli_markers_require_original_plan_and_preserve_destination() {
+        use conclave::dot_memory_snapshot::{FastMemoryPlan, VerifiedFastMemoryPlan};
+        for verified in [false, true] {
+            for case in [
+                "current",
+                "generic403",
+                "success",
+                "zero",
+                "stale-deletion",
+                "stale-disk",
+                "foreign-lease",
+                "credential",
+                "route",
+                "cancelled",
+            ] {
+                let (dir, store, mut state, id, first, other) = fixture();
+                let mut message = Message::new(
+                    Role::Assistant,
+                    "literal fixture history".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap();
+                message.remote_id = Some("fixture-memory-source".into());
+                state.append(id, message.clone()).unwrap();
+                if case == "zero" {
+                    state.pause_schedule(first).unwrap();
+                }
+                store.save(&state).unwrap();
+                let path = dir.path().join("fixture-memories.md");
+                let observed_result = match case {
+                    "generic403" => Err(Error::Http(403)),
+                    "success" => Ok("exact observed fixture"),
+                    _ => Err(Error::DotChallenge),
+                };
+                let mut credentials = conclave::Credentials::default();
+                credentials
+                    .set(id, "synthetic-memory-token".into())
+                    .unwrap();
+                let mutate = |state: &mut Snapshot| {
+                    if case == "stale-deletion" {
+                        delete_fixture_memory_source(state, id);
+                        store.save(state).unwrap();
+                    } else if case == "stale-disk" {
+                        let mut disk: Snapshot =
+                            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                        disk.schedules
+                            .iter_mut()
+                            .find(|s| s.id == first)
+                            .unwrap()
+                            .name = "external fixture".into();
+                        std::fs::write(store.path(), serde_json::to_vec(&disk).unwrap()).unwrap();
+                    } else if case == "route" {
+                        state.account_mut(id).unwrap().remote_room =
+                            Some("changed-memory-room".into());
+                    }
+                    std::fs::read(store.path()).unwrap()
+                };
+                let (result, before) = if verified {
+                    let plan =
+                        VerifiedFastMemoryPlan::prepare(&state, &credentials, id, &path).unwrap();
+                    let actual = plan.worker_pin().cancellation();
+                    let foreign = std::sync::Arc::new(AtomicBool::new(false));
+                    let lease = if case == "foreign-lease" {
+                        &foreign
+                    } else {
+                        &actual
+                    };
+                    if case == "credential" {
+                        credentials
+                            .set(id, "replacement-memory-token".into())
+                            .unwrap();
+                    }
+                    if case == "cancelled" {
+                        actual.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let before = mutate(&mut state);
+                    if case == "stale-deletion" {
+                        assert!(!plan.matches(&state, &credentials, id));
+                        assert!(
+                            plan.worker_pin()
+                                .require_current_callback(&state, &credentials, Some(&actual))
+                                .is_ok()
+                        );
+                    }
+                    (
+                        finish_verified_memory_collect(
+                            &store,
+                            &mut state,
+                            &credentials,
+                            &plan,
+                            Some(lease),
+                            observed_result,
+                        ),
+                        before,
+                    )
+                } else {
+                    let _pinned = conclave::export::PinnedOutput::markdown(&path).unwrap();
+                    let plan = FastMemoryPlan::new(&state, id).unwrap();
+                    let mut worker = CliDotWorker::capture_for(
+                        &state,
+                        id,
+                        RouteUse::Management,
+                        "synthetic-memory-token",
+                    )
+                    .unwrap();
+                    if case == "foreign-lease" {
+                        worker
+                            .leases
+                            .insert(id, std::sync::Arc::new(AtomicBool::new(false)));
+                    }
+                    if case == "credential" {
+                        worker
+                            .credentials
+                            .set(id, "replacement-memory-token".into())
+                            .unwrap();
+                    }
+                    if case == "cancelled" {
+                        worker
+                            .cancel
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let before = mutate(&mut state);
+                    if case == "stale-deletion" {
+                        assert!(!plan.matches(&state, id));
+                        assert!(worker.require_current(&state).is_ok());
+                    }
+                    (
+                        worker.finish_fast_memory_collect(
+                            &store,
+                            &mut state,
+                            &plan,
+                            observed_result,
+                        ),
+                        before,
+                    )
+                };
+                match case {
+                    "generic403" => assert!(matches!(result, Err(Error::Http(403)))),
+                    "success" => assert_eq!(result.unwrap(), "exact observed fixture"),
+                    _ => assert!(matches!(result, Err(Error::DotChallenge))),
+                }
+                let bytes = std::fs::read(store.path()).unwrap();
+                if case != "current" {
+                    assert_eq!(bytes, before, "{verified}/{case}");
+                }
+                let disk: Snapshot = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(disk.messages(id), std::slice::from_ref(&message));
+                assert_eq!(
+                    disk.schedules
+                        .iter()
+                        .find(|s| s.id == first)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some(),
+                    !matches!(case, "current" | "zero")
+                );
+                assert!(
+                    disk.schedules
+                        .iter()
+                        .find(|s| s.id == other)
+                        .unwrap()
+                        .next_at_ms
+                        .is_some()
+                );
+                assert!(disk.native_journal.is_empty());
+                assert!(!path.exists());
+                assert!(
+                    !String::from_utf8(bytes)
+                        .unwrap()
+                        .contains("synthetic-memory-token")
+                );
+            }
+        }
+    }
 }
