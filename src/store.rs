@@ -40,6 +40,7 @@ fn select_workspace(current: &Path, legacy: &Path) -> Result<PathBuf> {
 struct PriorMetadata<'a> {
     journal: crate::dot_option_send::OptionSendJournal,
     avatars: crate::account_avatar::AvatarMapWitness<'a>,
+    unsent: crate::dot_unsent::UnsentQueue,
 }
 fn prior_metadata(raw: &[u8]) -> Result<PriorMetadata<'_>> {
     use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -55,6 +56,7 @@ fn prior_metadata(raw: &[u8]) -> Result<PriorMetadata<'_>> {
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut journal = None;
             let mut avatars = None;
+            let mut unsent = None;
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
                     "option_send_journal" => {
@@ -69,6 +71,12 @@ fn prior_metadata(raw: &[u8]) -> Result<PriorMetadata<'_>> {
                         }
                         avatars = Some(map.next_value()?);
                     }
+                    "dot_unsent" => {
+                        if unsent.is_some() {
+                            return Err(serde::de::Error::duplicate_field("dot_unsent"));
+                        }
+                        unsent = Some(map.next_value()?);
+                    }
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -77,6 +85,7 @@ fn prior_metadata(raw: &[u8]) -> Result<PriorMetadata<'_>> {
             Ok(PriorMetadata {
                 journal: journal.unwrap_or_default(),
                 avatars: avatars.unwrap_or_default(),
+                unsent: unsent.unwrap_or_default(),
             })
         }
     }
@@ -87,18 +96,46 @@ fn prior_metadata(raw: &[u8]) -> Result<PriorMetadata<'_>> {
     Ok(metadata)
 }
 
-fn exact_option_snapshot(raw: &[u8], expected: &Snapshot) -> Result<Snapshot> {
+fn exact_snapshot(
+    raw: &[u8],
+    expected: &Snapshot,
+    loaded: Option<&QueueLoadedPrior>,
+) -> Result<Snapshot> {
     let persisted: Snapshot = serde_json::from_slice(raw).map_err(|_| Error::Local)?;
     persisted.validate()?;
     crate::room_projected_provenance::validate_persisted_contents(&persisted)?;
-    // Recovered state may be saved explicitly first. A stale prior
-    // snapshot is never authority to append or admit a reservation.
-    if serde_json::to_vec(&persisted).map_err(|_| Error::Local)?
-        != serde_json::to_vec(expected).map_err(|_| Error::Local)?
-    {
+    // A queue transaction after an initial load must compare the exact
+    // normalized prior, not the pre-recovery raw Snapshot. Other CAS
+    // operations require the exact persisted Snapshot as before.
+    let expected = serde_json::to_vec(expected).map_err(|_| Error::Local)?;
+    let matches = if let Some(prior) = loaded {
+        prior.raw == sha256(raw) && prior.normalized == sha256(&expected)
+    } else {
+        serde_json::to_vec(&persisted).map_err(|_| Error::Local)? == expected
+    };
+    if !matches {
         return Err(Error::Conflict);
     }
     Ok(persisted)
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+struct QueueLoadedPrior {
+    raw: [u8; 32],
+    normalized: [u8; 32],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueWrite {
+    Keep,
+    Mutate,
+    Enqueue,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +146,8 @@ enum OptionAdmissionState {
 #[derive(Default)]
 struct MetadataCommit {
     option_admissions: BTreeMap<Uuid, OptionAdmissionState>,
+    has_written: bool,
+    queue_loaded_prior: Option<QueueLoadedPrior>,
 }
 
 /// Private, non-cloneable session lease. The mirrored Store is private and
@@ -403,6 +442,7 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<Snapshot> {
+        let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
         let Some(b) = self.read_locked_bytes(MAX_STORE_BYTES)? else {
             return Ok(Snapshot::default());
         };
@@ -430,6 +470,15 @@ impl Store {
         crate::room_dispatch_fence::pause_group_owned_schedules(&mut s);
         s.native_journal.recover_after_restart(crate::now_ms());
         s.option_send_journal.recover_after_restart();
+        // A freshly locked Store can admit one exact normalized prior for
+        // a queue operation. Never create this witness after a local write:
+        // a same-process load cannot retire an active claim as crash recovery.
+        if !commit.has_written {
+            commit.queue_loaded_prior = Some(QueueLoadedPrior {
+                raw: sha256(&b),
+                normalized: sha256(&serde_json::to_vec(&s).map_err(|_| Error::Local)?),
+            });
+        }
         Ok(s)
     }
     /// Persist a local bot tile pin with the locked workspace. In-memory state
@@ -533,7 +582,7 @@ impl Store {
         let raw = self
             .read_locked_bytes(MAX_STORE_BYTES)?
             .ok_or(Error::Conflict)?;
-        let persisted = exact_option_snapshot(&raw, expected)?;
+        let persisted = exact_snapshot(&raw, expected, None)?;
         if !claim.matches_persisted_journal(&persisted.option_send_journal) {
             return Err(Error::Conflict);
         }
@@ -576,9 +625,10 @@ impl Store {
         self.save_metadata_locked(
             s,
             Some((prior, false)),
-            &commit,
+            &mut commit,
             Some(worker.request),
             crate::account_avatar::AvatarWrite::Keep,
+            QueueWrite::Keep,
         )?;
         commit
             .option_admissions
@@ -604,13 +654,37 @@ impl Store {
     }
 
     fn save_metadata(&self, s: &Snapshot, expected: Option<(&Snapshot, bool)>) -> Result<()> {
-        let commit = self.commit.lock().map_err(|_| Error::Local)?;
+        let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
         self.save_metadata_locked(
             s,
             expected,
-            &commit,
+            &mut commit,
             None,
             crate::account_avatar::AvatarWrite::Keep,
+            QueueWrite::Keep,
+        )
+    }
+
+    /// Each explicit queue transaction compares the exact durable prior.
+    /// Only enqueue may bootstrap a previously absent workspace.
+    pub(crate) fn save_unsent_exact(
+        &self,
+        prior: &Snapshot,
+        s: &Snapshot,
+        enqueue: bool,
+    ) -> Result<()> {
+        let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
+        self.save_metadata_locked(
+            s,
+            Some((prior, false)),
+            &mut commit,
+            None,
+            crate::account_avatar::AvatarWrite::Keep,
+            if enqueue {
+                QueueWrite::Enqueue
+            } else {
+                QueueWrite::Mutate
+            },
         )
     }
 
@@ -625,17 +699,25 @@ impl Store {
         if avatar == crate::account_avatar::AvatarWrite::Keep {
             return Err(Error::Conflict);
         }
-        let commit = self.commit.lock().map_err(|_| Error::Local)?;
-        self.save_metadata_locked(s, Some((prior, false)), &commit, None, avatar)
+        let mut commit = self.commit.lock().map_err(|_| Error::Local)?;
+        self.save_metadata_locked(
+            s,
+            Some((prior, false)),
+            &mut commit,
+            None,
+            avatar,
+            QueueWrite::Keep,
+        )
     }
 
     fn save_metadata_locked(
         &self,
         s: &Snapshot,
         expected: Option<(&Snapshot, bool)>,
-        commit: &MetadataCommit,
+        commit: &mut MetadataCommit,
         finishing: Option<Uuid>,
         avatar: crate::account_avatar::AvatarWrite,
+        queue: QueueWrite,
     ) -> Result<()> {
         self.require_lock()?;
         s.validate()?;
@@ -647,7 +729,15 @@ impl Store {
         let prior = self.read_locked_bytes(MAX_STORE_BYTES)?;
         let old = match (prior, expected) {
             (Some(raw), Some((expected, _))) => {
-                let persisted = exact_option_snapshot(&raw, expected)?;
+                let loaded = if queue == QueueWrite::Keep {
+                    None
+                } else {
+                    commit.queue_loaded_prior.as_ref()
+                };
+                let persisted = exact_snapshot(&raw, expected, loaded)?;
+                if queue == QueueWrite::Keep {
+                    persisted.dot_unsent.require_ordinary_successor(s)?;
+                }
                 if !avatar.permits(&persisted, s) {
                     return Err(Error::Conflict);
                 }
@@ -655,6 +745,7 @@ impl Store {
             }
             (Some(raw), None) => {
                 let prior = prior_metadata(&raw)?;
+                prior.unsent.require_ordinary_successor(s)?;
                 if avatar != crate::account_avatar::AvatarWrite::Keep
                     || !prior.avatars.matches(&s.account_avatars)
                 {
@@ -663,13 +754,18 @@ impl Store {
                 prior.journal
             }
             (None, Some((expected, append)))
-                if !append || !expected.option_send_journal.is_empty() =>
+                if (!append && queue != QueueWrite::Enqueue)
+                    || !expected.option_send_journal.is_empty()
+                    || !expected.dot_unsent.is_empty()
+                    || (queue == QueueWrite::Enqueue
+                        && (commit.has_written || commit.queue_loaded_prior.is_some())) =>
             {
                 return Err(Error::Conflict);
             }
             (None, _) => {
                 if avatar != crate::account_avatar::AvatarWrite::Keep
                     || !s.account_avatars.is_empty()
+                    || (queue != QueueWrite::Enqueue && !s.dot_unsent.is_empty())
                 {
                     return Err(Error::Conflict);
                 }
@@ -699,7 +795,10 @@ impl Store {
                 return Err(Error::Conflict);
             }
         }
-        self.replace_locked_bytes(&b)
+        self.replace_locked_bytes(&b)?;
+        commit.has_written = true;
+        commit.queue_loaded_prior = None;
+        Ok(())
     }
 
     pub(crate) fn replace_locked_bytes(&self, bytes: &[u8]) -> Result<()> {

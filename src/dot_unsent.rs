@@ -44,7 +44,7 @@ impl UnsentItem {
         self.route_invalidated
     }
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnsentQueue {
     items: Vec<UnsentItem>,
@@ -78,7 +78,7 @@ impl UnsentQueue {
     pub fn items(&self) -> &[UnsentItem] {
         &self.items
     }
-    pub(crate) fn validate_for_snapshot(&self, state: &Snapshot) -> Result<()> {
+    fn validate_items(&self) -> Result<BTreeSet<Id>> {
         if self.items.len() > MAX_ITEMS {
             return Err(Error::Limit);
         }
@@ -93,11 +93,6 @@ impl UnsentQueue {
                 || item.created_at_ms == 0
                 || item.credential_generation.is_some_and(|g| g.is_nil())
                 || !ids.insert(item.id)
-                || state.account(item.target.id).is_err()
-                || (!item.route_invalidated
-                    && state
-                        .active_account_for(&item.target, RouteUse::Direct)
-                        .is_err())
             {
                 return Err(Error::Conflict);
             }
@@ -106,6 +101,20 @@ impl UnsentQueue {
             *n += 1;
             if *n > MAX_PER_ACCOUNT || total > MAX_TOTAL_BYTES {
                 return Err(Error::Limit);
+            }
+        }
+        Ok(ids)
+    }
+    pub(crate) fn validate_for_snapshot(&self, state: &Snapshot) -> Result<()> {
+        let ids = self.validate_items()?;
+        for item in &self.items {
+            if state.account(item.target.id).is_err()
+                || (!item.route_invalidated
+                    && state
+                        .active_account_for(&item.target, RouteUse::Direct)
+                        .is_err())
+            {
+                return Err(Error::Conflict);
             }
         }
         // A queue ID can never coexist with a claimed transcript row.
@@ -117,6 +126,36 @@ impl UnsentQueue {
             .chain(state.rooms.iter().flat_map(|r| &r.messages))
         {
             if ids.contains(&m.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+    /// Ordinary workspace writes may preserve the exact ordered queue or
+    /// irreversibly invalidate a target as part of a real route/owner change.
+    /// All other mutations require a dedicated, exact-prior queue transaction.
+    pub(crate) fn require_ordinary_successor(&self, next: &Snapshot) -> Result<()> {
+        self.validate_items()?;
+        let items = &next.dot_unsent.items;
+        if self.items.len() != items.len() {
+            return Err(Error::Conflict);
+        }
+        for (old, new) in self.items.iter().zip(items) {
+            if old == new {
+                continue;
+            }
+            if old.route_invalidated
+                || !new.route_invalidated
+                || old.id != new.id
+                || old.target != new.target
+                || old.text != new.text
+                || old.created_at_ms != new.created_at_ms
+                || old.credential_generation != new.credential_generation
+                || old.revision == new.revision
+                || next
+                    .active_account_for(&old.target, RouteUse::Direct)
+                    .is_ok()
+            {
                 return Err(Error::Conflict);
             }
         }
@@ -262,7 +301,7 @@ impl Store {
             route_invalidated: false,
         });
         next.dot_unsent.revise_account(account);
-        self.save(&next)?;
+        self.save_unsent_exact(state, &next, true)?;
         *state = next;
         Ok(id)
     }
@@ -293,7 +332,7 @@ impl Store {
         .ok_or(Error::Conflict)?;
         next.dot_unsent.items.swap(indices[pos], indices[other]);
         next.dot_unsent.revise_account(account);
-        self.save(&next)?;
+        self.save_unsent_exact(state, &next, false)?;
         *state = next;
         Ok(())
     }
@@ -318,7 +357,7 @@ impl Store {
             .ok_or(Error::NotFound)?;
         next.dot_unsent.items.remove(ix);
         next.dot_unsent.revise_account(account);
-        self.save(&next)?;
+        self.save_unsent_exact(state, &next, false)?;
         *state = next;
         Ok(())
     }
@@ -373,7 +412,7 @@ impl Store {
         let mut message = Message::new(Role::User, item.text, None, Delivery::Sending)?;
         message.id = item.id;
         next.append(account, message.clone())?;
-        self.save(&next)?;
+        self.save_unsent_exact(state, &next, false)?;
         *state = next;
         Ok(QueueClaim {
             target: item.target,
@@ -431,7 +470,7 @@ impl Store {
                 .ok_or(Error::Conflict)?
                 .remote_id = Some(remote);
         }
-        self.save(&next)?;
+        self.save_unsent_exact(state, &next, false)?;
         *state = next;
         Ok(delivery)
     }
