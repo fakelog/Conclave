@@ -1333,10 +1333,9 @@ impl View {
             cx.notify();
             return;
         };
-        let expected = a.clone();
         let view_generation = self.native.view_generation;
         let credential_generation = self.credentials.generation(id);
-        let flag = self.native_register_lease(id, pin.cancellation());
+        self.native_register_lease(id, pin.cancellation());
         self.status = "One explicit native thread operation…".into();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
@@ -1368,36 +1367,69 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let (pin, result) = job.await;
             let _ = weak.update(cx, |this, cx| {
-                if !this.native_lease_matches(id, &flag) {
-                    return;
-                }
-                let current =
-                    pin.require_current_callback(&this.data, &this.credentials, this.busy.get(&id));
-                this.native_end_lease(id, &flag);
-                if this.selection == Selection::Account(id)
-                    && this.dot_pane == DotPane::Native
-                    && this.native.view_generation == view_generation
-                    && this
-                        .data
-                        .active_account_for(&expected, RouteUse::Direct)
-                        .is_ok()
-                    && this.credentials.generation(id) == credential_generation
-                {
-                    this.status = match current.and(result) {
-                        Ok(o) => {
-                            this.native.observed = Some((expected, o));
-                            "Native thread observed. New thread is NOT selected automatically."
-                                .into()
-                        }
-                        Err(e) => {
-                            format!("Native thread operation unconfirmed: {e}. No automatic retry.")
-                        }
-                    };
-                }
-                cx.notify();
+                this.finish_native_thread_operation(
+                    &pin,
+                    view_generation,
+                    credential_generation,
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
+    }
+    /// Account-local challenge evidence from the original manual thread
+    /// operation, never from a recaptured route or historical status text.
+    fn finish_native_thread_operation(
+        &mut self,
+        pin: &WorkerRoutePin,
+        view_generation: Id,
+        credential_generation: Option<Id>,
+        result: conclave::Result<NativeThreadObservation>,
+        cx: &mut Context<Self>,
+    ) {
+        let expected = pin.account();
+        let id = expected.id;
+        let flag = pin.cancellation();
+        if !self.native_lease_matches(id, &flag) {
+            return;
+        }
+        let current = pin.require_current_callback(&self.data, &self.credentials, Some(&flag));
+        let visible = self.selection == Selection::Account(id)
+            && self.dot_pane == DotPane::Native
+            && self.native.view_generation == view_generation
+            && self
+                .data
+                .active_account_for(expected, RouteUse::Direct)
+                .is_ok()
+            && self.credentials.generation(id) == credential_generation;
+        let challenge = current.is_ok()
+            && visible
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|error| self.record_dot_challenge(pin, Some(&flag), error));
+        self.native_end_lease(id, &flag);
+        if visible {
+            self.status = if challenge {
+                if self.dot_challenge_holds.schedule_pause_pending(id) {
+                    "Dot challenge reported. Native thread operation unconfirmed; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                } else {
+                    "Dot challenge reported. Native thread operation unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+                }
+            } else {
+                match current.and(result) {
+                    Ok(o) => {
+                        self.native.observed = Some((expected.clone(), o));
+                        "Native thread observed. New thread is NOT selected automatically.".into()
+                    }
+                    Err(e) => {
+                        format!("Native thread operation unconfirmed: {e}. No automatic retry.")
+                    }
+                }
+            };
+        }
+        cx.notify();
     }
     fn native_dispatch(
         &mut self,
