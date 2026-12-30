@@ -131,6 +131,8 @@ mod conclave_native;
 mod direct_article;
 #[path = "conclave/direct_copy.rs"]
 mod direct_copy;
+#[path = "conclave/direct_dot_text.rs"]
+mod direct_dot_text;
 #[path = "conclave/direct_option_inspect.rs"]
 mod direct_option_inspect;
 #[path = "conclave/direct_option_send.rs"]
@@ -2300,7 +2302,7 @@ struct View {
     unsent_edit_generation: Id,
     dot_challenge_holds: dot_challenge_hold::AccountChallengeHolds,
     quarantine_settings: quarantine::QuarantineSettings,
-    unsent_dispatches: BTreeMap<Id, Account>,
+    unsent_dispatches: BTreeMap<Id, (Account, Arc<AtomicBool>)>,
     dot_outbox_open: bool,
     dot_outbox_offset: usize,
     dot_outbox_review: Option<(Account, Id)>,
@@ -7543,15 +7545,12 @@ impl View {
             cx.notify();
             return;
         }
+        if a.provider == Provider::Dot {
+            self.send_plain_dot_text(id, text, window, cx);
+            return;
+        }
         let secret = self.credentials.get(id);
         let mid = match (|| -> conclave::Result<Id> {
-            if a.provider == Provider::Dot {
-                let message = Message::new(Role::User, text, None, Delivery::Sending)?;
-                let mid = message.id;
-                self.store
-                    .claim_dot_text_message(&mut self.data, id, message)?;
-                return Ok(mid);
-            }
             // Deferred providers retain their established send path.
             let mid = self
                 .data

@@ -173,7 +173,7 @@ impl View {
         self.data.account(id).is_ok_and(|a| {
             self.unsent_dispatches
                 .values()
-                .any(|t| t.id == id || conclave::room_dispatch_fence::dot_alias(t, a))
+                .any(|(t, _)| t.id == id || conclave::room_dispatch_fence::dot_alias(t, a))
         })
     }
     fn unsent_busy(&self, target: &Account) -> bool {
@@ -346,10 +346,13 @@ impl View {
             cx.notify();
             return;
         }
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Credential required; review again".into();
-            cx.notify();
-            return;
+        let (pin, secret) = match self.capture_direct_text_worker(id) {
+            Ok(worker) if worker.0.account() == &target => worker,
+            _ => {
+                self.status = "Credential or route changed; review again".into();
+                cx.notify();
+                return;
+            }
         };
         let claim = match self.store.claim_dot_unsent(
             &mut self.data,
@@ -365,47 +368,13 @@ impl View {
                 return;
             }
         };
-        let mid = claim.message_id();
-        let Some(row) = self.data.messages(id).iter().find(|m| m.id == mid).cloned() else {
-            self.status = "Claim persisted; exact journal row unavailable. Do not retry.".into();
+        let row = claim.message().clone();
+        if claim.target() != pin.account() || !claim.matches_credential(&self.credentials) {
+            self.status = "Claim persisted; exact route witness unavailable. Do not retry.".into();
             cx.notify();
             return;
-        };
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.unsent_dispatches.insert(id, target.clone());
-        self.status = "Sending reviewed queued text • no automatic retries".into();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&target)?.send(
-                &target,
-                Some(secret.as_str()),
-                std::slice::from_ref(&row),
-                mid,
-                &flag,
-            )
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                this.unsent_dispatches.remove(&id);
-                this.status = match this.store.finish_dot_unsent_claim(
-                    &mut this.data,
-                    &this.credentials,
-                    claim,
-                    result,
-                ) {
-                    Ok(Delivery::Accepted) => "Queued text accepted • not a reply".into(),
-                    Ok(_) => "Queued text delivery Unknown • never automatically retried".into(),
-                    Err(e) => {
-                        format!("Queue completion could not be persisted: {e}. Do not retry.")
-                    }
-                };
-                cx.notify();
-            });
-        })
-        .detach();
+        }
+        self.launch_claimed_dot_text(pin, row, secret, true, cx);
     }
     fn toggle_unsent_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.unsent_edit_dialog.is_some()
