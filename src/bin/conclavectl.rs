@@ -485,14 +485,9 @@ fn run() -> conclave::Result<()> {
             let path = std::path::Path::new(output);
             let destination = conclave::export::PinnedOutput::markdown(path)?;
             let plan = conclave::dot_memory_snapshot::FastMemoryPlan::new(&data, id)?;
-            let secret = data
-                .active_account(id, RouteUse::Management)?
-                .cli_credential();
-            let doc = plan.collect_active(
-                &data,
-                secret.as_ref().map(|s| s.as_str()),
-                &AtomicBool::new(false),
-            )?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let result = plan.collect_active(&data, Some(worker.secret.as_str()), &worker.cancel);
+            let doc = worker.finish_fast_memory_collect(&store, &mut data, &plan, result)?;
             doc.save_pinned(&destination)?;
             println!(
                 "Private Markdown saved: {} global memory rows, {} local room records, root goal observed: {}. Completeness unknown.",
@@ -521,7 +516,19 @@ fn run() -> conclave::Result<()> {
                 id,
                 std::path::Path::new(output),
             )?;
-            let observed = plan.collect(secret.as_str())?;
+            // The collector uses this very plan's pin and cancellation Arc,
+            // not a newly captured route or replacement collection plan.
+            let lease = plan.worker_pin().cancellation();
+            let leases = std::collections::BTreeMap::from([(id, lease)]);
+            let result = plan.collect(secret.as_str());
+            let observed = finish_verified_memory_collect(
+                &store,
+                &mut data,
+                &credentials,
+                &plan,
+                leases.get(&id),
+                result,
+            )?;
             let doc = plan.finish(observed, &data, &credentials)?;
             let summary = doc.summary();
             // Do not print private memory text to a terminal or pipeline.
@@ -1744,14 +1751,27 @@ impl CliDotWorker {
             } else {
                 Err(conclave::Error::Conflict)
             };
-            match completion {
-                Ok(0) => eprintln!(
-                    "Dot challenge reported; this account has no enabled future schedules. No retry."
-                ),
-                completion => report_cli_challenge_pause(completion.is_ok()),
-            }
+            report_cli_passive_pause(completion);
         }
         result
+    }
+
+    /// The already reviewed Fast plan must still match its original
+    /// account, lifecycle and history-deletion witness on a challenge.
+    fn finish_fast_memory_collect<T>(
+        &self,
+        store: &Store,
+        state: &mut conclave::Snapshot,
+        plan: &conclave::dot_memory_snapshot::FastMemoryPlan,
+        result: conclave::Result<T>,
+    ) -> conclave::Result<T> {
+        if matches!(&result, Err(conclave::Error::DotChallenge))
+            && !plan.matches(state, self.pin.account().id)
+        {
+            report_cli_challenge_pause(false);
+            return result;
+        }
+        self.finish_passive(store, state, result)
     }
 
     fn finish_file(
@@ -1823,6 +1843,37 @@ fn execute_cli_library_download<R, T>(
     let roster = worker.finish_passive(store, state, roster())?;
     worker.require_current(state)?;
     worker.finish_passive(store, state, fetch(roster))
+}
+
+/// No replacement pin: a verified collection owns its exact original
+/// account/credential/deletion witness and cancellation lease.
+fn finish_verified_memory_collect<T>(
+    store: &Store,
+    state: &mut conclave::Snapshot,
+    credentials: &conclave::Credentials,
+    plan: &conclave::dot_memory_snapshot::VerifiedFastMemoryPlan,
+    lease: Option<&std::sync::Arc<AtomicBool>>,
+    result: conclave::Result<T>,
+) -> conclave::Result<T> {
+    if let Err(error @ conclave::Error::DotChallenge) = &result {
+        let pin = plan.worker_pin();
+        let completion = if plan.matches(state, credentials, pin.account().id) {
+            store.pause_dot_challenge_schedules(state, credentials, pin, lease, error)
+        } else {
+            Err(conclave::Error::Conflict)
+        };
+        report_cli_passive_pause(completion);
+    }
+    result
+}
+
+fn report_cli_passive_pause(completion: conclave::Result<usize>) {
+    match completion {
+        Ok(0) => eprintln!(
+            "Dot challenge reported; this account has no enabled future schedules. No retry."
+        ),
+        completion => report_cli_challenge_pause(completion.is_ok()),
+    }
 }
 
 fn report_cli_challenge_pause(committed: bool) {
