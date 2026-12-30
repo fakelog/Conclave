@@ -105,59 +105,19 @@ impl JsonExportReview {
                 )
             }
         };
-        if messages.len() > 10_000 {
-            return Err(Error::Limit);
-        }
-        let mut seen = BTreeSet::new();
-        let participants: Vec<_> = participants
-            .into_iter()
-            .filter(|p| seen.insert((p.role, p.name.clone(), p.platform.clone())))
-            .collect();
-        let exported_at =
-            iso_timestamp(exported_at_ms).ok_or(Error::Invalid("export timestamp"))?;
-        let mut rows = Vec::with_capacity(messages.len());
-        let mut size = title.len();
-        for message in messages {
-            let message = crate::export::current_transcript_row(state, target, message);
-            let row = row(state, &message, direct_sender.as_deref())?;
-            // Bound retained allocations before final serialization; the
-            // bounded writer below also accounts for escaping and punctuation.
-            size = size
-                .checked_add(
-                    row.text.len()
-                        + row.sender.len()
-                        + row
-                            .attachments
-                            .iter()
-                            .map(|a| a.name.len() + a.mime_type.as_deref().map_or(0, str::len))
-                            .sum::<usize>()
-                        + 128,
-                )
-                .ok_or(Error::Limit)?;
-            if size > MAX_JSON_BYTES {
-                return Err(Error::Limit);
-            }
-            rows.push(row);
-        }
-        let doc = Document {
-            schema_version: 2,
-            kind,
-            title: &title,
-            exported_at,
-            platform,
-            participants,
-            messages: rows,
-        };
-        let mut writer = BoundedWriter(Vec::new());
-        serde_json::to_writer_pretty(&mut writer, &doc).map_err(|e| {
-            if e.is_io() {
-                Error::Limit
-            } else {
-                Error::Local
-            }
-        })?;
-        writer.write_all(b"\n").map_err(|_| Error::Limit)?;
-        let json = String::from_utf8(writer.0).map_err(|_| Error::Local)?;
+        let json = render_document(
+            state,
+            target,
+            RenderHeader {
+                title: &title,
+                platform,
+                participants,
+                direct_sender: direct_sender.as_deref(),
+                kind,
+            },
+            messages.iter(),
+            exported_at_ms,
+        )?;
         let ids = serde_json::to_vec(&messages.iter().map(|m| m.id).collect::<Vec<Id>>())
             .map_err(|_| Error::Local)?;
         let target_bytes = serde_json::to_vec(&target).map_err(|_| Error::Local)?;
@@ -218,6 +178,115 @@ impl JsonExportReview {
             MAX_JSON_BYTES,
         )
     }
+}
+
+struct RenderHeader<'a> {
+    title: &'a str,
+    platform: Option<Platform>,
+    participants: Vec<Participant>,
+    direct_sender: Option<&'a str>,
+    kind: &'static str,
+}
+
+/// One bounded schema-v2 serializer for whole transcripts and reviewed
+/// subsets; the caller provides the exact ordered rows, not a Snapshot dump.
+fn render_document<'a>(
+    state: &Snapshot,
+    target: TranscriptTarget,
+    header: RenderHeader<'_>,
+    messages: impl ExactSizeIterator<Item = &'a Message>,
+    exported_at_ms: u64,
+) -> Result<String> {
+    let RenderHeader {
+        title,
+        platform,
+        participants,
+        direct_sender,
+        kind,
+    } = header;
+    if messages.len() > 10_000 {
+        return Err(Error::Limit);
+    }
+    let mut seen = BTreeSet::new();
+    let participants: Vec<_> = participants
+        .into_iter()
+        .filter(|p| seen.insert((p.role, p.name.clone(), p.platform.clone())))
+        .collect();
+    let exported_at = iso_timestamp(exported_at_ms).ok_or(Error::Invalid("export timestamp"))?;
+    let mut rows = Vec::with_capacity(messages.len());
+    let mut size = title.len();
+    for message in messages {
+        let message = crate::export::current_transcript_row(state, target, message);
+        let row = row(state, &message, direct_sender)?;
+        // Bound retained allocations before final serialization; the
+        // bounded writer below also accounts for escaping and punctuation.
+        size = size
+            .checked_add(
+                row.text.len()
+                    + row.sender.len()
+                    + row
+                        .attachments
+                        .iter()
+                        .map(|a| a.name.len() + a.mime_type.as_deref().map_or(0, str::len))
+                        .sum::<usize>()
+                    + 128,
+            )
+            .ok_or(Error::Limit)?;
+        if size > MAX_JSON_BYTES {
+            return Err(Error::Limit);
+        }
+        rows.push(row);
+    }
+    let doc = Document {
+        schema_version: 2,
+        kind,
+        title,
+        exported_at,
+        platform,
+        participants,
+        messages: rows,
+    };
+    let mut writer = BoundedWriter(Vec::new());
+    serde_json::to_writer_pretty(&mut writer, &doc).map_err(|e| {
+        if e.is_io() {
+            Error::Limit
+        } else {
+            Error::Local
+        }
+    })?;
+    writer.write_all(b"\n").map_err(|_| Error::Limit)?;
+    let json = String::from_utf8(writer.0).map_err(|_| Error::Local)?;
+    Ok(json)
+}
+
+/// Exact selected rows have already passed direct_export's ownership,
+/// eligibility and ordered-selection checks. Never widen to account history.
+pub(crate) fn render_selected_direct(
+    state: &Snapshot,
+    account: &crate::Account,
+    rows: &[&Message],
+    exported_at_ms: u64,
+) -> Result<String> {
+    let platform = platform(account.provider)?;
+    let name = clean_inline(&account.name, "Bot");
+    let title = format!("{name} ({})", platform.name);
+    let participants = vec![
+        Participant::user(),
+        Participant::bot(name.clone(), platform.name.clone()),
+    ];
+    render_document(
+        state,
+        TranscriptTarget::DirectAccount(account.id),
+        RenderHeader {
+            title: &title,
+            platform: Some(platform),
+            participants,
+            direct_sender: Some(&name),
+            kind: "bot",
+        },
+        rows.iter().copied(),
+        exported_at_ms,
+    )
 }
 
 fn validate_destination(path: &Path) -> Result<()> {

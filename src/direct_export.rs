@@ -29,6 +29,7 @@ pub enum Selection {
 pub enum Format {
     Html,
     Markdown,
+    Json,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -77,6 +78,9 @@ impl Summary {
 pub struct SelectedExportReview {
     summary: Summary,
     body: String,
+    // JSON carries an explicit export timestamp. Keep it immutable so a
+    // later source/destination verification never regenerates different bytes.
+    exported_at_ms: u64,
 }
 
 fn selected_rows<'a>(
@@ -205,6 +209,15 @@ fn digest_parts(parts: &[&[u8]]) -> String {
 }
 impl SelectedExportReview {
     pub fn prepare(state: &Snapshot, id: Id, selection: Selection, format: Format) -> Result<Self> {
+        Self::prepare_at(state, id, selection, format, crate::now_ms())
+    }
+    fn prepare_at(
+        state: &Snapshot,
+        id: Id,
+        selection: Selection,
+        format: Format,
+        exported_at_ms: u64,
+    ) -> Result<Self> {
         let active = state.active_account(id, RouteUse::Direct)?;
         let account = active.account();
         if account.provider != Provider::Dot {
@@ -214,6 +227,9 @@ impl SelectedExportReview {
         let body = match format {
             Format::Html => crate::export_html::render_selected_direct(state, account, &rows)?,
             Format::Markdown => crate::export::markdown_selected_direct(state, account, &rows)?,
+            Format::Json => {
+                crate::export_json::render_selected_direct(state, account, &rows, exported_at_ms)?
+            }
         };
         let row_pins = rows
             .iter()
@@ -239,23 +255,28 @@ impl SelectedExportReview {
             body_sha256,
             approval_sha256,
         };
-        Ok(Self { summary, body })
+        Ok(Self {
+            summary,
+            body,
+            exported_at_ms,
+        })
     }
     pub fn summary(&self) -> &Summary {
         &self.summary
     }
-    /// Literal Markdown or inert standalone HTML bytes. Preview only.
+    /// Literal Markdown, schema-v2 JSON or inert standalone HTML. Preview only.
     pub fn body(&self) -> &str {
         &self.body
     }
     /// Exact selected scope/row revision and output bytes must still match.
     /// An explicit subset does not silently become a larger selection.
     pub fn matches_current(&self, state: &Snapshot) -> bool {
-        Self::prepare(
+        Self::prepare_at(
             state,
             self.summary.account,
             self.summary.selection.clone(),
             self.summary.format,
+            self.exported_at_ms,
         )
         .is_ok_and(|current| current.summary == self.summary && current.body == self.body)
     }
@@ -300,6 +321,7 @@ fn exact_destination(format: Format, path: &Path) -> Result<crate::export::Pinne
     let extension = match format {
         Format::Html => "html",
         Format::Markdown => "md",
+        Format::Json => "json",
     };
     // Unlike download destinations, the selected export path is an explicit
     // absolute spelling. Reject lexical aliases (embedded ".", repeated
@@ -380,7 +402,7 @@ impl DestinationReview {
             return Err(Error::Conflict);
         }
         let bytes = current_source.verify(state, self.summary.source.approval_sha256())?;
-        // Both serializers already enforce their output cap; require exactly
+        // All serializers already enforce their output cap; require exactly
         // the byte length reviewed, not a newly computed size or changed file.
         if bytes.len() != self.summary.source.bytes() {
             return Err(Error::Conflict);

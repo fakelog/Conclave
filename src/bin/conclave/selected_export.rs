@@ -559,6 +559,7 @@ impl View {
         let name = match pin.format {
             Format::Html => "conversation.html",
             Format::Markdown => "conversation.md",
+            Format::Json => "conversation.json",
         };
         let response = cx.prompt_for_new_path(dirs.home_dir(), Some(name));
         cx.notify();
@@ -727,6 +728,11 @@ impl View {
         let account = self.data.account(d.pin.account_id()).ok();
         let name = account.map_or("Dot", |a| a.name.as_str());
         let muted = cx.theme().muted_foreground;
+        let (format_index, destination_label) = match d.format {
+            Format::Html => (0, "Destination (new absolute .html path)"),
+            Format::Markdown => (1, "Destination (new absolute .md path)"),
+            Format::Json => (2, "Destination (new absolute .json path)"),
+        };
         panel.child(h_flex().gap_2().items_center()
             .child(gpui_kit::component::avatar::Avatar::new().name(name.to_owned()).small())
             .child(v_flex().gap_1().min_w_0().child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_owned()))
@@ -746,12 +752,14 @@ impl View {
                 .child(Field::new().label("From message").required(true).child(Select::new(&d.first).id("selected-export-first").accessibility_label("From message").w_full()))
                 .child(Field::new().label("Through message").required(true).child(Select::new(&d.last).id("selected-export-last").accessibility_label("Through message").w_full()))))
             .child(TabBar::new("selected-export-format").segmented().small()
-                .selected_index(usize::from(d.format==Format::Markdown))
+                .selected_index(format_index)
                 .child(Tab::new().aria_label("HTML").child(div().id("selected-export-html").child("HTML").test_support()))
                 .child(Tab::new().aria_label("Markdown").child(div().id("selected-export-markdown").child("Markdown").test_support()))
+                .child(Tab::new().aria_label("JSON").child(div().id("selected-export-json").child("JSON").test_support()))
                 .on_click(cx.listener(move|v,index:&usize,w,cx|match *index{
                     0=>v.selected_export_format(handle,generation,Format::Html,w,cx),
                     1=>v.selected_export_format(handle,generation,Format::Markdown,w,cx),
+                    2=>v.selected_export_format(handle,generation,Format::Json,w,cx),
                     _=>{}
                 })))
             .when_some(d.source.as_ref().filter(|_|d.source_matches_controls(cx)),|p,source|{
@@ -773,7 +781,7 @@ impl View {
                     .child(div().id("selected-export-literal-preview").test_support()
                         .child(Textarea::new(&d.preview).readonly(true).h(rems(12.)).aria_label("Exact literal selected export body"))))
             })
-            .child(Form::new().child(Field::new().label(if d.format==Format::Html{"Destination (new absolute .html path)"}else{"Destination (new absolute .md path)"}).required(true)
+            .child(Form::new().child(Field::new().label(destination_label).required(true)
                 .child(h_flex().gap_2().items_center()
                     .child(div().id("selected-export-path").test_support().flex_1().min_w_0().child(Input::new(&d.path).aria_label("New absolute output path")))
                     .when_some(d.source.as_ref().filter(|_|d.source_matches_controls(cx)),|row,source|{
