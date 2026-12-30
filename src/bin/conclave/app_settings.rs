@@ -484,6 +484,8 @@ impl View {
     pub(super) fn open_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_direct_task_scope(w, cx);
         self.cancel_direct_option_scope(w, cx);
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_scope(w, cx);
         self.cancel_library_url_scope(w, cx);
         self.cancel_account_file_scope(w, cx);
         self.close_room_note_prompt(w, cx);

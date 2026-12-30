@@ -3,6 +3,9 @@
 use super::direct_copy::DirectCopyPin;
 use super::*;
 use conclave::markdown_source::{WebLink, resolve_web_link, web_links};
+#[cfg(all(target_os = "linux", feature = "portal-open"))]
+#[path = "reader_link_open.rs"]
+pub(super) mod reader_link_open;
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
     dialog::DialogId,
@@ -67,6 +70,16 @@ pub(super) struct DirectReader {
     links_scroll: ScrollHandle,
     links_generation: Id,
     links: Vec<WebLink>,
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    open_allowed: Vec<bool>,
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    open_origins: Vec<String>,
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    open_generation: Id,
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    open_search: Option<(Id, bool, SharedString)>,
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    opening_link: Option<reader_link_open::LinkOpenDialog>,
     expanded: Option<ExpandedReader>,
     exporting: Option<ReaderExportOwnership>,
     export_generation: Id,
@@ -157,6 +170,13 @@ impl View {
             return false;
         };
         let links = web_links(&message.text);
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        let open_allowed = links
+            .iter()
+            .map(|candidate| {
+                conclave::portal_web_link::external_candidate(&self.data, &message.text, candidate)
+            })
+            .collect();
         let compact = w.viewport_size().width < px(1200.);
         if compact && self.inspector && !self.compact_reader_allowed(cx) {
             self.status = "Finish the current details draft before opening the reader.".into();
@@ -183,6 +203,16 @@ impl View {
             links_scroll: ScrollHandle::new(),
             links_generation: Id::new_v4(),
             links,
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            open_allowed,
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            open_origins: self.reader_open_origins(),
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            open_generation: Id::new_v4(),
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            open_search: self.reader_open_search(pin.account_id(), cx),
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            opening_link: None,
             expanded: None,
             exporting: None,
             export_generation: Id::new_v4(),
@@ -204,6 +234,12 @@ impl View {
         true
     }
     pub(super) fn invalidate_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.invalidate_reader_link_open(w, cx);
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        let owned_link = self.owns_reader_link_dialog();
+        #[cfg(not(all(target_os = "linux", feature = "portal-open")))]
+        let owned_link = false;
         let owned_export = self.direct_reader.as_ref().is_some_and(|r| {
             r.exporting.as_ref().is_some_and(|export| {
                 export.navigation == self.profile_switch_route_generation
@@ -215,7 +251,7 @@ impl View {
                 || (self.direct_reader_compact
                     && self.inspector
                     && !self.compact_reader_allowed(cx))
-                || (r.expanded.is_none() && w.has_active_dialog(cx) && !owned_export)
+                || (r.expanded.is_none() && w.has_active_dialog(cx) && !owned_export && !owned_link)
                 || w.has_active_sheet(cx)
                 || r.expanded.as_ref().is_some_and(|expanded| {
                     self.profile_switch_route_generation != expanded.navigation
@@ -230,8 +266,15 @@ impl View {
         }
     }
     pub(super) fn discard_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(expanded) = self.direct_reader.take().and_then(|r| r.expanded) {
-            w.close_dialog_by_id(expanded.handle, cx);
+        if let Some(reader) = self.direct_reader.take() {
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            if let Some(link) = reader.opening_link {
+                link.cancel();
+                w.close_dialog_by_id(link.handle, cx);
+            }
+            if let Some(expanded) = reader.expanded {
+                w.close_dialog_by_id(expanded.handle, cx);
+            }
         }
     }
     pub(super) fn close_current_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -246,6 +289,11 @@ impl View {
         let Some(reader) = self.direct_reader.take() else {
             return;
         };
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        if let Some(link) = reader.opening_link {
+            link.cancel();
+            w.close_dialog_by_id(link.handle, cx);
+        }
         if let Some(expanded) = reader.expanded {
             w.close_dialog_by_id(expanded.handle, cx);
         }
@@ -453,6 +501,10 @@ impl View {
                         if let Some(reader) = v.direct_reader.as_mut().filter(|r| {
                             r.id == id && r.expanded.as_ref().is_some_and(|e| e.handle == handle)
                         }) {
+                            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+                            if let Some(link) = reader.opening_link.as_ref() {
+                                link.cancel();
+                            }
                             reader.expanded = None;
                             reader.export_generation = Id::new_v4();
                             cx.notify();
@@ -593,6 +645,7 @@ impl View {
         true
     }
     fn reader_links_body(
+        &self,
         reader: &DirectReader,
         origin: ReaderExportOrigin,
         generation: Id,
@@ -608,7 +661,9 @@ impl View {
             .min_w_0()
             .gap_2()
             .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                .child("Up to 16 plain web links. Copy the literal URL; nothing is opened or fetched."));
+                .child(if cfg!(all(target_os="linux",feature="portal-open")) {
+                    "Up to 16 plain web links. Copy the literal URL. Eligible links require review before opening."
+                }else{"Up to 16 plain web links. Copy the literal URL; nothing is opened or fetched."}));
         if reader.links.is_empty() {
             body = body.child(
                 div()
@@ -624,38 +679,54 @@ impl View {
                 candidate: candidate.clone(),
             };
             let destination = candidate.destination().to_owned();
-            body = body.child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .items_start()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{prefix}-link-{slot}")))
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .font_family("monospace")
-                            .text_sm()
-                            .whitespace_nowrap()
-                            .child(destination.clone().test_text(destination))
-                            .test_support(),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-link-copy-{slot}")))
-                            .small()
-                            .ghost()
-                            .compact()
-                            .icon(gpui_kit::assets::IconName::Copy)
-                            .label("Copy")
-                            .accessibility_label(format!("Copy web link {}", slot + 1))
-                            .tooltip("Copy only this literal web link; not opened")
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.copy_reader_link(&action, w, cx);
-                            })),
-                    ),
-            );
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            let open = self.reader_link_open_action(reader, action.clone(), cx);
+            let row = h_flex()
+                .min_w_0()
+                .gap_2()
+                .items_start()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-link-{slot}")))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .font_family("monospace")
+                        .text_sm()
+                        .whitespace_nowrap()
+                        .child(destination.clone().test_text(destination))
+                        .test_support(),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("{prefix}-link-copy-{slot}")))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .icon(gpui_kit::assets::IconName::Copy)
+                        .label("Copy")
+                        .accessibility_label(format!("Copy web link {}", slot + 1))
+                        .tooltip("Copy only this literal web link; not opened")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.copy_reader_link(&action, w, cx);
+                        })),
+                );
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            let row = row.when_some(open, |r, action| {
+                r.child(
+                    Button::new(SharedString::from(format!("{prefix}-link-open-{slot}")))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .label("Open…")
+                        .accessibility_label(format!("Review opening web link {}", slot + 1))
+                        .tooltip("Review before asking the system to open this literal URL")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.open_reader_link(&action, w, cx);
+                        })),
+                )
+            });
+            body = body.child(row);
         }
         body.test_support().into_any_element()
     }
@@ -704,7 +775,7 @@ impl View {
                 .test_support()
                 .into_any_element(),
             ReaderMode::Links => {
-                Self::reader_links_body(reader, export_origin, expanded.links_generation, cx)
+                self.reader_links_body(reader, export_origin, expanded.links_generation, cx)
             }
         };
         v_flex()
@@ -855,7 +926,7 @@ impl View {
                 .test_support()
                 .into_any_element(),
             ReaderMode::Links => {
-                Self::reader_links_body(reader, export_origin, reader.links_generation, cx)
+                self.reader_links_body(reader, export_origin, reader.links_generation, cx)
             }
         });
         v_flex()

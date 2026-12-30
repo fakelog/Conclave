@@ -2033,6 +2033,13 @@ struct View {
     direct_tail_layout: Option<direct_tail_badge::MeasuredTailLayout>,
     direct_tail_observer: Option<Subscription>,
     direct_reader: Option<direct_reader::DirectReader>,
+    #[cfg(all(
+        test,
+        feature = "desktop-smoke",
+        target_os = "linux",
+        feature = "portal-open"
+    ))]
+    reader_open_test_pending: Option<direct_reader::reader_link_open::LinkOpenTestPending>,
     direct_article_expanded: BTreeMap<Id, direct_copy::DirectCopyPin>,
     selected_export_dialog: Option<selected_export::SelectedExportDialog>,
     direct_reader_compact: bool,
@@ -3076,6 +3083,13 @@ impl View {
             direct_tail_layout: None,
             direct_tail_observer: None,
             direct_reader: None,
+            #[cfg(all(
+                test,
+                feature = "desktop-smoke",
+                target_os = "linux",
+                feature = "portal-open"
+            ))]
+            reader_open_test_pending: None,
             direct_article_expanded: BTreeMap::new(),
             selected_export_dialog: None,
             direct_reader_compact: false,
@@ -3488,6 +3502,8 @@ impl View {
         cx.notify();
     }
     fn save(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_if_source_changed();
         if let Err(e) = self.store.save(&self.data) {
             self.status = format!("Not saved: {e}");
         }
@@ -3556,6 +3572,8 @@ impl View {
         }
         self.cancel_direct_task_scope(w, cx);
         self.cancel_direct_option_scope(w, cx);
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_scope(w, cx);
         self.close_workbench_tool(w, cx);
         self.clean_add_dialog(w, cx);
         self.stop_dot_watch();
@@ -4375,6 +4393,8 @@ impl View {
         .detach();
     }
     fn invalidate_profile_switch_route(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_worker();
         self.cancel_direct_task_worker();
         self.cancel_direct_option_worker();
         self.profile_switch_route_generation = Id::new_v4();
@@ -5823,7 +5843,7 @@ impl View {
                     let more=verified.page().has_more();let skipped=verified.page().skipped();
                     let mut next=this.data.clone();
                     let count=verified.merge_direct(&mut next,&this.credentials)?;
-                    if count.added>0||count.updated>0{this.store.save(&next)?;this.data=next;}
+                    if count.added>0||count.updated>0{this.store.save(&next)?;this.data=next;#[cfg(all(target_os="linux",feature="portal-open"))] this.cancel_reader_link_if_source_changed();}
                     this.record_verified_history_read(pin.account());
                     Ok((count,more,skipped,subject))
                 })();
@@ -5943,6 +5963,8 @@ impl View {
                     if count.added > 0 || count.updated > 0 {
                         this.store.save(&next)?;
                         this.data = next;
+                        #[cfg(all(target_os="linux",feature="portal-open"))]
+                        this.cancel_reader_link_if_source_changed();
                     }
                     this.record_verified_history_read(&expected);
                     Ok((count, report))
@@ -10169,6 +10191,8 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_worker();
         self.workspace_quota
             .reconcile(&self.data, &self.credentials);
         self.observed_unread
@@ -10516,6 +10540,8 @@ impl View {
         self.cancel_remote_preview_scope(w, cx);
         self.cancel_direct_task_scope(w, cx);
         self.cancel_direct_option_scope(w, cx);
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_scope(w, cx);
         self.close_room_note_prompt(w, cx);
         self.close_current_account_photo(w, cx);
         if self.selection != selection || self.group_management != management {
@@ -13338,6 +13364,8 @@ impl View {
             .map(|active| active.account())
     }
     fn direct_search_changed(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_if_scope_changed(cx);
         self.cancel_task_if_scope_changed(cx);
         self.cancel_option_if_scope_changed(cx);
         let Some(pin) = self.direct_search.as_ref() else {
@@ -13370,6 +13398,8 @@ impl View {
         };
         self.cancel_direct_task_scope(w, cx);
         self.cancel_direct_option_scope(w, cx);
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_scope(w, cx);
         self.direct_initial_tail = None;
         if self
             .direct_search
@@ -13475,6 +13505,8 @@ impl View {
         self.scroll_direct_search(Some((account, query, hits)), cx);
     }
     fn toggle_direct_search_filter(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_worker();
         self.cancel_direct_task_worker();
         self.cancel_direct_option_worker();
         let Some(pin) = self.direct_search.as_ref() else {
@@ -13657,6 +13689,8 @@ impl View {
             self.cancel_remote_preview_scope(w, cx);
             self.cancel_direct_task_scope(w, cx);
             self.cancel_direct_option_scope(w, cx);
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            self.cancel_reader_link_scope(w, cx);
             self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
             self.close_group_queue_removal(w, cx);
@@ -14121,7 +14155,7 @@ impl View {
                     .child(Button::new("direct-search-prev").small().label("Previous").tooltip("Previous match (Shift+Enter)").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(-1,w,cx))))
                     .child(Button::new("direct-search-next").small().label("Next").tooltip("Next match (Enter)").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(1,w,cx))))
                     .child(Button::new("direct-search-filter").small().label(if pin.filter{"Show all"}else{"Matches only"}).when(pin.filter,|b|b.primary()).on_click(cx.listener(|this,_,_,cx|this.toggle_direct_search_filter(cx))))
-                    .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.cancel_direct_task_scope(w,cx);this.cancel_direct_option_scope(w,cx);this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
+                    .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.cancel_direct_task_scope(w,cx);this.cancel_direct_option_scope(w,cx);#[cfg(all(target_os="linux",feature="portal-open"))] this.cancel_reader_link_scope(w,cx);this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,group_find_paint,cx),|p,find|p.child(find)))
@@ -15960,6 +15994,8 @@ impl View {
         }
         self.cancel_direct_task_scope(w, cx);
         self.cancel_direct_option_scope(w, cx);
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_scope(w, cx);
         let settings_scope = (page == WorkbenchPage::Prompts && self.app_settings_open)
             .then(|| self.app_settings_scope_pin(cx));
         let weak = cx.weak_entity();
@@ -16168,6 +16204,8 @@ impl View {
         if self.dot_pane != pane {
             self.cancel_direct_task_scope(w, cx);
             self.cancel_direct_option_scope(w, cx);
+            #[cfg(all(target_os = "linux", feature = "portal-open"))]
+            self.cancel_reader_link_scope(w, cx);
             self.cancel_verified_memory_export();
             if self.dot_pane == DotPane::Native || pane == DotPane::Native {
                 self.direct_scroll_generation = Id::new_v4();

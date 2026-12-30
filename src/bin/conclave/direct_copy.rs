@@ -491,7 +491,7 @@ impl DirectCopyPin {
     pub(super) fn message_id(&self) -> Id {
         self.message
     }
-    fn resolve<'a>(&self, state: &'a Snapshot) -> Option<&'a Message> {
+    pub(super) fn resolve<'a>(&self, state: &'a Snapshot) -> Option<&'a Message> {
         self.resolve_with(state, copyable)
     }
     fn resolve_with<'a>(

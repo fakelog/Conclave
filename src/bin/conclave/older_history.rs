@@ -123,6 +123,8 @@ impl View {
                     if report.merged.added>0||report.merged.updated>0{
                         this.store.save(&next)?;
                         this.data=next;
+                        #[cfg(all(target_os="linux",feature="portal-open"))]
+                        this.cancel_reader_link_if_source_changed();
                     }
                     this.older_history_progress=Some(progress);
                     Ok(report)

@@ -327,6 +327,8 @@ impl View {
         self.observed_unread
             .observe_live(&self.data, &next, &self.credentials, observation);
         self.data = next;
+        #[cfg(all(target_os = "linux", feature = "portal-open"))]
+        self.cancel_reader_link_if_source_changed();
         self.status = format!(
             "{}: room message observed (not turn completion)",
             self.dot_live_mode.label()
