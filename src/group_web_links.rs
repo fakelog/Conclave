@@ -264,6 +264,10 @@ mod tests {
     const PRIVATE: &str = "https://example.org/private-only";
 
     fn fixture() -> (Snapshot, Credentials, Id, Id, Id, Id) {
+        fixture_with_public(PUBLIC)
+    }
+
+    fn fixture_with_public(public_text: &str) -> (Snapshot, Credentials, Id, Id, Id, Id) {
         let mut state = Snapshot::default();
         let account = |name: &str| {
             let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
@@ -283,8 +287,13 @@ mod tests {
         let group = state
             .create_owned_room("Group fixture", vec![member, other.id], RoomMode::Manual)
             .unwrap();
-        let mut source =
-            Message::new(Role::Assistant, PUBLIC.into(), None, Delivery::Accepted).unwrap();
+        let mut source = Message::new(
+            Role::Assistant,
+            public_text.into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
         source.remote_id = Some("public-source".into());
         state.append(member, source.clone()).unwrap();
         let stamp = ProjectionProvenance::new(
@@ -487,5 +496,217 @@ mod tests {
         changed.rooms[0].messages[0].text =
             format!("https://example.org/{}", "x".repeat(MAX_BYTES));
         assert!(painted(&changed, &credentials, group, public).is_none());
+    }
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    #[test]
+    fn group_open_exact_public_slot_explicit_consumption_and_no_private_source() {
+        let (mut state, credentials, group, member, public, private) = fixture();
+        // A retained personal login/vault link must not enter the public
+        // roster or its whole-source session-action check.
+        state
+            .conversations
+            .get_mut(&member)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|row| row.id == private)
+            .unwrap()
+            .text = "[sign in vault](https://example.org/private-only)".into();
+        let before = serde_json::to_vec(&state).unwrap();
+        let pin = painted(&state, &credentials, group, public).unwrap();
+        let links = pin.open(&state, &credentials).unwrap();
+        assert_eq!(
+            links.external_allowed(&state, &credentials),
+            Some(vec![true, true])
+        );
+        assert_eq!(
+            links
+                .candidates()
+                .iter()
+                .map(WebLink::destination)
+                .collect::<Vec<_>>(),
+            ["https://example.org/public", "https://example.net/two"]
+        );
+        assert!(painted(&state, &credentials, group, private).is_none());
+        let second = &links.candidates()[1];
+        assert!(links.prepare_open(&state, &credentials, 0, second).is_err());
+        assert!(links.prepare_open(&state, &credentials, 2, second).is_err());
+        let prepare = || links.prepare_open(&state, &credentials, 1, second).unwrap();
+        let review = prepare();
+        assert_eq!(review.group(), group);
+        assert_eq!(review.message(), public);
+        assert_eq!(review.slot(), 1);
+        assert_eq!(review.destination(), "https://example.net/two");
+        assert!(review.matches_current(&state, &credentials));
+        let nonce = review.id();
+        assert!(review.confirm(&state, &credentials, nonce, false).is_err());
+        let review = prepare();
+        assert!(
+            review
+                .confirm(&state, &credentials, Id::new_v4(), true)
+                .is_err()
+        );
+        let review = prepare();
+        let nonce = review.id();
+        // Consume into the existing cancellation and opaque worker only.
+        // No test calls worker.open or interacts with any real/fake portal.
+        let (cancel, worker) = review.confirm(&state, &credentials, nonce, true).unwrap();
+        cancel.cancel();
+        drop(worker);
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        assert_eq!(
+            links.resolve(&state, &credentials, 1, second),
+            Some("https://example.net/two")
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    #[test]
+    fn group_open_provider_and_session_context_remain_copyable() {
+        for (source, expected) in [
+            (
+                "[provider](https://chatgpt.com/path) https://example.org/public",
+                vec![false, true],
+            ),
+            (
+                "[sign in](https://example.org/path) https://example.net/second",
+                vec![false, false],
+            ),
+            (
+                "https://files.oaiusercontent.com/file https://example.org/public",
+                vec![false, true],
+            ),
+            ("https://example.org/path\n云浏览器", vec![false]),
+        ] {
+            let (state, credentials, group, _, public, _) = fixture_with_public(source);
+            let before = serde_json::to_vec(&state).unwrap();
+            let links = painted(&state, &credentials, group, public)
+                .unwrap()
+                .open(&state, &credentials)
+                .unwrap();
+            assert_eq!(
+                links.external_allowed(&state, &credentials),
+                Some(expected.clone())
+            );
+            for (slot, candidate) in links.candidates().iter().enumerate() {
+                assert_eq!(
+                    links.resolve(&state, &credentials, slot, candidate),
+                    Some(candidate.destination())
+                );
+                assert_eq!(
+                    links
+                        .prepare_open(&state, &credentials, slot, candidate)
+                        .is_ok(),
+                    expected[slot]
+                );
+            }
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        }
+        // A newly configured adapter origin invalidates only Open, not Copy.
+        let (mut state, credentials, group, _, public, _) = fixture();
+        let links = painted(&state, &credentials, group, public)
+            .unwrap()
+            .open(&state, &credentials)
+            .unwrap();
+        let first = &links.candidates()[0];
+        let review = links.prepare_open(&state, &credentials, 0, first).unwrap();
+        let account = Account::new(
+            "Synthetic adapter",
+            Provider::OpenAiCompatible,
+            "https://example.org/v1",
+            "synthetic-model",
+        )
+        .unwrap();
+        state.add_account(account).unwrap();
+        assert!(links.current(&state, &credentials));
+        assert_eq!(
+            links.external_allowed(&state, &credentials),
+            Some(vec![false, true])
+        );
+        assert_eq!(
+            links.resolve(&state, &credentials, 0, first),
+            Some(first.destination())
+        );
+        assert!(!review.matches_current(&state, &credentials));
+        let nonce = review.id();
+        assert!(review.confirm(&state, &credentials, nonce, true).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "portal-open"))]
+    #[test]
+    fn group_open_stale_public_canonical_epoch_route_lifecycle_and_credential() {
+        let (state, mut credentials, group, member, public, private) = fixture();
+        let links = painted(&state, &credentials, group, public)
+            .unwrap()
+            .open(&state, &credentials)
+            .unwrap();
+        let first = &links.candidates()[0];
+        let assert_stale = |changed: &Snapshot| {
+            assert!(links.external_allowed(changed, &credentials).is_none());
+            assert!(links.prepare_open(changed, &credentials, 0, first).is_err());
+            let review = links.prepare_open(&state, &credentials, 0, first).unwrap();
+            assert!(!review.matches_current(changed, &credentials));
+            let nonce = review.id();
+            assert!(review.confirm(changed, &credentials, nonce, true).is_err());
+        };
+        let mut changed = state.clone();
+        changed.rooms[0].messages[0].text = "https://example.org/new".into();
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed
+            .conversations
+            .get_mut(&member)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|row| row.id != private)
+            .unwrap()
+            .dot_observation = Some(DotObservationMetadata {
+            turn_metadata_observed: true,
+            ..Default::default()
+        });
+        // Same public bytes, matching canonical text and unchanged slot still
+        // expire because the exact canonical source revision changed.
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed.rooms[0].projection_provenance.clear();
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed.remove_owned_member(group, member).unwrap();
+        changed.add_owned_member(group, member).unwrap();
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == member)
+            .unwrap()
+            .remote_room = Some("replacement-room".into());
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed.account_lifecycle.push(
+            serde_json::from_value(serde_json::json!({
+                "account":member,"revision":Id::new_v4(),"state":"active",
+            }))
+            .unwrap(),
+        );
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        let account = changed.account(member).unwrap().clone();
+        let tombstone=crate::dot_tombstone::RemoteTombstone::from_wire(&account,
+            &serde_json::json!({"id":"public-source","room_id":account.remote_room,"deleted_at":"2026-01-01T00:00:00Z"})).unwrap().unwrap();
+        changed.dot_tombstones.insert(&account, tombstone).unwrap();
+        assert_stale(&changed);
+        let mut changed = state.clone();
+        changed.rooms[0].messages[1].id = public;
+        assert_stale(&changed);
+        let review = links.prepare_open(&state, &credentials, 0, first).unwrap();
+        credentials
+            .set(member, "replacement-synthetic-only".into())
+            .unwrap();
+        assert!(links.external_allowed(&state, &credentials).is_none());
+        assert!(!review.matches_current(&state, &credentials));
+        let nonce = review.id();
+        assert!(review.confirm(&state, &credentials, nonce, true).is_err());
     }
 }
