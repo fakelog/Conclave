@@ -257,3 +257,161 @@ pub fn resolve_web_link<'a>(source: &'a str, candidate: &WebLink) -> Option<&'a 
         .find(|current| current == candidate)?;
     source.get(found.span)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_links_exact_utf8_spans_and_source_order() {
+        let source = "Начало [обманчивый ярлык](https://example.org/one)\n\n<http://example.net/> and https://example.com/docs.\n\n[angle](<https://example.org/two>) [again](https://example.org/one)";
+        let links = web_links(source);
+        let destinations: Vec<_> = links.iter().map(WebLink::destination).collect();
+        assert_eq!(
+            destinations,
+            vec![
+                "https://example.org/one",
+                "http://example.net/",
+                "https://example.com/docs",
+                "https://example.org/two",
+                "https://example.org/one",
+            ]
+        );
+        for candidate in &links {
+            assert_eq!(source.get(candidate.span()), Some(candidate.destination()));
+            assert_eq!(
+                resolve_web_link(source, candidate),
+                Some(candidate.destination())
+            );
+        }
+        assert!(
+            links
+                .windows(2)
+                .all(|w| w[0].span().end < w[1].span().start)
+        );
+        assert_ne!(links[0].span(), links[4].span());
+        assert_eq!(
+            web_links("https://example.org")[0].destination(),
+            "https://example.org"
+        );
+        assert_eq!(
+            web_links("[x](http://example.org:8080/path)")[0].destination(),
+            "http://example.org:8080/path"
+        );
+    }
+
+    #[test]
+    fn transformed_or_ambiguous_authorities_and_nonweb_are_literal_only() {
+        for raw in [
+            "https://name:secret@example.org/path",
+            "https://@example.org/path",
+            "https://example.org@evil.example/path",
+            "https://example.org?sig=literal",
+            "https://example.org/#part",
+            "https://example.org/%61",
+            "https://example.org/a/../b",
+            "https://example.org:443/path",
+            "https://example.org:0444/path",
+            "https://EXAMPLE.org/path",
+            "HTTPS://example.org/path",
+            "https://example.org./path",
+            "https://-example.org/path",
+            "https://example-.org/path",
+            "https://example..org/path",
+            "https://xn--e1afmkfd.example/path",
+            "https://пример.example/path",
+            "https://127.0.0.1/",
+            "https://127.1/",
+            "https://2130706433/",
+            "https://0x7f.0.0.1/",
+            "https://0177.0.0.1/",
+            "https://[::1]/",
+            "http://localhost/",
+            "https:///example.org",
+            "https://example.org/a\\b",
+            "https://example.org/a\u{202e}b",
+            "https://example.org/a\u{7f}b",
+            "https://example.org/a b",
+            "https://example.org/\tpath",
+            "file:///tmp/file",
+            "dotfile://fixture",
+            "dotatt://fixture",
+            "javascript:alert",
+            "data:text/plain,example",
+        ] {
+            assert!(!plain_web_url(raw), "{raw:?}");
+            assert!(web_links(&format!("[label]({raw})")).is_empty(), "{raw:?}");
+        }
+        for source in [
+            "[label](https://example.org/path \"title\")",
+            "[label]( https://example.org/path)",
+            "[label](https://example.org/path )",
+            "[label](https://example.org/a&#98;)",
+            "[label](https://example.org/a\\.)",
+            "[label][key]\n\n[key]: https://example.org/",
+            "[https://example.org/path][key]\n\n[key]: https://example.net/",
+            "![alt](https://example.org/path)",
+            "`https://example.org/path`",
+            "```text\nhttps://example.org/path\n```",
+            "<a href=\"https://example.org\">https://example.net/</a>",
+            "<div>https://example.org</div>",
+            "[<span>label</span>](https://example.org/path) and https://example.net/",
+            "[<span>label</span>][ref] and https://example.net/\n\n[ref]: https://example.org/path",
+            "[label\u{202e}](https://example.org/path)",
+            "https://example.org/path\u{200d}",
+            "www.example.org/path",
+            "[label]( https://example.org/a b)",
+            "[label](https://example.org/a b)",
+            "https://example.org/path?",
+            "https://example.org/path#",
+            "[label](relative/path)",
+        ] {
+            assert!(web_links(source).is_empty(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_roster_and_exact_reparse_reject_revised_or_displaced_span() {
+        let source = (0..MAX_WEB_LINKS + 4)
+            .map(|i| format!("[link{i}](https://example.org/path{i})"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let links = web_links(&source);
+        assert_eq!(links.len(), MAX_WEB_LINKS);
+        for (i, item) in links.iter().enumerate() {
+            assert_eq!(item.destination(), format!("https://example.org/path{i}"));
+            assert_eq!(source.get(item.span()), Some(item.destination()));
+        }
+        let selected = &links[1];
+        assert!(resolve_web_link(&source.replace("path1)", "pathX)"), selected).is_none());
+        assert!(resolve_web_link(&format!("prefix\n{source}"), selected).is_none());
+        assert!(resolve_web_link(&source.replacen("[link1]", "![link1]", 1), selected).is_none());
+        let outside = WebLink {
+            span: source.rfind("https://example.org/path19").unwrap()..source.len() - 1,
+            destination: "https://example.org/path19".into(),
+        };
+        assert!(resolve_web_link(&source, &outside).is_none());
+        assert!(
+            web_links(&format!(
+                "https://example.org/{}",
+                "x".repeat(MAX_URL_BYTES)
+            ))
+            .is_empty()
+        );
+        assert!(web_links(&format!("{}\nhttps://example.org/", "x".repeat(MAX_BYTES))).is_empty());
+        assert!(
+            web_links(&format!(
+                "{}\nhttps://example.org/",
+                "*".repeat(MAX_MARKERS)
+            ))
+            .is_empty()
+        );
+        assert!(
+            web_links(&format!(
+                "{}\nhttps://example.org/",
+                "x\n".repeat(MAX_LINES)
+            ))
+            .is_empty()
+        );
+    }
+}
