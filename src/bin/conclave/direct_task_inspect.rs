@@ -40,6 +40,8 @@ impl Drop for TaskWorker {
 impl View {
     pub(super) fn direct_task_inspect_admission(&self, id: Id) -> bool {
         self.direct_task_worker.is_none()
+            && self.direct_option_worker.is_none()
+            && self.direct_option_inspect.is_none()
             && self.workbench_page == WorkbenchPage::Chat
             && self.dot_pane == DotPane::Chat
             && !self.busy.contains_key(&id)

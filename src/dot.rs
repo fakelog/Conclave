@@ -4889,7 +4889,7 @@ pub(crate) fn read_option_question(
 ) -> Result<crate::dot_option_inspect::QuestionObservation> {
     DotHttp::new(adapter, account, Some(secret))?.inspect_option_question(row, cancel, guard)
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "desktop-smoke"))]
 pub(crate) fn read_option_question_fixture(
     adapter: &Adapter,
     account: &Account,

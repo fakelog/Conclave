@@ -736,6 +736,7 @@ pub(super) fn current_picker_for_row<'a>(
 fn render_passive_option_picker(
     id: Id,
     picker: &PassiveOptionPicker,
+    inspect: Option<Button>,
     colors: ColorTokens,
 ) -> impl IntoElement {
     let (status, labels): (String, &[String]) = match picker {
@@ -782,6 +783,9 @@ fn render_passive_option_picker(
                 .text_xs()
                 .child(line.clone().test_text(line))
         }))
+        .when_some(inspect, |card, button| {
+            card.child(h_flex().justify_end().child(button))
+        })
         .test_support()
 }
 
@@ -841,6 +845,11 @@ pub(super) fn render_row(
         .and_then(|action| action.quote_text_button(m, actions.as_ref().map(|(_, pin)| pin)));
     let task_inspect = copy_action
         .and_then(|action| action.task_inspect_button(m, actions.as_ref().map(|(_, pin)| pin)));
+    let option_inspect = option_picker.and_then(|_| {
+        copy_action.and_then(|action| {
+            action.option_inspect_button(m, actions.as_ref().map(|(_, pin)| pin))
+        })
+    });
     // Keep card geometry when an overlay temporarily hides its actions.
     // The actual row/pin is still required by every actionable control.
     let article = if article_allowed
@@ -989,7 +998,7 @@ pub(super) fn render_row(
                                 }),
                             |p, card| p.child(render_elicitation(m.id, card, colors)),
                         )
-                        .when_some(option_picker, |p, picker| p.child(render_passive_option_picker(m.id, picker, colors)))
+                        .when_some(option_picker, |p, picker| p.child(render_passive_option_picker(m.id, picker, option_inspect, colors)))
                         .children(m.dot_attachments.iter().map(|att| {
                             h_flex().gap_2().flex_wrap().items_center().child(div()
                                 .text_xs()

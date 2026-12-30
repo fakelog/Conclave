@@ -186,6 +186,52 @@ impl OptionInspectWorker {
         })
     }
 }
+/// Synthetic desktop event/lease tests exercise the actual room, around
+/// and reply parsers. This method is absent from default desktop builds;
+/// even smoke builds require an exact synthetic account and loopback root.
+#[cfg(feature = "desktop-smoke")]
+impl OptionInspectWorker {
+    #[doc(hidden)]
+    pub fn read_for_desktop_fixture(
+        self,
+        root: url::Url,
+        cancel: &AtomicBool,
+    ) -> Result<OptionInspectObservation> {
+        if self.secret.as_str() != "synthetic-option-inspect-token"
+            || self.pin.account.dot_account_id.as_deref() != Some("fixture-option-workspace")
+            || self.pin.account.remote_profile.as_deref() != Some("fixture-profile")
+            || self.pin.account.remote_room.as_deref() != Some("fixture-room")
+            || self.pin.account.proxy.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let guard = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            if secret_hash(&self.secret) != self.pin.credential_hash {
+                return Err(Error::Conflict);
+            }
+            crate::dot_room_proof::check_account_hint(&self.pin.account, &self.secret)
+        };
+        guard()?;
+        let adapter = Adapter::for_account(&self.pin.account)?;
+        let status = crate::dot::read_option_question_fixture(
+            &adapter,
+            &self.pin.account,
+            &self.secret,
+            &self.pin.row,
+            cancel,
+            &guard,
+            root,
+        )?;
+        guard()?;
+        Ok(OptionInspectObservation {
+            pin: self.pin,
+            status,
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuestionObservation {
     SelectionObserved,

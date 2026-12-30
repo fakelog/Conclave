@@ -41,6 +41,22 @@ impl DirectTaskInspectPin {
         self.row.message_id()
     }
 }
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DirectOptionInspectPin {
+    row: DirectCopyPin,
+    lifecycle: Option<Id>,
+    credential_generation: Id,
+    navigation: Id,
+    search: Option<(Id, bool, SharedString)>,
+}
+impl DirectOptionInspectPin {
+    pub(super) fn account_id(&self) -> Id {
+        self.row.account_id()
+    }
+    pub(super) fn message_id(&self) -> Id {
+        self.row.message_id()
+    }
+}
 /// Exact local draft/route lifetime, independent of native Reply authority.
 #[derive(Clone, PartialEq, Eq)]
 struct QuoteScope {
@@ -67,6 +83,7 @@ pub(super) struct CopyRowAction {
     attachment_enabled: bool,
     attachment_preview_enabled: bool,
     task_inspect_enabled: bool,
+    option_inspect_enabled: bool,
     task_lifecycle: Option<Option<Id>>,
     task_search: Option<(Id, bool, SharedString)>,
     quote: Option<QuoteScope>,
@@ -223,6 +240,48 @@ impl CopyRowAction {
             .disabled(!self.task_inspect_enabled || pin.is_none())
             .on_click(move|_,w,app| if let Some(pin)=pin.as_ref() {
                 let _=owner.update(app, |view,cx| view.open_direct_task_inspect(pin,w,cx));
+            }))
+    }
+    pub(super) fn option_inspect_pin(
+        &self,
+        message: &Message,
+        existing: Option<&DirectCopyPin>,
+    ) -> Option<DirectOptionInspectPin> {
+        if !conclave::dot_option_inspect::option_inspect_candidate(&self.scope.account, message) {
+            return None;
+        }
+        let row = match existing {
+            Some(pin) if pin.message == message.id && pin.scope == self.scope => pin.clone(),
+            _ => DirectCopyPin {
+                scope: self.scope.clone(),
+                message: message.id,
+                revision: revision(message)?,
+            },
+        };
+        Some(DirectOptionInspectPin {
+            row,
+            lifecycle: self.task_lifecycle?,
+            credential_generation: self.attachment_generation?,
+            navigation: self.attachment_navigation,
+            search: self.task_search.clone(),
+        })
+    }
+    pub(super) fn option_inspect_button(
+        &self,
+        message: &Message,
+        existing: Option<&DirectCopyPin>,
+    ) -> Option<Button> {
+        if !conclave::dot_option_inspect::option_inspect_candidate(&self.scope.account, message) {
+            return None;
+        }
+        let pin = self.option_inspect_pin(message, existing);
+        let owner = self.owner.clone();
+        Some(Button::new(SharedString::from(format!("direct-option-inspect-{}", message.id)))
+            .small().outline().label("Check question")
+            .tooltip("Review a bounded one-time check of this question and its replies. No sends or automatic refresh.")
+            .disabled(!self.option_inspect_enabled || pin.is_none())
+            .on_click(move|_,w,app| if let Some(pin)=pin.as_ref() {
+                let _=owner.update(app, |view,cx| view.open_direct_option_inspect(pin,w,cx));
             }))
     }
     pub(super) fn attachment_pin(&self, message: &Message) -> Option<DirectAttachmentPin> {
@@ -474,6 +533,7 @@ impl View {
             attachment_preview_enabled: attachment_enabled
                 && self.direct_attachment_preview_local_ready(cx),
             task_inspect_enabled: self.direct_task_inspect_admission(id),
+            option_inspect_enabled: self.direct_option_inspect_admission(id),
             task_lifecycle: self.data.account_lifecycle_revision(id).ok(),
             task_search: self.direct_task_search(id, cx),
             quote: self.direct_quote_scope(id, cx),
@@ -647,6 +707,32 @@ impl View {
         })?;
         self.direct_row_visible(&pin.row, message, cx)
             .then_some(message)
+    }
+    pub(super) fn resolve_current_option_row<'a>(
+        &'a self,
+        pin: &DirectOptionInspectPin,
+        cx: &App,
+    ) -> Option<&'a Message> {
+        if !self.direct_row_scope_current(&pin.row)
+            || self.profile_switch_route_generation != pin.navigation
+            || self.credentials.generation(pin.account_id()) != Some(pin.credential_generation)
+            || self.data.account_lifecycle_revision(pin.account_id()).ok() != Some(pin.lifecycle)
+            || self.direct_task_search(pin.account_id(), cx) != pin.search
+            || self.direct_search_query.read(cx).is_composing()
+        {
+            return None;
+        }
+        let message = pin.row.resolve_with(&self.data, |row| {
+            conclave::dot_option_inspect::option_inspect_candidate(&pin.row.scope.account, row)
+        })?;
+        (self.direct_row_visible(&pin.row, message, cx)
+            && conclave::dot_option_picker::current_direct_picker(
+                &self.data,
+                pin.account_id(),
+                pin.message_id(),
+            )
+            .is_some())
+        .then_some(message)
     }
     pub(super) fn resolve_current_attachment_row<'a>(
         &'a self,

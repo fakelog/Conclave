@@ -127,6 +127,8 @@ mod conclave_native;
 mod direct_article;
 #[path = "conclave/direct_copy.rs"]
 mod direct_copy;
+#[path = "conclave/direct_option_inspect.rs"]
+mod direct_option_inspect;
 #[path = "conclave/direct_reader.rs"]
 mod direct_reader;
 #[path = "conclave/direct_tail_badge.rs"]
@@ -2303,6 +2305,12 @@ struct View {
     room_file_save_test_pending: Option<remote_preview::RoomFileSaveTestCompletion>,
     remote_preview_review: Option<remote_preview::RemotePreviewReview>,
     remote_preview_worker: Option<remote_preview::RemotePreviewWorker>,
+    direct_option_inspect: Option<direct_option_inspect::OptionDialog>,
+    direct_option_worker: Option<direct_option_inspect::OptionWorker>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    direct_option_test_root: Option<url::Url>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    direct_option_test_pending: Option<direct_option_inspect::OptionTestCompletion>,
     direct_task_inspect: Option<direct_task_inspect::TaskDialog>,
     direct_task_worker: Option<direct_task_inspect::TaskWorker>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2658,6 +2666,7 @@ impl View {
                 }
                 this.app_settings_scope_observed = scope;
                 this.cancel_direct_task_scope(window, cx);
+                this.cancel_direct_option_scope(window, cx);
                 this.app_settings_scope_generation = Id::new_v4();
                 this.clear_quarantine_settings();
                 this.close_dot_batch_dialog(window, cx);
@@ -3314,6 +3323,12 @@ impl View {
             room_file_save_test_pending: None,
             remote_preview_review: None,
             remote_preview_worker: None,
+            direct_option_inspect: None,
+            direct_option_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            direct_option_test_root: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            direct_option_test_pending: None,
             direct_task_inspect: None,
             direct_task_worker: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -3510,6 +3525,7 @@ impl View {
             return;
         }
         self.cancel_direct_task_scope(w, cx);
+        self.cancel_direct_option_scope(w, cx);
         self.close_workbench_tool(w, cx);
         self.clean_add_dialog(w, cx);
         self.stop_dot_watch();
@@ -4330,6 +4346,7 @@ impl View {
     }
     fn invalidate_profile_switch_route(&mut self) {
         self.cancel_direct_task_worker();
+        self.cancel_direct_option_worker();
         self.profile_switch_route_generation = Id::new_v4();
         self.group_reference_expanded.clear();
         self.group_reference_reveal = None;
@@ -10467,6 +10484,7 @@ impl View {
         self.cancel_account_file_scope(w, cx);
         self.cancel_remote_preview_scope(w, cx);
         self.cancel_direct_task_scope(w, cx);
+        self.cancel_direct_option_scope(w, cx);
         self.close_room_note_prompt(w, cx);
         if self.selection != selection || self.group_management != management {
             if self.reply_intent_pending()
@@ -13291,6 +13309,7 @@ impl View {
     }
     fn direct_search_changed(&mut self, cx: &mut Context<Self>) {
         self.cancel_task_if_scope_changed(cx);
+        self.cancel_option_if_scope_changed(cx);
         let Some(pin) = self.direct_search.as_ref() else {
             cx.notify();
             return;
@@ -13320,6 +13339,7 @@ impl View {
             return;
         };
         self.cancel_direct_task_scope(w, cx);
+        self.cancel_direct_option_scope(w, cx);
         self.direct_initial_tail = None;
         if self
             .direct_search
@@ -13426,6 +13446,7 @@ impl View {
     }
     fn toggle_direct_search_filter(&mut self, cx: &mut Context<Self>) {
         self.cancel_direct_task_worker();
+        self.cancel_direct_option_worker();
         let Some(pin) = self.direct_search.as_ref() else {
             return;
         };
@@ -13604,6 +13625,7 @@ impl View {
             self.cancel_account_file_scope(w, cx);
             self.cancel_remote_preview_scope(w, cx);
             self.cancel_direct_task_scope(w, cx);
+            self.cancel_direct_option_scope(w, cx);
             self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
             self.close_group_queue_removal(w, cx);
@@ -14067,7 +14089,7 @@ impl View {
                     .child(Button::new("direct-search-prev").small().label("Previous").tooltip("Previous match (Shift+Enter)").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(-1,w,cx))))
                     .child(Button::new("direct-search-next").small().label("Next").tooltip("Next match (Enter)").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(1,w,cx))))
                     .child(Button::new("direct-search-filter").small().label(if pin.filter{"Show all"}else{"Matches only"}).when(pin.filter,|b|b.primary()).on_click(cx.listener(|this,_,_,cx|this.toggle_direct_search_filter(cx))))
-                    .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.cancel_direct_task_scope(w,cx);this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
+                    .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.cancel_direct_task_scope(w,cx);this.cancel_direct_option_scope(w,cx);this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,group_find_paint,cx),|p,find|p.child(find)))
@@ -15905,6 +15927,7 @@ impl View {
             self.close_workbench_tool(w, cx);
         }
         self.cancel_direct_task_scope(w, cx);
+        self.cancel_direct_option_scope(w, cx);
         let settings_scope = (page == WorkbenchPage::Prompts && self.app_settings_open)
             .then(|| self.app_settings_scope_pin(cx));
         let weak = cx.weak_entity();
@@ -16112,6 +16135,7 @@ impl View {
         }
         if self.dot_pane != pane {
             self.cancel_direct_task_scope(w, cx);
+            self.cancel_direct_option_scope(w, cx);
             self.cancel_verified_memory_export();
             if self.dot_pane == DotPane::Native || pane == DotPane::Native {
                 self.direct_scroll_generation = Id::new_v4();
@@ -16230,6 +16254,7 @@ impl View {
                             this.cancel_account_file_scope(w, cx);
                             this.cancel_remote_preview_scope(w, cx);
                             this.cancel_direct_task_scope(w, cx);
+                            this.cancel_direct_option_scope(w, cx);
                             this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
                             this.close_group_queue_removal(w, cx);
@@ -16559,6 +16584,7 @@ impl View {
                             this.cancel_account_file_scope(w, cx);
                             this.cancel_remote_preview_scope(w, cx);
                             this.cancel_direct_task_scope(w, cx);
+                            this.cancel_direct_option_scope(w, cx);
                         }
                         this.invalidate_profile_switch_route();
                         this.workbench_section_closed = Some((this.selection, this.dot_pane, page));
@@ -18150,6 +18176,7 @@ impl Render for View {
         self.invalidate_memory_migration(window, cx);
         self.invalidate_remote_preview_scope(window, cx);
         self.invalidate_direct_task_scope(window, cx);
+        self.invalidate_direct_option_scope(window, cx);
         self.invalidate_saved_document(window, cx);
         self.invalidate_selected_export(window, cx);
         self.invalidate_library_url_scope(window, cx);
