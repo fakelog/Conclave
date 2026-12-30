@@ -94,6 +94,23 @@ mod tests {
     }
 
     #[test]
+    fn recorded_clock_exact_utc_boundary_and_unavailable() {
+        assert_eq!(recorded_clock(0), None);
+        assert_eq!(recorded_clock(u64::MAX), None);
+        assert_eq!(recorded_clock(1).as_deref(), Some("00:00 UTC"));
+        assert_eq!(recorded_clock(DAY - 1).as_deref(), Some("23:59 UTC"));
+        assert_eq!(recorded_clock(DAY).as_deref(), Some("00:00 UTC"));
+        assert_eq!(
+            recorded_clock(DAY + 9 * 60 * 60 * 1000 + 41 * 60 * 1000 + 59_999).as_deref(),
+            Some("09:41 UTC")
+        );
+        assert_eq!(
+            recorded_clock(DAY + 9 * 60 * 60 * 1000 + 42 * 60 * 1000).as_deref(),
+            Some("09:42 UTC")
+        );
+    }
+
+    #[test]
     fn exact_day_boundary_and_five_minute_run() {
         let day_1 = message(Role::Assistant, None, DAY - 1);
         let day_2 = message(Role::Assistant, None, DAY);
