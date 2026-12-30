@@ -6723,3 +6723,7 @@ mod model_roster_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../../gui_tests/conclave_profile_switch_smoke.rs"]
 mod profile_switch_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "native_turn_challenge_tests.rs"]
+mod turn_challenge_tests;
