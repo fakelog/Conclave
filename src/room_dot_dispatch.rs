@@ -181,6 +181,39 @@ impl DotRoomDispatch {
         }
     }
 
+    /// Deterministic desktop fixture only: consume a genuine durable
+    /// synthetic group claim without constructing any provider transport.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn challenge_before_transport_fixture(self, secret: &str) -> Result<DotRoomCompletion> {
+        let account = &self.account;
+        if account.provider != Provider::Dot
+            || account.name != "fixture-group-challenge"
+            || account.base_url != Provider::Dot.default_url()
+            || account.remote_profile.as_deref() != Some("fixture-group-challenge-profile")
+            || account.remote_room.as_deref() != Some("fixture-group-challenge-room")
+            || account.dot_account_id.as_deref() != Some("fixture-group-challenge-workspace")
+            || account.proxy.is_some()
+            || secret != "synthetic-group-challenge-token"
+            || account.id == self.room
+            || self.turn.member != account.id
+            || self.turn.id != self.message.id
+            || self.turn.prompt != self.message.text
+            || self.turn.depth != 0
+            || self.turn.invoked_by.is_some()
+            || self.message.role != Role::User
+            || self.message.member != Some(account.id)
+            || self.message.delivery != Delivery::Sending
+            || self.message.remote_id.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(DotRoomCompletion {
+            dispatch: self,
+            result: Err(Error::DotChallenge),
+        })
+    }
+
     /// Existing native Dot adapter, fixed provider/room/profile/route and
     /// exact journaled user message UUID. No implicit observation or retries.
     pub fn send(self, secret: Option<&str>, cancel: &AtomicBool) -> DotRoomCompletion {
