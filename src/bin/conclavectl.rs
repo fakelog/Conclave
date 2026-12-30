@@ -1432,21 +1432,17 @@ fn run() -> conclave::Result<()> {
             {
                 return Err(conclave::Error::Invalid("credential"));
             }
+            let worker = CliDotAttachmentWorker::capture(&data, id, secret.as_str())?;
             let msg = Message::new_dot_file(&a, (*prompt).into(), journal.clone())?;
             let approved = prepared.approve(&a, &msg, &journal.files, true)?;
             store.claim_dot_file_message(&mut data, id, msg.clone())?;
-            let result = match data.active_account_for(&a, RouteUse::Direct) {
-                Ok(_) => {
-                    let report = approved.send_report(
-                        &a,
-                        &msg,
-                        Some(secret.as_str()),
-                        &AtomicBool::new(false),
-                    );
-                    store.finish_dot_file_report(&mut data, id, &msg, report)
-                }
-                Err(e) => store.finish_dot_file_message(&mut data, id, &msg, Err(e)),
-            };
+            let report = approved.send_report(
+                worker.pin.account(),
+                &msg,
+                Some(worker.secret.as_str()),
+                &worker.cancel,
+            );
+            let result = worker.finish_file(&store, &mut data, &msg, report);
             if result.is_err()
                 && let Some(diagnostic) = data
                     .messages(id)
@@ -1489,21 +1485,22 @@ fn run() -> conclave::Result<()> {
                 true,
             )?;
             let approval = image.approve(sha)?;
-            let adapter = data.adapter_for_active(&a, RouteUse::Direct)?;
             if a.provider == Provider::Dot {
+                let worker = CliDotAttachmentWorker::capture(&data, id, secret.as_str())?;
+                let adapter = worker.pin.adapter()?;
                 let message =
                     Message::new_dot_image(&a, (*prompt).into(), image.receipt().clone())?;
                 let mid = message.id;
                 store.claim_dot_image_message(&mut data, id, message.clone())?;
                 let result = adapter.send_image(
-                    &a,
-                    Some(secret.as_str()),
-                    data.messages(id),
+                    worker.pin.account(),
+                    Some(worker.secret.as_str()),
+                    std::slice::from_ref(&message),
                     approval,
                     mid,
-                    &AtomicBool::new(false),
+                    &worker.cancel,
                 );
-                match store.finish_dot_image_message(&mut data, id, &message, result)? {
+                match worker.finish_image(&store, &mut data, &message, result)? {
                     SendOutcome::Accepted {
                         remote_id: Some(remote_id),
                     } => println!(
@@ -1514,6 +1511,7 @@ fn run() -> conclave::Result<()> {
                 }
                 return Ok(());
             }
+            let adapter = data.adapter_for_active(&a, RouteUse::Direct)?;
             let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
             msg.image = Some(image.receipt().clone());
             let mid = data.append(id, msg)?;
@@ -1619,6 +1617,112 @@ fn run() -> conclave::Result<()> {
         _ => return Err(conclave::Error::Invalid("arguments; use --help")),
     }
     Ok(())
+}
+
+/// A single synchronous Direct attachment worker, captured before its
+/// actual local claim. No credential or lease is persisted.
+struct CliDotAttachmentWorker {
+    credentials: conclave::Credentials,
+    pin: conclave::active_route::WorkerRoutePin,
+    secret: zeroize::Zeroizing<String>,
+    cancel: std::sync::Arc<AtomicBool>,
+    leases: std::collections::BTreeMap<Uuid, std::sync::Arc<AtomicBool>>,
+}
+
+impl CliDotAttachmentWorker {
+    fn capture(state: &conclave::Snapshot, id: Uuid, secret: &str) -> conclave::Result<Self> {
+        use conclave::{Credentials, Error, active_route::WorkerRoutePin};
+        if secret.trim().is_empty() {
+            return Err(Error::MissingCredential);
+        }
+        if secret.trim() != secret {
+            return Err(Error::Invalid("credential"));
+        }
+        let mut credentials = Credentials::default();
+        credentials.set(id, secret.to_owned())?;
+        let pin = WorkerRoutePin::capture(state, &credentials, id, RouteUse::Direct)?;
+        if pin.account().provider != Provider::Dot {
+            return Err(Error::Conflict);
+        }
+        let secret = pin
+            .credential(state, &credentials)?
+            .ok_or(Error::MissingCredential)?;
+        let cancel = pin.cancellation();
+        let leases = std::collections::BTreeMap::from([(id, cancel.clone())]);
+        Ok(Self {
+            credentials,
+            pin,
+            secret,
+            cancel,
+            leases,
+        })
+    }
+
+    fn finish_file(
+        self,
+        store: &Store,
+        state: &mut conclave::Snapshot,
+        expected: &Message,
+        report: conclave::dot_upload::FileSendReport,
+    ) -> conclave::Result<SendOutcome> {
+        let id = self.pin.account().id;
+        let lease = self.leases.get(&id);
+        if report.reported_dot_challenge_for(expected) {
+            let completion = store.finish_dot_file_challenge(
+                state,
+                &self.credentials,
+                &self.pin,
+                lease,
+                expected,
+                &report,
+            );
+            report_cli_challenge_pause(completion.is_ok());
+            completion?;
+            return report.into_result();
+        }
+        self.pin
+            .require_current_callback(state, &self.credentials, lease)?;
+        store.finish_dot_file_report(state, id, expected, report)
+    }
+
+    fn finish_image(
+        self,
+        store: &Store,
+        state: &mut conclave::Snapshot,
+        expected: &Message,
+        result: conclave::Result<SendOutcome>,
+    ) -> conclave::Result<SendOutcome> {
+        let id = self.pin.account().id;
+        let lease = self.leases.get(&id);
+        if matches!(&result, Err(conclave::Error::DotChallenge)) {
+            let completion = store.finish_dot_image_challenge(
+                state,
+                &self.credentials,
+                &self.pin,
+                lease,
+                expected,
+                &result,
+            );
+            report_cli_challenge_pause(completion.is_ok());
+            completion?;
+            return result;
+        }
+        self.pin
+            .require_current_callback(state, &self.credentials, lease)?;
+        store.finish_dot_image_message(state, id, expected, result)
+    }
+}
+
+fn report_cli_challenge_pause(committed: bool) {
+    if committed {
+        eprintln!(
+            "Dot challenge reported; future enabled schedules for this account were paused. No retry."
+        );
+    } else {
+        eprintln!(
+            "Dot challenge reported; schedule pause not saved. Manually pause this account's enabled schedules before running scheduled work. Complete verification on the official ChatGPT site if requested. No retry."
+        );
+    }
 }
 
 /// Synchronous CLI owns the locked workspace and one session-only worker.
