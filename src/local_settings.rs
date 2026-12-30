@@ -254,6 +254,54 @@ mod tests {
         assert_eq!(store.load().unwrap().local_settings, preferences);
     }
     #[test]
+    fn group_notification_setting_is_independent_default_off_and_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut state = store.load().unwrap();
+        assert!(!state.local_settings.dot_group_notifications);
+        let mut settings = state.local_settings;
+        settings.dot_live_notifications = true;
+        store.save_local_settings(&mut state, settings).unwrap();
+        let old = serde_json::to_value(&state).unwrap();
+        assert!(
+            old["local_settings"]
+                .get("dot_group_notifications")
+                .is_none()
+        );
+        assert!(
+            !serde_json::from_value::<Snapshot>(old.clone())
+                .unwrap()
+                .local_settings
+                .dot_group_notifications
+        );
+        settings.dot_group_notifications = true;
+        store.save_local_settings(&mut state, settings).unwrap();
+        assert_eq!(store.load().unwrap().local_settings, settings);
+        let mut enabled = serde_json::to_value(&state).unwrap();
+        assert_eq!(enabled["local_settings"]["dot_group_notifications"], true);
+        enabled["local_settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dot_group_notifications");
+        assert_eq!(old, enabled);
+        assert!(
+            serde_json::from_value::<LocalSettings>(json!({"dot_group_notifications":"yes"}))
+                .is_err()
+        );
+        settings.dot_group_notifications = false;
+        assert!(
+            Store::new(path.clone())
+                .save_local_settings(&mut state, settings)
+                .is_err()
+        );
+        assert!(state.local_settings.dot_group_notifications);
+        assert!(store.load().unwrap().local_settings.dot_group_notifications);
+        store.save_local_settings(&mut state, settings).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), old);
+        assert!(state.local_settings.dot_live_notifications);
+    }
+    #[test]
     fn new_live_dot_reply_is_exact_fresh_and_never_ack_or_history() {
         use crate::RoomMode;
         let mut before = Snapshot::default();

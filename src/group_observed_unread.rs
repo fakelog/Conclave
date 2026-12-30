@@ -888,6 +888,16 @@ mod tests {
         notice: Option<&GroupNoticePin>,
         mutate_report: impl FnOnce(&mut CatchUpReport),
     ) -> bool {
+        poll_both(s, markers, run, notice, None, mutate_report).one_shot
+    }
+    fn poll_both(
+        s: &mut Snapshot,
+        markers: &mut GroupObservedUnread,
+        run: Run<'_>,
+        notice: Option<&GroupNoticePin>,
+        global: Option<(&GroupGlobalNoticePin, &GroupNoticePreference)>,
+        mutate_report: impl FnOnce(&mut CatchUpReport),
+    ) -> GroupNoticeEvidence {
         let (scope, _) =
             GroupHistoryScope::capture(s, run.credentials, run.room, run.account.id, run.normal)
                 .unwrap();
@@ -935,12 +945,7 @@ mod tests {
             completed_ms: run.completed,
             window_inactive: run.inactive,
         };
-        if notice.is_none() {
-            markers.complete_scan(&before, s, run.credentials, completed);
-            false
-        } else {
-            markers.complete_scan_with_notice(&before, s, run.credentials, completed, notice)
-        }
+        markers.complete_scan_with_notices(&before, s, run.credentials, completed, notice, global)
     }
     // Exact I575 single-row resolution as the differential oracle.
     fn old_current_source<'a>(
@@ -1603,6 +1608,189 @@ mod tests {
         );
         assert!(m.summary(&s, &c, g).is_none());
     }
+    #[test]
+    fn global_group_notice_requires_current_enable_boundary_and_complete_scan() {
+        let (mut s, c, a, g, watch) = setup();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        assert!(GroupNoticePreference::from_committed(&s, 100_005).is_none());
+        s.local_settings.dot_group_notifications = true;
+        let preference = GroupNoticePreference::from_committed(&s, 100_025).unwrap();
+        let first = preference.capture(&s, &c, (g, watch)).unwrap();
+        let bell = GroupNoticePin::capture(&s, &c, (g, watch), 100_005).unwrap();
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        let none = GroupNoticeEvidence::default();
+        let both = GroupNoticeEvidence {
+            one_shot: true,
+            global: true,
+        };
+        let bell_only = GroupNoticeEvidence {
+            one_shot: true,
+            global: false,
+        };
+        let global_only = GroupNoticeEvidence {
+            one_shot: false,
+            global: true,
+        };
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_010, 100_020, vec![wire("baseline", 100_015)]),
+                Some(&bell),
+                Some((&first, &preference)),
+                |_| {}
+            ),
+            none
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_021, 100_040, vec![wire("pre-enable-scan", 100_030)]),
+                Some(&bell),
+                Some((&first, &preference)),
+                |_| {}
+            ),
+            bell_only
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                Run {
+                    inactive: false,
+                    ..run(100_050, 100_060, vec![wire("focused", 100_055)])
+                },
+                Some(&bell),
+                Some((&first, &preference)),
+                |_| {}
+            ),
+            bell_only
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_070, 100_080, vec![wire("fresh", 100_075)]),
+                Some(&bell),
+                Some((&first, &preference)),
+                |_| {}
+            ),
+            both
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_090, 100_100, vec![wire("fresh", 100_075)]),
+                Some(&bell),
+                Some((&first, &preference)),
+                |_| {}
+            ),
+            none
+        );
+        // Explicit preference rotation on toggle, even if enabled again. The
+        // older captured generation must not observe a message after enable.
+        s.local_settings.dot_group_notifications = false;
+        assert!(preference.capture(&s, &c, (g, watch)).is_err());
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_110, 100_120, vec![wire("disabled", 100_115)]),
+                None,
+                Some((&first, &preference)),
+                |_| {}
+            ),
+            none
+        );
+        s.local_settings.dot_group_notifications = true;
+        let next = GroupNoticePreference::from_committed(&s, 100_125).unwrap();
+        let current = next.capture(&s, &c, (g, watch)).unwrap();
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_130, 100_140, vec![wire("aba", 100_135)]),
+                None,
+                Some((&first, &next)),
+                |_| {}
+            ),
+            none
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_150, 100_160, vec![wire("current", 100_155)]),
+                None,
+                Some((&current, &next)),
+                |_| {}
+            ),
+            global_only
+        );
+        // Partial/gap breaks baseline; the next complete scan is baseline only.
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                Run {
+                    force_gap: true,
+                    ..run(100_170, 100_180, vec![wire("gap", 100_175)])
+                },
+                None,
+                Some((&current, &next)),
+                |_| {}
+            ),
+            none
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_190, 100_200, vec![wire("new-baseline", 100_195)]),
+                None,
+                Some((&current, &next)),
+                |_| {}
+            ),
+            none
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_210, 100_220, vec![wire("clean", 100_215)]),
+                None,
+                Some((&current, &next)),
+                |_| {}
+            ),
+            global_only
+        );
+        assert_eq!(
+            poll_both(
+                &mut s,
+                &mut m,
+                run(100_230, 100_240, vec![wire("duplicate-report", 100_235)]),
+                None,
+                Some((&current, &next)),
+                |report| report.duplicate_ids = 1
+            ),
+            none
+        );
+    }
+
     #[test]
     fn group_notice_requires_post_arm_scan_and_fresh_message_independent_of_focus() {
         let (mut s, c, a, g, watch) = setup();
