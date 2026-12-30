@@ -187,6 +187,14 @@ pub struct WebLinkOpenWorker {
     cancellation: async_channel::Receiver<()>,
 }
 impl WebLinkOpenWorker {
+    /// Desktop smoke tests retain the opaque worker without opening the
+    /// real portal. Observe only whether the exact GUI cancellation fired.
+    #[cfg(feature = "desktop-smoke")]
+    #[doc(hidden)]
+    pub fn cancelled_for_desktop_fixture(&self) -> bool {
+        self.cancellation.is_closed()
+    }
+
     pub async fn open(self) -> WebLinkOpenOutcome {
         self.open_with(
             zbus::connection::Builder::session()
