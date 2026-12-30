@@ -15,6 +15,7 @@ enum Goal {
         id: Id,
         digest: [u8; 32],
         preview: String,
+        references: usize,
     },
     Handoff,
     Unavailable,
@@ -141,7 +142,20 @@ impl GroupGoalStrip {
                     .as_ref()
                     .try_into()
                     .map_err(|_| Error::Local)?;
-                let preview = bounded_preview(&row.text);
+                // A reviewed reference row has an exact presentation separate
+                // from its canonical dispatch body. Never infer it from markers.
+                let (mut preview, references) = room.reference_presentation(row).map_or_else(
+                    || (bounded_preview(&row.text), 0),
+                    |presentation| {
+                        (
+                            bounded_preview(presentation.caption),
+                            presentation.references.len(),
+                        )
+                    },
+                );
+                if preview.is_empty() && references != 0 {
+                    preview = "Reference submission".into();
+                }
                 if preview.is_empty() {
                     Goal::Unavailable
                 } else {
@@ -149,6 +163,7 @@ impl GroupGoalStrip {
                         id: row.id,
                         digest,
                         preview,
+                        references,
                     }
                 }
             } else {
@@ -189,6 +204,12 @@ impl GroupGoalStrip {
             Goal::User { preview, .. } => preview,
             Goal::Handoff => "Reviewed handoff (prompt omitted)",
             Goal::Unavailable => "Current group prompt unavailable",
+        }
+    }
+    pub fn reference_count(&self) -> usize {
+        match self.goal {
+            Goal::User { references, .. } => references,
+            _ => 0,
         }
     }
     pub fn message(&self) -> Option<Id> {
@@ -250,6 +271,143 @@ mod tests {
             .create_owned_room("Fixture", vec![a, b], RoomMode::Manual)
             .unwrap();
         (state, group, a, b)
+    }
+
+    fn reviewed_goal_fixture(caption: &str) -> (tempfile::TempDir, Snapshot, Id, Id, String) {
+        use crate::group_text_reference::{
+            OutboundReferenceInput, OutboundReferenceReview, PreparedReferences, Selection,
+        };
+        let (mut state, group, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("one.txt"), dir.path().join("two.txt")];
+        std::fs::write(&paths[0], "HIDDEN REFERENCE BODY Ω").unwrap();
+        std::fs::write(&paths[1], "SECOND REFERENCE BODY").unwrap();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(a, "synthetic-alpha".into()).unwrap();
+        credentials.set(b, "synthetic-beta".into()).unwrap();
+        let prepared = PreparedReferences::open_picker_selection(
+            &state,
+            group,
+            &[
+                Selection::new(&paths[0], "one.txt", "text/plain"),
+                Selection::new(&paths[1], "two.txt", "text/plain"),
+            ],
+            &paths,
+            0,
+            true,
+        )
+        .unwrap();
+        let ids = [prepared.added()[0].id(), prepared.added()[1].id()];
+        let input = OutboundReferenceInput {
+            caption,
+            targets: &[b, a],
+            explicit_selected_target: true,
+            reference_ids: &ids,
+            credentials: &credentials,
+            busy: &BTreeSet::new(),
+        };
+        let review = OutboundReferenceReview::prepare(&state, &prepared, &input).unwrap();
+        let body = review.body().to_owned();
+        let id = review.id();
+        let candidate = review.confirm(id, &state, &prepared, &input, true).unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store
+            .enqueue_group_text_reference(&mut state, candidate, &prepared, &input)
+            .unwrap();
+        (dir, state, group, a, body)
+    }
+
+    #[test]
+    fn group_goal_reviewed_reference_caption_count_and_exact_canonical_pin() {
+        let (dir, state, group, a, body) = reviewed_goal_fixture("  Current task Ω  ");
+        let bytes = std::fs::read(dir.path().join("workspace.json")).unwrap();
+        let baseline = serde_json::to_vec(&state).unwrap();
+        let row = state.rooms[0].messages.last().unwrap();
+        let strip = GroupGoalStrip::capture(&state, group).unwrap().unwrap();
+        assert_eq!(strip.prompt(), "Current task Ω");
+        assert_eq!(strip.reference_count(), 2);
+        assert_eq!(strip.message(), Some(row.id));
+        assert_eq!(strip.queued(), 2);
+        assert_eq!(row.text, body);
+        assert!(state.rooms[0].queue.iter().all(|turn| turn.prompt == body));
+        let persisted: Snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(persisted.rooms[0].queue, state.rooms[0].queue);
+        assert_eq!(persisted.rooms[0].messages, state.rooms[0].messages);
+        assert!(strip.current(&state));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        assert_eq!(
+            std::fs::read(dir.path().join("workspace.json")).unwrap(),
+            bytes
+        );
+
+        // Exact full body and presentation count are pinned. Invalid detached
+        // metadata and untagged literal lookalikes do not create disclosure.
+        let mut invalid = state.clone();
+        invalid.rooms[0].messages.last_mut().unwrap().text.push('!');
+        let invalid_row = invalid.rooms[0].messages.last().unwrap();
+        assert!(
+            invalid.rooms[0]
+                .reference_presentation(invalid_row)
+                .is_none()
+        );
+        assert!(!strip.current(&invalid));
+        let invalid_strip = GroupGoalStrip::capture(&invalid, group).unwrap().unwrap();
+        assert_eq!(invalid_strip.reference_count(), 0);
+        assert_eq!(invalid_strip.prompt(), bounded_preview(&invalid_row.text));
+
+        // Simulate a different still-valid reviewed presentation with the
+        // same visible caption and count but a changed hidden reference.
+        let mut changed = invalid;
+        let changed_text = changed.rooms[0].messages.last().unwrap().text.clone();
+        let metadata = changed.rooms[0]
+            .reference_presentations
+            .get_mut(&row.id)
+            .unwrap();
+        let mut json = serde_json::to_value(&*metadata).unwrap();
+        let hex = ring::digest::digest(&ring::digest::SHA256, changed_text.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        json["body_sha256"] = hex.into();
+        json["references"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["content_end"] = changed_text.len().into();
+        *metadata = serde_json::from_value(json).unwrap();
+        let new = GroupGoalStrip::capture(&changed, group).unwrap().unwrap();
+        assert_eq!(new.prompt(), strip.prompt());
+        assert_eq!(new.reference_count(), strip.reference_count());
+        assert!(!strip.current(&changed));
+
+        let mut untagged = state.clone();
+        untagged.rooms[0].reference_presentations.clear();
+        let absent = GroupGoalStrip::capture(&untagged, group).unwrap().unwrap();
+        assert_eq!(absent.reference_count(), 0);
+        assert_eq!(absent.prompt(), bounded_preview(&body));
+        assert!(!strip.current(&untagged));
+
+        untagged.rooms[0].stop();
+        untagged.rooms[0].submit(body.clone(), &[a]).unwrap();
+        let ordinary = GroupGoalStrip::capture(&untagged, group).unwrap().unwrap();
+        assert_eq!(ordinary.reference_count(), 0);
+        assert_eq!(ordinary.prompt(), bounded_preview(&body));
+        assert_ne!(ordinary.message(), strip.message());
+    }
+
+    #[test]
+    fn group_goal_reference_caption_sanitized_to_empty_stays_neutral() {
+        let (_dir, state, group, _, _) = reviewed_goal_fixture("\u{200e}");
+        let strip = GroupGoalStrip::capture(&state, group).unwrap().unwrap();
+        assert_eq!(strip.prompt(), "Reference submission");
+        assert_eq!(strip.reference_count(), 2);
+        assert_eq!(
+            strip.message(),
+            state.rooms[0].messages.last().map(|row| row.id)
+        );
     }
 
     #[test]

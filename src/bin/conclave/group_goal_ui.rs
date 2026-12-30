@@ -79,11 +79,17 @@ impl View {
         let strip = &pin.strip;
         let expanded = self.group_goal_expanded == Some(room);
         let prompt = SharedString::from(strip.prompt().to_owned());
+        let references = match strip.reference_count() {
+            0 => String::new(),
+            1 => " · 1 reference".to_owned(),
+            count => format!(" · {count} references"),
+        };
         let summary = SharedString::from(format!(
-            "{} queued · {} claimed{}",
+            "{} queued · {} claimed{}{}",
             strip.queued(),
             usize::from(strip.active()),
-            if strip.paused() { " · paused" } else { "" }
+            if strip.paused() { " · paused" } else { "" },
+            references,
         ));
         let toggle_pin = pin.clone();
         let jump_pin = pin.clone();
