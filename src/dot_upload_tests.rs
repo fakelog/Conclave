@@ -2564,3 +2564,227 @@ fn reviewed_plain_text_with_pnm_like_prefix_is_not_an_image_upload() {
         .unwrap();
     assert_eq!(state.messages(a.id)[0].delivery, Delivery::Accepted);
 }
+
+fn challenge_once(challenge: bool) -> (Url, thread::JoinHandle<Request>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read(&mut stream);
+        let marker = if challenge {
+            "cf-mitigated: challenge\r\n"
+        } else {
+            ""
+        };
+        write!(
+            stream,
+            "HTTP/1.1 403 Forbidden\r\n{marker}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        request
+    });
+    (root, handle)
+}
+
+#[test]
+fn live_reply_file_challenge_evidence_is_exact_current_claim_only() {
+    for challenge in [true, false] {
+        let (dir, store, mut state, a, mut credentials, target) = reply_files_setup();
+        let claim = reply_files_claim(
+            &dir,
+            &store,
+            &mut state,
+            &a,
+            &credentials,
+            target,
+            "literal",
+        );
+        let expected = claim.message().clone();
+        let worker = claim
+            .authorize(&state, &credentials, &BTreeSet::new())
+            .ok()
+            .unwrap();
+        let (root, witness) = challenge_once(challenge);
+        let completion = worker.send_fixture(&AtomicBool::new(false), root);
+        assert!(witness.join().unwrap().line.starts_with("GET "));
+        assert_eq!(
+            completion.report.reported_dot_challenge_for(&expected),
+            challenge
+        );
+        assert_eq!(
+            completion.current_dot_challenge_account(&state, &credentials),
+            challenge.then_some(a.id)
+        );
+        let mut impossible = FileProgress::new(
+            expected.dot_file_upload.as_ref().unwrap().files.len(),
+            &expected,
+        );
+        impossible.phase = FileSendPhase::SignedStoragePut;
+        assert!(
+            !impossible
+                .finish(Err(Error::DotChallenge))
+                .reported_dot_challenge_for(&expected)
+        );
+        let mut changed = expected.clone();
+        changed.id = Id::new_v4();
+        assert!(!completion.report.reported_dot_challenge_for(&changed));
+        changed = expected.clone();
+        changed.delivery = Delivery::Unknown;
+        assert!(!completion.report.reported_dot_challenge_for(&changed));
+        let mut stale = state.clone();
+        stale
+            .conversations
+            .get_mut(&a.id)
+            .unwrap()
+            .messages
+            .last_mut()
+            .unwrap()
+            .text
+            .push('!');
+        assert_eq!(
+            completion.current_dot_challenge_account(&stale, &credentials),
+            None
+        );
+        let mut duplicate = state.clone();
+        duplicate
+            .conversations
+            .get_mut(&a.id)
+            .unwrap()
+            .messages
+            .push(expected.clone());
+        assert_eq!(
+            completion.current_dot_challenge_account(&duplicate, &credentials),
+            None
+        );
+        credentials.set(a.id, "fixture-replaced".into()).unwrap();
+        assert_eq!(
+            completion.current_dot_challenge_account(&state, &credentials),
+            None
+        );
+        assert!(
+            store
+                .finish_dot_reply_files(&mut state, &credentials, completion)
+                .is_err()
+        );
+        assert_eq!(
+            state.messages(a.id).last().unwrap().delivery,
+            Delivery::Unknown
+        );
+    }
+}
+
+#[test]
+fn live_signed_file_challenge_evidence_is_exact_current_claim_only() {
+    for challenge in [true, false] {
+        let (dir, store, mut state, a, mut credentials) = mixed_setup();
+        let prepared = SignedFilePrepared::prepare(
+            &state,
+            &credentials,
+            draft(&a, &dir),
+            "caption",
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let receipts = prepared.receipts().to_vec();
+        let claim = prepared
+            .claim(
+                &store,
+                &mut state,
+                &credentials,
+                &SignedFileReview {
+                    caption: "caption",
+                    receipts: &receipts,
+                    explicit_signed_transport: true,
+                    blocked: &BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let worker = claim
+            .authorize(&state, &credentials, &BTreeSet::new())
+            .ok()
+            .unwrap();
+        let (root, witness) = challenge_once(challenge);
+        let completion = worker.send_fixture(&AtomicBool::new(false), root);
+        assert!(witness.join().unwrap().line.starts_with("GET "));
+        assert_eq!(
+            completion.current_dot_challenge_account(&state, &credentials),
+            challenge.then_some(a.id)
+        );
+        let mut stale = state.clone();
+        stale
+            .conversations
+            .get_mut(&a.id)
+            .unwrap()
+            .messages
+            .last_mut()
+            .unwrap()
+            .delivery = Delivery::Unknown;
+        assert_eq!(
+            completion.current_dot_challenge_account(&stale, &credentials),
+            None
+        );
+        credentials.set(a.id, "fixture-replaced".into()).unwrap();
+        assert_eq!(
+            completion.current_dot_challenge_account(&state, &credentials),
+            None
+        );
+        assert!(
+            store
+                .finish_dot_signed_files(&mut state, &credentials, completion)
+                .is_err()
+        );
+        assert_eq!(
+            state.messages(a.id).last().unwrap().delivery,
+            Delivery::Unknown
+        );
+    }
+}
+
+#[test]
+fn reply_text_challenge_evidence_is_exact_current_claim_only() {
+    for challenge in [true, false] {
+        let (_dir, store, mut state, a, mut credentials, target) = reply_files_setup();
+        let reply =
+            crate::dot_reply_send::ReplyDraft::prepare(&state, &credentials, a.id, target).unwrap();
+        let claim = store
+            .claim_dot_reply(&mut state, &credentials, reply, "literal".into(), false)
+            .unwrap();
+        let completion = claim.complete_fixture(Err(if challenge {
+            Error::DotChallenge
+        } else {
+            Error::Http(403)
+        }));
+        assert_eq!(
+            completion.current_dot_challenge_account(&state, &credentials),
+            challenge.then_some(a.id)
+        );
+        let mut stale = state.clone();
+        stale
+            .conversations
+            .get_mut(&a.id)
+            .unwrap()
+            .messages
+            .last_mut()
+            .unwrap()
+            .delivery = Delivery::Unknown;
+        assert_eq!(
+            completion.current_dot_challenge_account(&stale, &credentials),
+            None
+        );
+        credentials.set(a.id, "fixture-replaced".into()).unwrap();
+        assert_eq!(
+            completion.current_dot_challenge_account(&state, &credentials),
+            None
+        );
+        assert_eq!(
+            store
+                .finish_dot_reply(&mut state, &credentials, completion)
+                .unwrap(),
+            Delivery::Unknown
+        );
+    }
+}
