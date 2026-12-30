@@ -104,6 +104,9 @@ impl NativeTurnDraft {
     pub fn target(&self) -> &NativeThreadTarget {
         &self.target
     }
+    pub(crate) fn matches_literal(&self, model: &str, effort: &str, prompt: &str) -> bool {
+        self.model == model && self.effort == effort && self.text == prompt
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NativeToolObservation {

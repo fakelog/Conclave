@@ -1,11 +1,13 @@
 //! Shared native-only durable turn boundary for CLI and GPUI.
-//! No transport or credentials in this module; no Calpico projection.
+//! No transport, credential persistence or Calpico projection.
 use crate::{
-    Account, Error, Id, Result, Snapshot, Store,
-    active_route::RouteUse,
+    Account, Credentials, Error, Id, Provider, Result, Snapshot, Store,
+    active_route::{RouteUse, WorkerRoutePin},
     dot_native::{NativeThreadTarget, NativeTurnEvent, NativeTurnObservation},
     dot_native_journal::{NativeClaim, NativeMode, NativeState},
 };
+
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub struct NativeClaimSpec<'a> {
     pub account: &'a Account,
@@ -14,6 +16,13 @@ pub struct NativeClaimSpec<'a> {
     pub model: &'a str,
     pub effort: &'a str,
     pub prompt: &'a str,
+}
+/// Borrow the original admitted native claim and actual worker result,
+/// together with the completion time. No new transport authority.
+pub struct NativeChallengeFinish<'a> {
+    pub claim: &'a NativeClaim,
+    pub result: &'a Result<NativeTurnObservation>,
+    pub now: u64,
 }
 fn scope(state: &Snapshot, expected: &Account, target: &NativeThreadTarget) -> Result<()> {
     state.active_account_for(expected, RouteUse::Direct)?;
@@ -27,6 +36,49 @@ fn commit(store: &Store, state: &mut Snapshot, candidate: Snapshot) -> Result<()
     *state = candidate;
     Ok(())
 }
+impl Snapshot {
+    fn require_current_native_challenge(
+        &self,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        claim: &NativeClaim,
+        result: &Result<NativeTurnObservation>,
+    ) -> Result<()> {
+        let account = pin.account();
+        let target = claim.draft().target();
+        if !matches!(result, Err(Error::DotChallenge))
+            || account.provider != Provider::Dot
+            || !credentials.contains(account.id)
+            || target.account() != account.id
+        {
+            return Err(Error::Conflict);
+        }
+        scope(self, account, target)?;
+        pin.require_current_callback(self, credentials, lease)?;
+        self.native_journal.validate()?;
+        if !claim.matches_initial_record(self.native_journal.get(claim.id())?) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Ephemeral current pre-upgrade evidence for the caller to prevent
+    /// automatic work immediately. Not proof of a durable pause or finish.
+    pub fn current_native_challenge_account(
+        &self,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        claim: &NativeClaim,
+        result: &Result<NativeTurnObservation>,
+    ) -> Option<Id> {
+        self.require_current_native_challenge(credentials, pin, lease, claim, result)
+            .is_ok()
+            .then_some(pin.account().id)
+    }
+}
+
 impl Store {
     /// A new ephemeral claim is returned only after durable save. Exact
     /// account owner/route, existing native ID, prompt and model/effort.
@@ -85,6 +137,36 @@ impl Store {
         commit(self, state, next)?;
         Ok(status)
     }
+    /// The Native App-Server reports typed HTTP challenge only during
+    /// WebSocket upgrade, before any session or turn event. Require the
+    /// original pristine claim and current actual worker lease; preserve
+    /// any accepted/terminal or contradictory evidence unchanged.
+    pub fn commit_native_challenge_finish(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        completion: NativeChallengeFinish<'_>,
+    ) -> Result<NativeState> {
+        let NativeChallengeFinish { claim, result, now } = completion;
+        state.require_current_native_challenge(credentials, pin, lease, claim, result)?;
+        let account = pin.account();
+        let target = claim.draft().target();
+        let mut next = state.clone();
+        next.native_journal
+            .finish(claim.id(), target, Err(Error::DotChallenge), now)?;
+        if next.native_journal.get(claim.id())?.state() != NativeState::Unknown {
+            return Err(Error::Conflict);
+        }
+        next.pause_enabled_dot_schedules(account);
+        // The original durable claim has already saved. Never retry a
+        // different prior or fall back to an ordinary completion on failure.
+        self.save_schedule_challenge_exact(state, &next)?;
+        *state = next;
+        Ok(NativeState::Unknown)
+    }
+
     /// Stop local uncertainty only: no remote action. If exact remote terminal
     /// evidence is already durable, preserve it. Deliberately does not require
     /// current route ownership: stale routes cannot project remote evidence,

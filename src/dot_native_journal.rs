@@ -258,6 +258,7 @@ pub struct NativeClaim {
     id: Id,
     mode: NativeMode,
     draft: NativeTurnDraft,
+    created_at_ms: u64,
 }
 impl NativeClaim {
     pub fn id(&self) -> Id {
@@ -268,6 +269,23 @@ impl NativeClaim {
     }
     pub fn draft(&self) -> &NativeTurnDraft {
         &self.draft
+    }
+    /// A typed HTTP upgrade challenge is only possible before any native
+    /// session event. Do not reinterpret accepted or terminal evidence.
+    pub(crate) fn matches_initial_record(&self, row: &NativeRecord) -> bool {
+        row.id == self.id
+            && row.matches(self.draft.target())
+            && row.mode == self.mode
+            && self
+                .draft
+                .matches_literal(&row.model, &row.effort, &row.prompt)
+            && row.created_at_ms == self.created_at_ms
+            && row.updated_at_ms == self.created_at_ms
+            && row.state == NativeState::Claimed
+            && row.remote_turn_id.is_none()
+            && row.interrupt == InterruptProgress::None
+            && row.messages.is_empty()
+            && row.tools.is_empty()
     }
 }
 
@@ -384,7 +402,12 @@ impl NativeJournal {
         });
         next.validate()?;
         *self = next;
-        Ok(NativeClaim { id, mode, draft })
+        Ok(NativeClaim {
+            id,
+            mode,
+            draft,
+            created_at_ms: now,
+        })
     }
     /// Process events only in the exact bound adapter callback: the transport
     /// scopes item events to its accepted native turn on one socket. Since
