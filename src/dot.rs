@@ -3717,6 +3717,17 @@ impl<'a> DotHttp<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
+        self.inspect_around_response(proof, remote, max_items, &observed, inspect)
+    }
+
+    fn inspect_around_response<T>(
+        &self,
+        proof: &crate::dot_room_proof::DotRoomProof,
+        remote: &str,
+        max_items: usize,
+        observed: &Value,
+        inspect: impl FnOnce(&Value, &Message) -> Result<T>,
+    ) -> Result<(T, Message, Option<String>)> {
         if observed
             .get("room_id")
             .is_some_and(|v| v.as_str() != Some(proof.room()))
@@ -3762,7 +3773,7 @@ impl<'a> DotHttp<'a> {
         // A reported scope is a transient equality witness, never a
         // routing selector or authority to infer a workspace header.
         let mut reported_scope = self.account.dot_account_id.as_deref();
-        for doc in [&observed, raw] {
+        for doc in [observed, raw] {
             if let Some(scope) = doc.get("account_id") {
                 let scope = scope
                     .as_str()
@@ -3778,6 +3789,191 @@ impl<'a> DotHttp<'a> {
         let extra = inspect(raw, &fresh)?;
         Ok((extra, fresh, reported_scope.map(str::to_owned)))
     }
+    /// All actual option-selection reads have an isolated strict decoder
+    /// and the exact durable/cancellation guard at both request boundaries.
+    fn option_selection_get(
+        &self,
+        request: &crate::dot_option_send::OptionTransportRequest<'_>,
+        url: url::Url,
+    ) -> Result<Value> {
+        request.guard()?;
+        let result = self
+            .adapter
+            .request(self.account, self.secret, url, reqwest::Method::GET, None)
+            .and_then(crate::dot_option_transport::strict_json);
+        request.guard()?;
+        result
+    }
+
+    fn send_option_selection(
+        &self,
+        request: &crate::dot_option_send::OptionTransportRequest<'_>,
+    ) -> Result<()> {
+        use crate::dot_option_inspect::{QuestionObservation, ReplyScan, fresh_question};
+        use crate::dot_option_transport::{
+            body, check_page_scope, check_reply_evidence, check_reported_actor, check_scope,
+            receipt, strict_json,
+        };
+        if self.account != request.account() || self.secret != Some(request.secret()) {
+            return Err(Error::Conflict);
+        }
+        let row = request.row();
+        let (profile_id, room_id) = target(self.account)?;
+        let workspace = self
+            .account
+            .dot_account_id
+            .as_deref()
+            .ok_or(Error::Conflict)?;
+        let remote = row.remote_id.as_deref().ok_or(Error::Conflict)?;
+        let profile_url = path(&self.root, &["tbo", profile_id])?;
+        let profile_doc = self.option_selection_get(request, profile_url)?;
+        check_scope(&profile_doc, room_id, workspace)?;
+        if profile_doc.get("id").and_then(Value::as_str) != Some(profile_id)
+            || profile_doc.get("messaging_room_id").and_then(Value::as_str) != Some(room_id)
+            || profile_doc.get("messagingRoomId").is_some()
+            || profile_doc.get("activeRootThreadId").is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let profile = parse_profile(&profile_doc)?;
+        crate::dot_room_proof::check_profile(self.account, &profile)?;
+        let room_url = path(&self.root, &["messaging", "rooms", room_id])?;
+        let room_doc = self.option_selection_get(request, room_url)?;
+        check_scope(&room_doc, room_id, workspace)?;
+        if room_doc.get("aeonId").is_some()
+            || room_doc.get("appSource").is_some()
+            || room_doc
+                .get("members")
+                .and_then(Value::as_array)
+                .is_none_or(|members| {
+                    members.iter().any(|member| {
+                        member.get("aeonId").is_some() || member.get("accountUserId").is_some()
+                    })
+                })
+        {
+            return Err(Error::Conflict);
+        }
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            self.account,
+            request.secret(),
+            profile,
+            &room_doc,
+        )?;
+        if !proof.matches(self.account, request.secret()) {
+            return Err(Error::Conflict);
+        }
+        let read_card = || {
+            let mut url = path(
+                &self.root,
+                &["messaging", "rooms", proof.room(), "messages"],
+            )?;
+            url.query_pairs_mut()
+                .append_pair("limit", "32")
+                .append_pair("around", remote);
+            let doc = self.option_selection_get(request, url)?;
+            check_page_scope(&doc, proof.room(), workspace)?;
+            let (question, _, scope) =
+                self.inspect_around_response(&proof, remote, MAX_PAGE, &doc, |raw, fresh| {
+                    check_reported_actor(raw, Role::Assistant)?;
+                    // Passive nil/missing metadata is not an authority to send.
+                    // Explicit null plus a complete reply scan is still only
+                    // best-effort observation; the server has no known CAS.
+                    if raw
+                        .pointer("/message_metadata/option_picker/selected")
+                        .is_none_or(|v| !v.is_null())
+                        || raw
+                            .get("role")
+                            .is_some_and(|v| v.as_str() != Some("assistant"))
+                        || ["attachments", "images", "videos", "media", "files"]
+                            .iter()
+                            .any(|k| {
+                                raw.get(*k).is_some_and(|x| {
+                                    !x.is_null() && !x.as_array().is_some_and(Vec::is_empty)
+                                })
+                            })
+                        || fresh.dot_observation.as_ref().is_none_or(|o| {
+                            o.unsupported_widget_entries.is_some_and(|count| count != 0)
+                        })
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    let question = fresh_question(raw, fresh, row, &proof, workspace)?;
+                    if !question.matches_send_choice(row, request.index(), request.literal()) {
+                        return Err(Error::Conflict);
+                    }
+                    Ok(question)
+                })?;
+            if scope.as_deref() != Some(workspace) {
+                return Err(Error::Conflict);
+            }
+            Ok(question)
+        };
+        let question = read_card()?;
+        let mut scan = ReplyScan::default();
+        let mut before: Option<String> = None;
+        loop {
+            let mut url = path(
+                &self.root,
+                &["messaging", "rooms", proof.room(), "messages"],
+            )?;
+            url.query_pairs_mut()
+                .append_pair("limit", "32")
+                .append_pair("reply_root_message_id", question.root());
+            if let Some(cursor) = before.as_deref() {
+                url.query_pairs_mut().append_pair("before", cursor);
+            }
+            let doc = self.option_selection_get(request, url)?;
+            check_page_scope(&doc, proof.room(), workspace)?;
+            check_reply_evidence(&doc, &proof, remote)?;
+            before = scan.page(&doc, &proof, workspace, remote, &question)?;
+            if before.is_none() {
+                break;
+            }
+        }
+        if scan.finish()? != QuestionObservation::NoSelectionObservedInCheckedReplies
+            || read_card()? != question
+        {
+            return Err(Error::Conflict);
+        }
+        // One exact literal choice, immutable index and same request UUID.
+        // No generic send, resume, retry, interpretation of current
+        // answerability or substitute POST. The final read is not a CAS.
+        let body = body(
+            request.literal(),
+            request.index(),
+            request.request_id(),
+            remote,
+        )?;
+        let url = path(
+            &self.root,
+            &["messaging", "rooms", proof.room(), "messages"],
+        )?;
+        request.guard()?;
+        let result = self
+            .adapter
+            .request(
+                self.account,
+                self.secret,
+                url,
+                reqwest::Method::POST,
+                Some(body),
+            )
+            .and_then(strict_json);
+        request.guard()?;
+        receipt(
+            &result?,
+            &proof,
+            crate::dot_option_transport::ExpectedReceipt {
+                workspace,
+                question: remote,
+                root: question.root(),
+                request: request.request_id(),
+                index: request.index(),
+                literal: request.literal(),
+            },
+        )
+    }
+
     fn inspect_option_question(
         &self,
         row: &Message,
@@ -4878,6 +5074,48 @@ impl<'a> DotHttp<'a> {
         }
     }
 }
+/// Only the opaque borrowed token from a consumed admitted option lease
+/// can select this one-shot transport. Uses a no-protocol-retry client.
+pub(crate) fn send_option_selection(
+    request: &crate::dot_option_send::OptionTransportRequest<'_>,
+) -> Result<()> {
+    request.guard()?;
+    let adapter = Adapter::for_option_selection(request.account())?;
+    DotHttp::new(&adapter, request.account(), Some(request.secret()))?
+        .send_option_selection(request)
+}
+#[cfg(any(test, feature = "desktop-smoke"))]
+pub(crate) fn send_option_selection_fixture(
+    request: &crate::dot_option_send::OptionTransportRequest<'_>,
+    root: url::Url,
+) -> Result<()> {
+    if root.scheme() != "http"
+        || root.host_str() != Some("127.0.0.1")
+        || root.port().is_none()
+        || root.path() != "/backend-api"
+        || !root.username().is_empty()
+        || root.password().is_some()
+        || root.query().is_some()
+        || root.fragment().is_some()
+        || request.secret() != "synthetic-option-send-token"
+        || request.account().proxy.is_some()
+        || request.account().remote_profile.as_deref() != Some("fixture-option-send-profile")
+        || request.account().remote_room.as_deref() != Some("fixture-option-send-room")
+        || request.account().dot_account_id.as_deref() != Some("fixture-option-send-workspace")
+    {
+        return Err(Error::Invalid("local option selection fixture endpoint"));
+    }
+    request.guard()?;
+    let adapter = Adapter::for_option_selection(request.account())?;
+    DotHttp {
+        adapter: &adapter,
+        account: request.account(),
+        secret: Some(request.secret()),
+        root,
+    }
+    .send_option_selection(request)
+}
+
 /// Called only by a consumed confirmed question inspection worker.
 pub(crate) fn read_option_question(
     adapter: &Adapter,

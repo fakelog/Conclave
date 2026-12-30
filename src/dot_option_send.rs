@@ -1,6 +1,6 @@
-//! Local-only, durable one-shot reservation for an explicitly chosen native
-//! Dot option. No transport, ordinary message, automated selection, approval,
-//! replay or reconciliation. A reservation is not evidence of delivery.
+//! Durable one-shot reservation and consumed transport for an explicitly
+//! chosen native Dot option. No ordinary message, automated selection,
+//! approval, replay or reconciliation. A reservation is not delivery evidence.
 use crate::{
     Account, Credentials, Error, Id, Message, Provider, Result, Snapshot, Store,
     active_route::RouteUse,
@@ -9,7 +9,14 @@ use crate::{
     room_dispatch_fence::{dot_alias, pending_account_without_option, require_direct_write_idle},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io::Write};
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use zeroize::Zeroizing;
 
 pub const MAX_OPTION_ATTEMPTS: usize = 4096;
@@ -421,8 +428,8 @@ impl OptionSendReview {
     }
 }
 
-/// Opaque, consumed local durable reservation. Not a transport capability;
-/// only a future separately reviewed transport implementation may use it.
+/// Opaque local durable reservation. Only admission to the exact locked
+/// workspace can confer a consumed transport capability.
 pub struct OptionSendClaim {
     review: OptionSendReview,
     record: Record,
@@ -440,6 +447,11 @@ impl OptionSendClaim {
         self.record.state == OptionSendState::Claimed
             && journal.records.iter().any(|record| record == &self.record)
     }
+    pub(crate) fn matches_persisted_snapshot(&self, state: &Snapshot) -> bool {
+        self.matches_persisted_journal(&state.option_send_journal)
+            && self.record.matches_current(state)
+            && !pending_account_without_option(state, self.record.account)
+    }
 
     pub fn matches_current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
         state
@@ -456,8 +468,8 @@ impl OptionSendClaim {
 }
 
 /// Consumed, one-shot worker admission for the same local durable claim.
-/// No transport API exists in this phase. The private Store mirror keeps
-/// the workspace lock alive and fences recovery until the lease is retired.
+/// The private Store mirror keeps the workspace lock alive and fences
+/// recovery until the lease is retired.
 pub struct OptionSendAdmission {
     claim: OptionSendClaim,
     worker: crate::store::OptionWorkerLease,
@@ -472,6 +484,113 @@ impl OptionSendAdmission {
     /// guard. This is not a provider request or receipt.
     pub fn check_durable(&self) -> Result<()> {
         self.worker.check_durable(&self.claim)
+    }
+
+    /// Consume the sole admitted lease. Every failure and cancellation
+    /// returns an opaque completion owning that same reservation. No retry.
+    pub fn send(self, cancel: Arc<AtomicBool>) -> OptionSendTransportCompletion {
+        let receipt = {
+            let request = OptionTransportRequest {
+                admission: &self,
+                cancel: &cancel,
+            };
+            crate::dot::send_option_selection(&request).is_ok()
+        };
+        OptionSendTransportCompletion {
+            admission: self,
+            cancel,
+            receipt,
+        }
+    }
+
+    /// Test-only exact synthetic origin. Missing/invalid root never falls
+    /// back to a production call, even when cancellation is not signalled.
+    #[cfg(any(test, feature = "desktop-smoke"))]
+    #[doc(hidden)]
+    pub fn send_for_desktop_fixture(
+        self,
+        root: Option<url::Url>,
+        cancel: Arc<AtomicBool>,
+    ) -> OptionSendTransportCompletion {
+        let receipt = {
+            let request = OptionTransportRequest {
+                admission: &self,
+                cancel: &cancel,
+            };
+            root.is_some_and(|root| {
+                crate::dot::send_option_selection_fixture(&request, root).is_ok()
+            })
+        };
+        OptionSendTransportCompletion {
+            admission: self,
+            cancel,
+            receipt,
+        }
+    }
+}
+
+/// Private construction from a previously consumed, exact durable lease.
+/// No other review, generic adapter or local Message can mint this request.
+pub(crate) struct OptionTransportRequest<'a> {
+    admission: &'a OptionSendAdmission,
+    cancel: &'a AtomicBool,
+}
+impl OptionTransportRequest<'_> {
+    pub(crate) fn account(&self) -> &Account {
+        self.admission.claim.review.inspect.transport_target().0
+    }
+    pub(crate) fn row(&self) -> &Message {
+        self.admission.claim.review.inspect.transport_target().1
+    }
+    pub(crate) fn secret(&self) -> &str {
+        &self.admission.claim.credential
+    }
+    pub(crate) fn request_id(&self) -> Id {
+        self.admission.request_id()
+    }
+    pub(crate) fn index(&self) -> u8 {
+        self.admission.claim.review.selected
+    }
+    pub(crate) fn literal(&self) -> &str {
+        &self.admission.claim.review.literal
+    }
+    pub(crate) fn guard(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        self.admission.check_durable()?;
+        crate::dot_room_proof::check_account_hint(self.account(), self.secret())?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// No public receipt or replayable admission until the precise Store lease
+/// is retired. The correlation observation is session-only, not answered.
+pub struct OptionSendTransportCompletion {
+    admission: OptionSendAdmission,
+    cancel: Arc<AtomicBool>,
+    receipt: bool,
+}
+impl OptionSendTransportCompletion {
+    pub fn account_id(&self) -> Id {
+        self.admission.claim.record.account
+    }
+    pub fn request_id(&self) -> Id {
+        self.admission.request_id()
+    }
+}
+pub struct OptionSendTransportResult {
+    pub completion: OptionSendCompletion,
+    receipt: bool,
+}
+impl OptionSendTransportResult {
+    /// Only an exact correlated request echo on the same live UI scope;
+    /// durable attempt remains Unknown and the question is not confirmed.
+    pub fn receipt_observed(&self) -> bool {
+        self.receipt
     }
 }
 
@@ -498,8 +617,35 @@ pub struct OptionSendCompletion {
 }
 
 impl Store {
+    /// Retire the exact admitted lease even after cancellation or stale UI
+    /// scope. No successful state is added to the durable journal. Expose
+    /// the coarse session-only echo only after successful atomic retirement,
+    /// exact current claim and the original live uncancelled UI lease.
+    pub fn finish_option_transport(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        transport: OptionSendTransportCompletion,
+        live_cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<OptionSendTransportResult> {
+        let OptionSendTransportCompletion {
+            admission,
+            cancel,
+            receipt,
+        } = transport;
+        let same = live_cancel.is_some_and(|current| Arc::ptr_eq(current, &cancel));
+        let completion =
+            self.finish_admitted_option_selection_unknown(state, credentials, admission)?;
+        let receipt =
+            receipt && same && completion.current_scope && !cancel.load(Ordering::Acquire);
+        Ok(OptionSendTransportResult {
+            completion,
+            receipt,
+        })
+    }
+
     /// Durably reserve exactly one reviewed literal choice. No transport
-    /// happens in this phase. The caller owns all current worker leases.
+    /// happens during reservation. The caller owns all current worker leases.
     pub fn claim_option_selection(
         &self,
         state: &mut Snapshot,
@@ -542,7 +688,7 @@ impl Store {
         })
     }
     /// Consume exactly one local claim and register its durable worker
-    /// lease. No remote access, retry or worker transport is implemented.
+    /// lease. No remote access at admission; send consumes the result.
     /// The caller supplies current in-memory conflicting worker leases.
     pub fn admit_option_selection(
         &self,

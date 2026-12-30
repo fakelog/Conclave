@@ -121,6 +121,9 @@ impl OptionInspectReview {
     pub fn matches_current(&self, s: &Snapshot, c: &Credentials) -> bool {
         self.pin.current(s, c)
     }
+    pub(crate) fn transport_target(&self) -> (&Account, &Message) {
+        (&self.pin.account, &self.pin.row)
+    }
     pub fn confirm(
         self,
         s: &Snapshot,
@@ -355,6 +358,11 @@ impl FreshQuestion {
     }
     pub(crate) fn root(&self) -> &str {
         &self.root
+    }
+    pub(crate) fn matches_send_choice(&self, local: &Message, selected: u8, literal: &str) -> bool {
+        self.selected == ObservedSelection::NoSelectionObserved
+            && self.revision == crate::dot_observation::message_revision(local)
+            && self.labels.get(usize::from(selected)).map(String::as_str) == Some(literal)
     }
 }
 pub(crate) fn fresh_question(

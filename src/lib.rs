@@ -41,6 +41,7 @@ pub mod dot_observation;
 pub mod dot_option_inspect;
 pub mod dot_option_picker;
 pub mod dot_option_send;
+mod dot_option_transport;
 pub mod dot_outbox;
 pub mod dot_primary;
 pub mod dot_profile_switch;

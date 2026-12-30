@@ -123,9 +123,10 @@ impl OptionWorkerLease {
             .store
             .read_locked_bytes(MAX_STORE_BYTES)?
             .ok_or(Error::Conflict)?;
-        let journal = prior_option_journal(&raw)?;
-        journal.require_successor(&journal, false)?;
-        if !claim.matches_persisted_journal(&journal) {
+        let persisted: Snapshot = serde_json::from_slice(&raw).map_err(|_| Error::Local)?;
+        persisted.validate()?;
+        crate::room_projected_provenance::validate_persisted_contents(&persisted)?;
+        if !claim.matches_persisted_snapshot(&persisted) {
             return Err(Error::Conflict);
         }
         self.store.require_lock()

@@ -144,13 +144,31 @@ impl Adapter {
         account.validate()?;
         Self::with_route(account.proxy.as_deref().map(validate_proxy).transpose()?)
     }
+    pub(crate) fn for_option_selection(account: &Account) -> Result<Self> {
+        account.validate()?;
+        if account.provider != Provider::Dot {
+            return Err(Error::Conflict);
+        }
+        Self::with_route_policy(
+            account.proxy.as_deref().map(validate_proxy).transpose()?,
+            true,
+        )
+    }
     fn with_route(route: Option<Url>) -> Result<Self> {
+        Self::with_route_policy(route, false)
+    }
+    fn with_route_policy(route: Option<Url>, one_shot: bool) -> Result<Self> {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
             .user_agent(concat!("Conclave/", env!("CARGO_PKG_VERSION")));
+        if one_shot {
+            // Reqwest's protocol-level retry policy must not replay a native
+            // selection POST, even if transport errors are ambiguous.
+            builder = builder.retry(reqwest::retry::never());
+        }
         if let Some(proxy) = &route {
             builder = builder.proxy(
                 reqwest::Proxy::all(proxy.as_str())
