@@ -508,3 +508,476 @@ impl View {
         }
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use conclave::dot_option_send::OptionSendState;
+    use gpui_kit::test::TestWindowExt;
+    use serde_json::{Value, json};
+    use std::{
+        cell::RefCell,
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        rc::Rc,
+        thread,
+        time::{Duration, Instant},
+    };
+    const PROFILE: &str = "fixture-option-send-profile";
+    const ROOM: &str = "fixture-option-send-room";
+    const WORKSPACE: &str = "fixture-option-send-workspace";
+    const TOKEN: &str = "synthetic-option-send-token";
+    const QUESTION: &str = "fixture-question";
+    const ROOT: &str = "fixture-thread-root";
+    const LITERAL: &str = "Literal option beta";
+    fn card(id: &str, text: &str) -> Value {
+        json!({"id":id,"room_id":ROOM,"account_id":WORKSPACE,"account_user_id":"fixture-dot-member","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:09Z","reply_root_message_id":ROOT,"content":{"text":text},"message_metadata":{"option_picker":{"options":["Alpha",LITERAL],"selected":null}}})
+    }
+    fn transport() -> (url::Url, thread::JoinHandle<Id>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = thread::spawn(move || {
+            let around =
+                format!("/backend-api/messaging/rooms/{ROOM}/messages?limit=32&around={QUESTION}");
+            let steps = [
+                (
+                    format!("/backend-api/tbo/{PROFILE}"),
+                    json!({"id":PROFILE,"display_name":"Fixture","messaging_room_id":ROOM,"status":"active"}),
+                ),
+                (
+                    format!("/backend-api/messaging/rooms/{ROOM}"),
+                    json!({"id":ROOM,"type":"DM","app_source":"chatgpt:messaging","aeon_id":PROFILE,"members":[{"account_user_id":"fixture-dot-member","aeon_id":PROFILE},{"account_user_id":"fixture-human"}]}),
+                ),
+                (
+                    around.clone(),
+                    json!({"items":[card(QUESTION,"Literal private question")]}),
+                ),
+                (
+                    format!(
+                        "/backend-api/messaging/rooms/{ROOM}/messages?limit=32&reply_root_message_id={ROOT}"
+                    ),
+                    json!({"items":[],"prev_cursor":null}),
+                ),
+                (
+                    around,
+                    json!({"items":[card(QUESTION,"Literal private question")]}),
+                ),
+                (
+                    format!("/backend-api/messaging/rooms/{ROOM}/messages"),
+                    Value::Null,
+                ),
+            ];
+            let mut observed = None;
+            for (index, (path, response)) in steps.into_iter().enumerate() {
+                let deadline = Instant::now() + Duration::from_secs(14);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(e) => panic!("missing synthetic request: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let post = index == 5;
+                assert_eq!(
+                    line.trim(),
+                    format!("{} {path} HTTP/1.1", if post { "POST" } else { "GET" })
+                );
+                let mut headers = BTreeMap::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap();
+                    assert!(
+                        headers
+                            .insert(key.to_ascii_lowercase(), value.trim().to_owned())
+                            .is_none()
+                    );
+                }
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer synthetic-option-send-token")
+                );
+                assert_eq!(
+                    headers.get("chatgpt-account-id").map(String::as_str),
+                    Some(WORKSPACE)
+                );
+                assert_eq!(
+                    headers
+                        .get("x-openai-expected-account-id")
+                        .map(String::as_str),
+                    Some(WORKSPACE)
+                );
+                assert!(!headers.contains_key("cookie"));
+                let length = headers
+                    .get("content-length")
+                    .map(|s| s.parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                let mut raw = vec![0; length];
+                reader.read_exact(&mut raw).unwrap();
+                let reply = if post {
+                    let body: Value = serde_json::from_slice(&raw).unwrap();
+                    let id = Id::parse_str(body["request_id"].as_str().unwrap()).unwrap();
+                    assert_eq!(
+                        body,
+                        json!({"content":{"text":LITERAL},"request_id":id.to_string(),"idempotency_token":id.to_string(),"reply_to":{"message_id":QUESTION},"message_metadata":{"option_picker":{"selection":1}}})
+                    );
+                    observed = Some(id);
+                    json!({"id":"received-native-message","room_id":ROOM,"account_id":WORKSPACE,"account_user_id":"fixture-human","request_id":id.to_string(),"idempotency_token":id.to_string(),"reply_to":{"message_id":QUESTION},"reply_root_message_id":ROOT,"content":{"text":LITERAL},"message_metadata":{"option_picker":{"selection":1}}})
+                } else {
+                    assert_eq!(length, 0);
+                    response
+                };
+                let raw = serde_json::to_vec(&reply).unwrap();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",raw.len()).unwrap();
+                stream.write_all(&raw).unwrap();
+            }
+            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+            observed.unwrap()
+        });
+        (root, server)
+    }
+    #[::core::prelude::v1::test]
+    fn native_direct_option_send_explicit_once_and_stale_review() {
+        for retained in [false, true] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Choice fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some(PROFILE.into());
+        account.remote_room = Some(ROOM.into());
+        account.dot_account_id = Some(WORKSPACE.into());
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        if retained {
+            for n in 0..600 {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::User,
+                        format!("Earlier local row {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let spare = data
+            .append(
+                aid,
+                conclave::dot::verified_message_for_desktop_fixture(
+                    &account,
+                    &card("fixture-spare", "Spare local question"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let row = data
+            .append(
+                aid,
+                conclave::dot::verified_message_for_desktop_fixture(
+                    &account,
+                    &card(QUESTION, "Literal private question"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let baseline_rows = data.messages(aid).to_vec();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(
+                            px(if retained { 1024. } else { 1440. }),
+                            px(if retained { 768. } else { 900. }),
+                        ),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let button = SharedString::from(format!("direct-option-send-{row}"));
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.dot_pane = DotPane::Chat;
+                v.inspector = false;
+                if retained {
+                    v.toggle_direct_search(aid, w, cx);
+                    v.direct_search_query
+                        .update(cx, |i, cx| i.set_value("Literal private question", w, cx));
+                    v.direct_search_changed(cx);
+                }
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find(button.clone()).disabled(), Some(true));
+            view.update(cx, |v, cx| {
+                v.credentials.set(aid, TOKEN.into()).unwrap();
+                v.composer
+                    .update(cx, |input, cx| input.set_value("Unsent local draft", w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        app.run_until_parked();
+        let open = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.update_window(window, |_, w, cx| {
+                w.set_view_retention(false);
+                w.render_frame(cx);
+                for _ in 0..12 {
+                    if w.try_find(button.clone()).is_some_and(|b| b.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "messages",
+                        ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                        cx,
+                    );
+                    w.render_frame(cx);
+                }
+                assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+                assert!(w.find(button.clone()).visible());
+                assert_ne!(w.find(button.clone()).disabled(), Some(true));
+                w.click(button.clone(), cx);
+                w.render_frame(cx);
+                assert!(matches!(
+                    &view.read(cx).direct_option_send.as_ref().unwrap().phase,
+                    Phase::Choosing(None)
+                ));
+                assert_eq!(w.find("option-send-confirm").disabled(), Some(true));
+                assert!(view.read(cx).data.option_send_journal().is_empty());
+            })
+            .unwrap();
+            app.run_until_parked();
+        };
+        open(&mut app);
+        app.update_window(window,|_,w,cx|{
+            let id=view.read(cx).direct_option_send.as_ref().unwrap().id;
+            w.click(SharedString::from(format!("option-send-choice-{id}-0")),cx);
+            w.render_frame(cx);
+            let old=match &view.read(cx).direct_option_send.as_ref().unwrap().phase{Phase::Choosing(Some(r))=>{assert_eq!(r.literal(),"Alpha");r.id()},_=>panic!("radio did not select")};
+            w.click(SharedString::from(format!("option-send-choice-{id}-1")),cx);
+            w.render_frame(cx);
+            view.update(cx,|v,cx|{
+                assert!(matches!(&v.direct_option_send.as_ref().unwrap().phase,Phase::Choosing(Some(r)) if r.literal()==LITERAL&&r.id()!=old));
+                assert!(!v.confirm_option_send(id,old,w,cx));
+                assert!(v.data.option_send_journal().is_empty());
+                assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            });
+            w.click("option-send-close",cx);
+        }).unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        open(&mut app);
+        let (root, server) = transport();
+        app.update_window(window, |_, w, cx| {
+            let id = view.read(cx).direct_option_send.as_ref().unwrap().id;
+            w.click(SharedString::from(format!("option-send-choice-{id}-1")), cx);
+            w.render_frame(cx);
+            let review_id = match &view.read(cx).direct_option_send.as_ref().unwrap().phase {
+                Phase::Choosing(Some(r)) => r.id(),
+                _ => panic!("no literal review"),
+            };
+            assert_ne!(w.find("option-send-confirm").disabled(), Some(true));
+            view.update(cx, |v, _| v.direct_option_send_test_root = Some(root));
+            w.click("option-send-confirm", cx);
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                assert!(matches!(
+                    v.direct_option_send.as_ref().unwrap().phase,
+                    Phase::Sending
+                ));
+                assert!(v.proxy_locked(aid) && v.clear_credentials_blocked());
+                assert!(v.data.option_send_journal().active_account(aid));
+                assert!(Arc::ptr_eq(
+                    &v.direct_option_send_worker.as_ref().unwrap().cancel,
+                    v.busy.get(&aid).unwrap()
+                ));
+                assert!(!v.confirm_option_send(id, review_id, w, cx));
+                let pending = v.direct_option_send_test_pending.take().unwrap();
+                v.finish_option_send(pending.id, pending.route, pending.completion, w, cx);
+                assert!(v.busy.is_empty() && v.direct_option_send_worker.is_none());
+                assert!(matches!(
+                    v.direct_option_send.as_ref().unwrap().phase,
+                    Phase::Recorded { receipt: true }
+                ));
+                assert_eq!(v.data.messages(aid), baseline_rows);
+                assert_eq!(v.composer.read(cx).value().as_ref(), "Unsent local draft");
+                let durable: Snapshot =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(durable.option_send_journal().len(), 1);
+                assert_eq!(
+                    durable
+                        .option_send_journal()
+                        .recorded_state(&account, durable.messages(aid).last().unwrap()),
+                    Some(OptionSendState::Unknown)
+                );
+            });
+            w.render_frame(cx);
+            assert!(w.find("option-send-status").visible());
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|t| t.visible()
+                        && t.text()
+                            == "Submission receipt observed; delivery not verified. No retry.")
+            );
+            assert!(w.try_find("option-send-confirm").is_none());
+            w.click("option-send-close", cx);
+        })
+        .unwrap();
+        let sent = server.join().unwrap();
+        assert!(!sent.is_nil());
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(button.clone()).is_none());
+            view.update(cx, |v, cx| {
+                let pin = v
+                    .direct_copy_action(aid, cx)
+                    .unwrap()
+                    .option_inspect_pin(v.data.messages(aid).last().unwrap(), None)
+                    .unwrap();
+                assert!(!v.open_direct_option_send(&pin, w, cx));
+                assert!(v.data.option_send_journal().len() == 1);
+                if retained {
+                    v.direct_search_query
+                        .update(cx, |i, cx| i.set_value("Spare local question", w, cx));
+                    v.direct_search_changed(cx);
+                }
+                let pin = v
+                    .direct_copy_action(aid, cx)
+                    .unwrap()
+                    .option_inspect_pin(
+                        v.data.messages(aid).iter().find(|m| m.id == spare).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                assert!(v.open_direct_option_send(&pin, w, cx));
+            });
+            w.render_frame(cx);
+            let id = view.read(cx).direct_option_send.as_ref().unwrap().id;
+            view.update(cx, |v, cx| {
+                assert!(v.choose_option_send(id, 1, w, cx));
+                let review = match &v.direct_option_send.as_ref().unwrap().phase {
+                    Phase::Choosing(Some(r)) => r.id(),
+                    _ => panic!("no review"),
+                };
+                assert!(v.confirm_option_send(id, review, w, cx)); // no root: no transport
+                let cancel = v.direct_option_send_worker.as_ref().unwrap().cancel.clone();
+                let replacement = if retained {
+                    // A controllable settings entry cancels synchronously before
+                    // the next draw. A synthetic replacement in-memory pointer
+                    // must never be retired by the old completion.
+                    v.open_app_settings(w, cx);
+                    assert!(cancel.load(Ordering::Acquire));
+                    let replacement = Arc::new(AtomicBool::new(false));
+                    v.busy.insert(aid, replacement.clone());
+                    Some(replacement)
+                } else {
+                    v.close_option_send(id, w, cx);
+                    None
+                };
+                assert!(cancel.load(Ordering::Acquire));
+                let pending = v.direct_option_send_test_pending.take().unwrap();
+                v.finish_option_send(pending.id, pending.route, pending.completion, w, cx);
+                assert!(v.direct_option_send.is_none());
+                if let Some(replacement) = replacement {
+                    assert!(Arc::ptr_eq(v.busy.get(&aid).unwrap(), &replacement));
+                    assert!(!replacement.load(Ordering::Acquire));
+                    v.busy.remove(&aid);
+                }
+                assert!(v.busy.is_empty() && v.direct_option_send_worker.is_none());
+                assert!(!v.data.option_send_journal().active_account(aid));
+                assert_eq!(v.data.option_send_journal().len(), 2);
+                assert_eq!(v.data.messages(aid), baseline_rows);
+                let durable: Snapshot =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert!(!durable.option_send_journal().active_account(aid));
+                assert_eq!(durable.option_send_journal().len(), 2);
+                assert_eq!(durable.messages(aid), baseline_rows);
+                for target in [row, spare] {
+                    assert_eq!(
+                        durable.option_send_journal().recorded_state(
+                            &account,
+                            durable
+                                .messages(aid)
+                                .iter()
+                                .find(|m| m.id == target)
+                                .unwrap()
+                        ),
+                        Some(OptionSendState::Unknown)
+                    );
+                }
+            });
+        })
+        .unwrap();
+    }
+}

@@ -583,16 +583,27 @@ mod tests {
         for retained in [false, true] {
             thread::Builder::new()
                 .stack_size(64 * 1024 * 1024)
-                .spawn(move || exercise(retained))
+                .spawn(move || exercise(retained, false))
                 .unwrap()
                 .join()
                 .unwrap();
         }
     }
-    fn exercise(retained: bool) {
+    #[::core::prelude::v1::test]
+    fn native_direct_option_previous_attempt_never_reopens_choose_after_negative_read() {
+        for retained in [false, true] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(retained, true))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(retained: bool, historical_attempt: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
-        let store = Store::new(path.clone()).lock().unwrap();
+        let mut store = Store::new(path.clone()).lock().unwrap();
         let mut data = Snapshot::default();
         let mut account = Account::new(
             "Question fixture",
@@ -658,6 +669,27 @@ mod tests {
         ));
         let row_id = data.append(aid, row).unwrap();
         store.save(&data).unwrap();
+        if historical_attempt {
+            use conclave::dot_option_send::{OptionSendReview, OptionSendState};
+            let mut creds = Credentials::default();
+            creds.set(aid, SECRET.into()).unwrap();
+            let review = OptionSendReview::prepare(&data, &creds, aid, row_id, 1).unwrap();
+            let id = review.id();
+            let claim = store
+                .claim_option_selection(&mut data, &creds, review, id, true, &BTreeSet::new())
+                .unwrap();
+            store
+                .finish_option_selection_unknown(&mut data, &creds, claim)
+                .unwrap();
+            drop(store);
+            store = Store::new(path.clone()).lock().unwrap();
+            data = store.load().unwrap();
+            assert_eq!(
+                data.option_send_journal()
+                    .recorded_state(&account, data.messages(aid).last().unwrap()),
+                Some(OptionSendState::Unknown)
+            );
+        }
         let baseline = std::fs::read(&path).unwrap();
         let slot = Rc::new(RefCell::new(None::<Entity<View>>));
         let capture = slot.clone();
@@ -780,6 +812,10 @@ mod tests {
                     .is_none()
                 );
                 assert_ne!(w.find(button.clone()).disabled(), Some(true));
+                if historical_attempt {
+                    assert!(w.try_find(SharedString::from(format!("direct-option-send-{row_id}"))).is_none());
+                    assert!(gpui_kit::base::test_support::texts(w).iter().any(|t|t.visible()&&t.text()=="Previous attempt unconfirmed; this question can’t be sent again here."));
+                }
                 w.click(button.clone(), cx);
                 let v = view.read(cx);
                 assert!(matches!(
@@ -810,6 +846,9 @@ mod tests {
                 "Unable to verify this question or complete the reply check.",
             ),
         ] {
+            if historical_attempt && kind != "negative" {
+                continue;
+            }
             open(&mut app);
             let (root, servers) = transport(kind);
             app.update_window(window, |_, w, cx| {
@@ -878,6 +917,21 @@ mod tests {
                 worker.join().unwrap();
             }
             app.run_until_parked();
+        }
+        if historical_attempt {
+            open(&mut app);
+            app.update_window(window, |_, w, cx| {
+                w.click("option-inspect-close", cx);
+                view.update(cx, |v, cx| {
+                    let pin = capture_pin(v, cx);
+                    assert!(!v.open_direct_option_send(&pin, w, cx));
+                    assert!(v.direct_option_send.is_none());
+                    assert_eq!(v.data.option_send_journal().len(), 1);
+                });
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+            return;
         }
         app.update_window(window, |_, w, cx| {
             view.update(cx, |v, cx| {
