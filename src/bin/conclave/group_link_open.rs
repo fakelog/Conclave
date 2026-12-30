@@ -451,3 +451,567 @@ impl View {
         }
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke"))]
+mod tests {
+    use super::*;
+    use conclave::{
+        RoomMode,
+        dot_celsius::{CelsiusEvent, CelsiusObservation},
+        room_async_projection::RoomProjection,
+    };
+    use gpui_kit::{base::test_support::texts, test::TestWindowExt};
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+    #[::core::prelude::v1::test]
+    fn native_group_external_open_exact_public_review_and_cancellation() {
+        for (width, height, retained) in [(1440., 900., false), (1024., 768., true)] {
+            std::thread::Builder::new()
+                .name(format!("group-external-open-{width}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(width, height, retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(width: f32, height: f32, retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Fixture Dot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("group-links-profile".into());
+        account.remote_room = Some("group-links-room".into());
+        let member = account.id;
+        data.add_account(account.clone()).unwrap();
+        let make = |remote: &str, text: &str| {
+            conclave::dot::verified_message_for_desktop_fixture(&account,&serde_json::json!({
+            "id":remote,"room_id":"group-links-room","account_user_id":"fixture-dot-member","created_at":"2026-01-02T00:00:10Z","content":{"text":text}
+        })).unwrap()
+        };
+        let private = data
+            .append(
+                member,
+                make("private", "https://example.invalid/private-only"),
+            )
+            .unwrap();
+        let group = data
+            .create_owned_room("Public links fixture", vec![member], RoomMode::Manual)
+            .unwrap();
+        data.rooms[0]
+            .member_epochs
+            .get_mut(&member)
+            .unwrap()
+            .joined_at_ms = 1;
+        let projection = RoomProjection::capture(&data, member, group, 1).unwrap();
+        let literal = format!("https://example.invalid/{}tail-witness", "x".repeat(1700));
+        let public_body = format!("[long example]({literal}) https://chatgpt.com/local");
+        projection
+            .merge_celsius(
+                &mut data,
+                CelsiusObservation {
+                    account: member,
+                    profile: "group-links-profile".into(),
+                    room: "group-links-room".into(),
+                    event: CelsiusEvent::Message {
+                        message: Box::new(make("public", &public_body)),
+                        update: false,
+                    },
+                },
+            )
+            .unwrap();
+        let public = data.rooms[0].messages[0].id;
+        let source = data.rooms[0].projection_provenance[&public].source_id;
+        for i in 0..if retained {
+            conclave::group_timeline::VIRTUAL_GROUP_THRESHOLD
+        } else {
+            25
+        } {
+            data.rooms[0].messages.push(
+                Message::new(
+                    Role::System,
+                    format!("Public filler {i}"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            );
+        }
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let open = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(open);
+        let view = cell.borrow_mut().take().unwrap();
+        let button = SharedString::from(format!("group-links-{public}"));
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Room(group), w, cx);
+                v.set_group_watch(None);
+                v.room_history_limits.insert(member, 20);
+                v.composer
+                    .update(cx, |i, cx| i.set_value("Draft stays local", w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).virtual_group.is_some(), retained);
+            view.update(cx, |v, cx| {
+                v.request_group_reveal(group, public, virtual_group::GroupReveal::Goal);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        let show_parent = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.advance_clock(Duration::from_secs(1));
+            app.run_until_parked();
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(view.read(cx).group_public_row_in_viewport(group, public));
+                // The test probe's visible flag permits a clipped edge;
+                // the real click targets its centre. Center the actual
+                // measured footer in the stock transcript viewport.
+                let bounds = w.find(button.clone()).bounds();
+                view.update(cx, |v, cx| {
+                    if let Some(t) = v.virtual_group.as_ref() {
+                        let state = t.state();
+                        state.scroll_by(bounds.center().y - state.viewport_bounds().center().y);
+                    } else {
+                        let scroll = &v.group_find_scroll;
+                        scroll.set_offset(point(
+                            px(0.),
+                            scroll.offset().y - (bounds.center().y - scroll.bounds().center().y),
+                        ));
+                    }
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let actual = w.find(button.clone());
+                let bounds = actual.bounds();
+                let v = view.read(cx);
+                let viewport = v
+                    .virtual_group
+                    .as_ref()
+                    .map(|t| t.state().viewport_bounds())
+                    .unwrap_or_else(|| v.group_find_scroll.bounds());
+                let center = bounds.center();
+                assert!(
+                    actual.visible()
+                        && center.x > viewport.left()
+                        && center.x < viewport.right()
+                        && center.y > viewport.top()
+                        && center.y < viewport.bottom(),
+                    "public footer {:?} outside transcript {:?}",
+                    bounds,
+                    viewport
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!("group-links-{private}")))
+                        .is_none()
+                );
+                assert!(!w.has_active_dialog(cx));
+                w.click(button.clone(), cx);
+                w.render_frame(cx);
+                assert!(
+                    view.read(cx).group_links_dialog.is_some(),
+                    "actual public button {:?} in {:?} did not open; state status {:?}",
+                    bounds,
+                    viewport,
+                    view.read(cx).status
+                );
+                assert!(w.find("group-links-dialog-body").visible());
+                assert!(w.find("group-link-open-0").visible());
+                assert!(w.try_find("group-link-open-1").is_none());
+                assert!(w.find("group-link-copy-1").visible());
+            })
+            .unwrap();
+        };
+        let show_child = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.advance_clock(Duration::from_secs(1));
+            app.run_until_parked();
+            app.update_window(window, |_, w, cx| {
+                w.click("group-link-open-0", cx);
+                w.render_frame(cx);
+                assert!(w.find("group-open-confirm").visible());
+                let child = view
+                    .read(cx)
+                    .group_links_dialog
+                    .as_ref()
+                    .unwrap()
+                    .external
+                    .child
+                    .as_ref()
+                    .unwrap();
+                assert!(matches!(child.phase, Phase::Review(_)));
+                assert!(texts(w).iter().any(|t| t.text() == literal.as_str()));
+                assert!(child.url_scroll.max_offset().y > px(0.));
+                let id = child.id;
+                let scroll = child.url_scroll.clone();
+                scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+                w.render_frame(cx);
+                assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+                let viewport = w.find("group-open-url").bounds();
+                let end = w.find("group-open-literal").bounds();
+                assert!(
+                    end.bottom() <= viewport.bottom() + px(2.) && end.bottom() > viewport.top()
+                );
+                id
+            })
+            .unwrap()
+        };
+        let confirm = |app: &mut gpui_kit::HeadlessAppContext, id: Id| {
+            app.update_window(window, |_, w, cx| {
+                w.click("group-open-confirm", cx);
+                w.render_frame(cx);
+                assert!(w.find("group-open-status").visible());
+                assert!(w.try_find("group-open-confirm").is_none());
+                view.update(cx, |v, _| {
+                    let pending = v.group_open_test_pending.take().unwrap();
+                    assert_eq!(pending.id, id);
+                    assert!(!pending.worker.cancelled_for_desktop_fixture());
+                    pending
+                })
+            })
+            .unwrap()
+        };
+        show_parent(&mut app);
+        app.update_window(window, |_, w, cx| {
+            w.click("group-link-copy-1", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("https://chatgpt.com/local")
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string("open-sentinel".into()));
+        })
+        .unwrap();
+        // An app-owned cover is observed by the rendered modal stack.
+        // No explicit confirmation can be delivered to a retired child.
+        let covered = show_child(&mut app);
+        app.update_window(window, |_, w, cx| {
+            let review = match &view
+                .read(cx)
+                .group_links_dialog
+                .as_ref()
+                .unwrap()
+                .external
+                .child
+                .as_ref()
+                .unwrap()
+                .phase
+            {
+                Phase::Review(r) => r.id(),
+                _ => panic!("review phase"),
+            };
+            let cover = w.open_dialog(cx, |d, _, _| {
+                d.title("Cover fixture").child(div().child("Covered"))
+            });
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                assert!(!v.confirm_group_external(covered, review, w, cx));
+                assert!(v.group_open_test_pending.is_none());
+            });
+            assert!(
+                view.read(cx)
+                    .group_links_dialog
+                    .as_ref()
+                    .unwrap()
+                    .external
+                    .child
+                    .is_none()
+            );
+            w.close_dialog_by_id(cover, cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        let covered = show_child(&mut app);
+        let cover_pending = confirm(&mut app, covered);
+        app.update_window(window, |_, w, cx| {
+            let cover = w.open_dialog(cx, |d, _, _| {
+                d.title("Cover fixture").child(div().child("Covered"))
+            });
+            w.render_frame(cx);
+            assert!(cover_pending.worker.cancelled_for_desktop_fixture());
+            view.update(cx, |v, cx| {
+                v.finish_group_external(covered, WebLinkOpenOutcome::PortalAccepted, w, cx)
+            });
+            assert!(
+                view.read(cx)
+                    .group_links_dialog
+                    .as_ref()
+                    .unwrap()
+                    .external
+                    .child
+                    .is_none()
+            );
+            w.close_dialog_by_id(cover, cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        drop(cover_pending);
+        let stale_action = app
+            .update_window(window, |_, _w, cx| {
+                let d = view.read(cx).group_links_dialog.as_ref().unwrap();
+                OpenAction {
+                    pin: GroupLinksCopyPin {
+                        handle: d.handle,
+                        dialog: d.id,
+                        slot: 0,
+                        candidate: d.review.candidates()[0].clone(),
+                    },
+                    generation: d.external.open_generation,
+                }
+            })
+            .unwrap();
+        let first = show_child(&mut app);
+        let pending = confirm(&mut app, first);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.finish_group_external(first, WebLinkOpenOutcome::PortalAccepted, w, cx)
+            });
+            w.render_frame(cx);
+            assert!(
+                texts(w)
+                    .iter()
+                    .any(|t| t.text() == web_link_open_status(WebLinkOpenOutcome::PortalAccepted))
+            );
+            w.click("group-open-close", cx);
+            view.update(cx, |v, cx| {
+                assert!(!v.open_group_external(&stale_action, w, cx))
+            });
+            w.render_frame(cx);
+            assert!(w.find("group-link-copy-1").visible());
+        })
+        .unwrap();
+        drop(pending);
+        for outcome in [
+            WebLinkOpenOutcome::CancelledBeforeRequest,
+            WebLinkOpenOutcome::Unavailable,
+            WebLinkOpenOutcome::PortalCancelled,
+            WebLinkOpenOutcome::NotConfirmed,
+        ] {
+            let id = show_child(&mut app);
+            let pending = confirm(&mut app, id);
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| v.finish_group_external(id, outcome, w, cx));
+                w.render_frame(cx);
+                assert!(
+                    texts(w)
+                        .iter()
+                        .any(|t| t.text() == web_link_open_status(outcome))
+                );
+                w.click("group-open-close", cx);
+                w.render_frame(cx);
+            })
+            .unwrap();
+            drop(pending);
+        }
+        let old = show_child(&mut app);
+        let pending = confirm(&mut app, old);
+        app.update_window(window, |_, w, cx| {
+            // Change source then restore original before any render; a commit
+            // seam must irreversibly cancel the original worker.
+            view.update(cx, |v, cx| {
+                let row = v
+                    .data
+                    .conversations
+                    .get_mut(&member)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == source)
+                    .unwrap();
+                let metadata = row.dot_observation.as_mut().unwrap();
+                let original = metadata.turn_metadata_observed;
+                metadata.turn_metadata_observed = !original;
+                v.save();
+                assert!(pending.worker.cancelled_for_desktop_fixture());
+                assert_ne!(std::fs::read(&path).unwrap(), baseline);
+                v.data
+                    .conversations
+                    .get_mut(&member)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == source)
+                    .unwrap()
+                    .dot_observation
+                    .as_mut()
+                    .unwrap()
+                    .turn_metadata_observed = original;
+                v.save();
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .group_links_dialog
+                    .as_ref()
+                    .unwrap()
+                    .external
+                    .child
+                    .is_none()
+            );
+            w.click("group-links-close", cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        drop(pending);
+        show_parent(&mut app);
+        let replacement = show_child(&mut app);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.finish_group_external(old, WebLinkOpenOutcome::PortalAccepted, w, cx)
+            });
+            w.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .group_links_dialog
+                    .as_ref()
+                    .unwrap()
+                    .external
+                    .child
+                    .as_ref()
+                    .is_some_and(|c| c.id == replacement && matches!(c.phase, Phase::Review(_)))
+            );
+        })
+        .unwrap();
+        let pending = confirm(&mut app, replacement);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.request_group_reveal(group, public, virtual_group::GroupReveal::Goal);
+                assert!(pending.worker.cancelled_for_desktop_fixture());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).group_links_dialog.is_none());
+        })
+        .unwrap();
+        drop(pending);
+        app.run_until_parked();
+        show_parent(&mut app);
+        let route_id = show_child(&mut app);
+        let route_pending = confirm(&mut app, route_id);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.invalidate_profile_switch_route();
+                assert!(route_pending.worker.cancelled_for_desktop_fixture());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).group_links_dialog.is_none());
+            view.update(cx, |v, cx| {
+                v.request_group_reveal(group, public, virtual_group::GroupReveal::Goal);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        drop(route_pending);
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.keyboard_open_group_find(group, w, cx);
+                v.group_find_query
+                    .update(cx, |i, cx| i.set_value("long example", w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).group_find_selected(group), Some(public));
+        })
+        .unwrap();
+        app.run_until_parked();
+        show_parent(&mut app);
+        let find_id = show_child(&mut app);
+        let find_pending = confirm(&mut app, find_id);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.group_find_query
+                    .update(cx, |i, cx| i.set_value("Public filler 24", w, cx));
+            });
+        })
+        .unwrap();
+        app.update_window(window, |_, w, cx| {
+            assert!(find_pending.worker.cancelled_for_desktop_fixture());
+            w.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .group_links_dialog
+                    .as_ref()
+                    .is_none_or(|d| d.external.child.is_none())
+            );
+            view.update(cx, |v, cx| {
+                v.close_group_links(w, cx);
+                v.group_find_query
+                    .update(cx, |i, cx| i.set_value("long example", w, cx));
+                v.request_group_reveal(group, public, virtual_group::GroupReveal::Goal);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        drop(find_pending);
+        app.run_until_parked();
+        show_parent(&mut app);
+        let id = show_child(&mut app);
+        let pending = confirm(&mut app, id);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.open_app_settings(w, cx);
+                assert!(pending.worker.cancelled_for_desktop_fixture());
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).group_links_dialog.is_none());
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("open-sentinel")
+            );
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_str(),
+                "Draft stays local"
+            );
+        })
+        .unwrap();
+        drop(pending);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    }
+}
