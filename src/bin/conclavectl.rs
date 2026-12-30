@@ -272,13 +272,12 @@ fn run() -> conclave::Result<()> {
         }
         ["dots", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let rows = data
-                .adapter_for_active(a, RouteUse::Management)?
-                .dot_profiles(a, secret.as_ref().map(|s| s.as_str()))?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let result = worker
+                .pin
+                .adapter()?
+                .dot_profiles(worker.pin.account(), Some(worker.secret.as_str()));
+            let rows = worker.finish_passive(&store, &mut data, result)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&rows).map_err(|_| conclave::Error::Local)?
@@ -340,16 +339,25 @@ fn run() -> conclave::Result<()> {
         [command @ ("dot-rate-limits" | "dot-model-roster"), id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
-            let cancel = AtomicBool::new(false);
+            if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
+                return Err(conclave::Error::Unsupported);
+            }
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let adapter = worker.pin.adapter()?;
             let result = if *command == "dot-rate-limits" {
-                serde_json::to_value(adapter.dot_rate_limits(a, secret, &cancel)?)
+                let observed = adapter.dot_rate_limits(
+                    worker.pin.account(),
+                    Some(worker.secret.as_str()),
+                    &worker.cancel,
+                );
+                serde_json::to_value(worker.finish_passive(&store, &mut data, observed)?)
             } else {
-                serde_json::to_value(adapter.dot_model_roster(a, secret, &cancel)?)
+                let observed = adapter.dot_model_roster(
+                    worker.pin.account(),
+                    Some(worker.secret.as_str()),
+                    &worker.cancel,
+                );
+                serde_json::to_value(worker.finish_passive(&store, &mut data, observed)?)
             };
             println!(
                 "{}",
@@ -540,18 +548,14 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-memory-export", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let observed = data
-                .adapter_for_active(a, RouteUse::Management)?
-                .dot_account_memories(
-                    a,
-                    secret.as_ref().map(|s| s.as_str()),
-                    &AtomicBool::new(false),
-                )?;
-            // Output JSON escapes untrusted text controls; never save to the local database.
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let result = worker.pin.adapter()?.dot_account_memories(
+                worker.pin.account(),
+                Some(worker.secret.as_str()),
+                &worker.cancel,
+            );
+            let observed = worker.finish_passive(&store, &mut data, result)?;
+            // Output JSON escapes untrusted text controls; never save memory contents to the local database.
             let output = serde_json::json!({
                 "source": "chatgpt_global_memory_observation",
                 "account_id": observed.account_id(),
@@ -565,13 +569,12 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-runtime-status", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let status = data
-                .adapter_for_active(a, RouteUse::Management)?
-                .dot_runtime_status(a, secret.as_ref().map(|s| s.as_str()))?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let result = worker
+                .pin
+                .adapter()?
+                .dot_runtime_status(worker.pin.account(), Some(worker.secret.as_str()));
+            let status = worker.finish_passive(&store, &mut data, result)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&status).map_err(|_| conclave::Error::Local)?
@@ -609,13 +612,13 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-library", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let roster = data
-                .adapter_for_active(a, RouteUse::Management)?
-                .dot_library(a, secret.as_ref().map(|s| s.as_str()), 25)?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let result = worker.pin.adapter()?.dot_library(
+                worker.pin.account(),
+                Some(worker.secret.as_str()),
+                25,
+            );
+            let roster = worker.finish_passive(&store, &mut data, result)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&roster).map_err(|_| conclave::Error::Local)?
@@ -648,13 +651,12 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-threads", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let rows = data
-                .adapter_for_active(a, RouteUse::Management)?
-                .dot_threads(a, secret.as_ref().map(|s| s.as_str()))?;
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let result = worker
+                .pin
+                .adapter()?
+                .dot_threads(worker.pin.account(), Some(worker.secret.as_str()));
+            let rows = worker.finish_passive(&store, &mut data, result)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&rows).map_err(|_| conclave::Error::Local)?
@@ -663,14 +665,19 @@ fn run() -> conclave::Result<()> {
         ["dot-goal", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
-            let secret = data
-                .active_account_for(a, RouteUse::Management)?
-                .cli_credential();
-            let goal = data.adapter_for_active(a, RouteUse::Management)?.dot_goal(
-                a,
-                secret.as_ref().map(|s| s.as_str()),
-                &AtomicBool::new(false),
-            )?;
+            if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
+                return Err(conclave::Error::Unsupported);
+            }
+            if a.remote_profile.is_none() || a.remote_room.is_none() {
+                return Err(conclave::Error::Invalid("choose Dot profile first"));
+            }
+            let worker = CliDotWorker::capture_management(&data, id)?;
+            let result = worker.pin.adapter()?.dot_goal(
+                worker.pin.account(),
+                Some(worker.secret.as_str()),
+                &worker.cancel,
+            );
+            let goal = worker.finish_passive(&store, &mut data, result)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(
@@ -1631,8 +1638,8 @@ fn run() -> conclave::Result<()> {
     Ok(())
 }
 
-/// A single synchronous Direct Dot worker, captured before its actual
-/// operation or local claim. No credential or lease is persisted.
+/// A single synchronous Dot worker, captured before its exact operation
+/// or Direct local claim. No credential or lease is persisted.
 struct CliDotWorker {
     credentials: conclave::Credentials,
     pin: conclave::active_route::WorkerRoutePin,
@@ -1643,7 +1650,32 @@ struct CliDotWorker {
 
 impl CliDotWorker {
     fn capture(state: &conclave::Snapshot, id: Uuid, secret: &str) -> conclave::Result<Self> {
+        Self::capture_for(state, id, RouteUse::Direct, secret)
+    }
+
+    /// Account-level Management already permits an exact current group
+    /// owner. Never turn that ownership into a private Direct route.
+    fn capture_management(state: &conclave::Snapshot, id: Uuid) -> conclave::Result<Self> {
+        let active = state.active_account(id, RouteUse::Management)?;
+        if active.account().provider != Provider::Dot {
+            return Err(conclave::Error::Unsupported);
+        }
+        let secret = active
+            .cli_credential()
+            .ok_or(conclave::Error::MissingCredential)?;
+        Self::capture_for(state, id, RouteUse::Management, secret.as_str())
+    }
+
+    fn capture_for(
+        state: &conclave::Snapshot,
+        id: Uuid,
+        purpose: RouteUse,
+        secret: &str,
+    ) -> conclave::Result<Self> {
         use conclave::{Credentials, Error, active_route::WorkerRoutePin};
+        if !matches!(purpose, RouteUse::Direct | RouteUse::Management) {
+            return Err(Error::Conflict);
+        }
         if secret.trim().is_empty() {
             return Err(Error::MissingCredential);
         }
@@ -1652,7 +1684,7 @@ impl CliDotWorker {
         }
         let mut credentials = Credentials::default();
         credentials.set(id, secret.to_owned())?;
-        let pin = WorkerRoutePin::capture(state, &credentials, id, RouteUse::Direct)?;
+        let pin = WorkerRoutePin::capture(state, &credentials, id, purpose)?;
         if pin.account().provider != Provider::Dot {
             return Err(Error::Conflict);
         }
