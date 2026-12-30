@@ -1121,6 +1121,14 @@ impl FileSendReport {
     pub fn into_result(self) -> Result<SendOutcome> {
         self.result
     }
+    /// A stale or cancelled original worker cannot accept a remote receipt.
+    /// Preserve any actual preceding failure and its bounded diagnostic.
+    pub fn invalidate_route(mut self) -> Self {
+        if self.result.is_ok() {
+            self.result = Err(Error::Conflict);
+        }
+        self
+    }
     /// Exact private transport error for this original Sending attempt,
     /// never a diagnostic from persisted history. The caller must also
     /// prove the current account, original row and worker lease.
