@@ -40,6 +40,16 @@ pub(super) struct RuntimeReviewPin {
     observation: ObservationPin,
     desired_paused: bool,
 }
+#[derive(Clone, Copy)]
+enum RuntimeChallengeAction {
+    Read,
+    Change,
+}
+struct RuntimeChallengeScope {
+    scope: RuntimeScope,
+    operation: Id,
+    action: RuntimeChallengeAction,
+}
 struct Pending {
     id: Id,
     scope: RuntimeScope,
@@ -226,6 +236,67 @@ impl View {
         }
         true
     }
+    /// Typed first-party challenge from an actual originally admitted
+    /// runtime operation. A change may have reached the provider before an
+    /// interrupted read-back; never claim its desired state or retry it.
+    fn handle_runtime_challenge(
+        &mut self,
+        pin: &WorkerRoutePin,
+        worker: &RuntimeChallengeScope,
+        result: &conclave::Result<RuntimeObservation>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Err(error @ Error::DotChallenge) = result else {
+            return false;
+        };
+        let id = worker.scope.account.id;
+        let lease = self.busy.get(&id).cloned();
+        if !pin.owns_lease(lease.as_ref()) {
+            return true;
+        }
+        let same = self
+            .selected_runtime_editor
+            .pending
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.id == worker.operation
+                    && pending.scope == worker.scope
+                    && pin.owns_lease(Some(&pending.cancel))
+            });
+        if same
+            && self.selected_runtime_editor.operation == worker.operation
+            && self.selected_runtime_scope(id).as_ref() == Some(&worker.scope)
+            && !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+            && self.record_dot_challenge(pin, lease.as_ref(), error)
+        {
+            let operation = match worker.action {
+                RuntimeChallengeAction::Read => "Runtime read unconfirmed",
+                RuntimeChallengeAction::Change => {
+                    "Runtime change unconfirmed; re-read runtime before another manual change"
+                }
+            };
+            self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                format!(
+                    "Dot challenge reported. {operation}; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry."
+                )
+            } else {
+                format!(
+                    "Dot challenge reported. {operation}; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry."
+                )
+            };
+        }
+        // A newer operation or replacement lease is not this callback's
+        // authority. Remove only the exact old pending operation and lease.
+        if same {
+            self.selected_runtime_editor.pending = None;
+        }
+        let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+        cx.notify();
+        true
+    }
     fn install_runtime_observation(
         &mut self,
         scope: RuntimeScope,
@@ -261,6 +332,11 @@ impl View {
             return;
         };
         let operation = self.begin_runtime_operation(scope.clone(), &pin);
+        let challenge = RuntimeChallengeScope {
+            scope: scope.clone(),
+            operation,
+            action: RuntimeChallengeAction::Read,
+        };
         self.status = "Reading selected Dot runtime…".into();
         cx.notify();
         #[cfg(test)]
@@ -280,6 +356,9 @@ impl View {
         cx.spawn_in(w, async move |weak, cx| {
             let (pin, result) = task.await;
             let _ = weak.update_in(cx, |this, w, cx| {
+                if this.handle_runtime_challenge(&pin, &challenge, &result, w, cx) {
+                    return;
+                }
                 if !this.retire_runtime_operation(&scope, operation, &pin, w, cx) {
                     return;
                 }
@@ -402,6 +481,11 @@ impl View {
             return;
         };
         let operation = self.begin_runtime_operation(scope.clone(), &pin);
+        let challenge = RuntimeChallengeScope {
+            scope: scope.clone(),
+            operation,
+            action: RuntimeChallengeAction::Change,
+        };
         self.status = "Rechecking runtime, then one reviewed pause/resume operation…".into();
         cx.notify();
         #[cfg(test)]
@@ -431,6 +515,9 @@ impl View {
         cx.spawn_in(w, async move |weak, cx| {
             let (pin, result) = task.await;
             let _ = weak.update_in(cx, |this, w, cx| {
+                if this.handle_runtime_challenge(&pin, &challenge, &result, w, cx) {
+                    return;
+                }
                 if !this.retire_runtime_operation(&scope, operation, &pin, w, cx) {
                     return;
                 }
