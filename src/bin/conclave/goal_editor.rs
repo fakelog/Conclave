@@ -883,13 +883,13 @@ mod challenge_tests {
                     v.dot_goal_draft
                         .update(cx, |i, cx| i.set_value("new goal", w, cx));
                     v.goal_editor_form_changed(cx);
-                    let preview = v.goal_preview_pin(aid, mode % 2 == 0, cx).unwrap();
+                    let preview = v.goal_preview_pin(aid, mode.is_multiple_of(2), cx).unwrap();
                     v.preview_dot_goal(&preview, w, cx);
                     let approved = v.goal_review_pin(cx).unwrap();
                     assert!(v.goal_review_current(&approved, cx));
                     assert_eq!(
                         approved.desired.as_deref(),
-                        if mode % 2 == 0 {
+                        if mode.is_multiple_of(2) {
                             None
                         } else {
                             Some("new goal")
