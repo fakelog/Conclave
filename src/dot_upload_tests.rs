@@ -3360,3 +3360,379 @@ fn atomic_typed_signed_and_reply_file_challenge_exact_current_or_no_write() {
         }
     }
 }
+
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+#[test]
+fn desktop_reply_challenge_fixture_requires_designated_synthetic_claim() {
+    for changed in [
+        None,
+        Some("name"),
+        Some("profile"),
+        Some("room"),
+        Some("workspace"),
+        Some("credential"),
+        Some("proxy"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        let mut account = Account::new(
+            if changed == Some("name") {
+                "other-fixture"
+            } else {
+                "fixture-reply-challenge"
+            },
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some(
+            if changed == Some("profile") {
+                "other-profile"
+            } else {
+                "fixture-reply-challenge-profile"
+            }
+            .into(),
+        );
+        account.remote_room = Some(
+            if changed == Some("room") {
+                "other-room"
+            } else {
+                "fixture-reply-challenge-room"
+            }
+            .into(),
+        );
+        account.dot_account_id = Some(
+            if changed == Some("workspace") {
+                "other-workspace"
+            } else {
+                "fixture-reply-challenge-workspace"
+            }
+            .into(),
+        );
+        if changed == Some("proxy") {
+            account.proxy = Some("http://127.0.0.1:1".into());
+        }
+        state.add_account(account.clone()).unwrap();
+        let mut source =
+            Message::new(Role::Assistant, "source".into(), None, Delivery::Accepted).unwrap();
+        source.remote_id = Some("remote-fixture-source".into());
+        let target = source.id;
+        state.append(account.id, source).unwrap();
+        store.save(&state).unwrap();
+        let mut credentials = Credentials::default();
+        credentials
+            .set(
+                account.id,
+                if changed == Some("credential") {
+                    "other-token"
+                } else {
+                    "synthetic-reply-challenge-token"
+                }
+                .into(),
+            )
+            .unwrap();
+        let draft =
+            crate::dot_reply_send::ReplyDraft::prepare(&state, &credentials, account.id, target)
+                .unwrap();
+        let claim = store
+            .claim_dot_reply(&mut state, &credentials, draft, "literal".into(), false)
+            .unwrap();
+        let completion = claim.challenge_before_transport_fixture();
+        if changed.is_none() {
+            let completion = completion.unwrap();
+            assert_eq!(
+                completion.current_dot_challenge_account(&state, &credentials),
+                Some(account.id)
+            );
+            assert_eq!(
+                store
+                    .finish_dot_reply(&mut state, &credentials, completion)
+                    .unwrap(),
+                Delivery::Unknown
+            );
+        } else {
+            assert!(matches!(completion, Err(Error::Conflict)));
+            assert_eq!(
+                state.messages(account.id).last().unwrap().delivery,
+                Delivery::Sending
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+fn desktop_file_challenge_setup(
+    changed: Option<&str>,
+) -> (tempfile::TempDir, Store, Snapshot, Account, Credentials, Id) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut account = Account::new(
+        if changed == Some("name") {
+            "other-fixture"
+        } else {
+            "fixture-file-challenge"
+        },
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some(
+        if changed == Some("profile") {
+            "other-profile"
+        } else {
+            "fixture-file-challenge-profile"
+        }
+        .into(),
+    );
+    account.remote_room = Some(
+        if changed == Some("room") {
+            "other-room"
+        } else {
+            "fixture-file-challenge-room"
+        }
+        .into(),
+    );
+    account.dot_account_id = Some(
+        if changed == Some("workspace") {
+            "other-workspace"
+        } else {
+            "fixture-file-challenge-workspace"
+        }
+        .into(),
+    );
+    if changed == Some("proxy") {
+        account.proxy = Some("http://127.0.0.1:1".into());
+    }
+    let mut state = Snapshot::default();
+    state.add_account(account.clone()).unwrap();
+    let mut source = Message::new(
+        Role::Assistant,
+        "fixture source".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    source.remote_id = Some("fixture-file-challenge-source".into());
+    let target = source.id;
+    state.append(account.id, source).unwrap();
+    store.save(&state).unwrap();
+    let mut credentials = Credentials::default();
+    credentials
+        .set(
+            account.id,
+            if changed == Some("credential") {
+                "other-token"
+            } else {
+                "synthetic-file-challenge-token"
+            }
+            .into(),
+        )
+        .unwrap();
+    (dir, store, state, account, credentials, target)
+}
+
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+fn assert_desktop_file_challenge_diagnostic(diagnostic: Option<&FileSendDiagnostic>, count: usize) {
+    assert_eq!(
+        diagnostic,
+        Some(&FileSendDiagnostic {
+            phase: FileSendPhase::Preflight,
+            confirmed_uploads: 0,
+            total_files: count,
+            cause: FileFailureCause::Challenge,
+        })
+    );
+}
+
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+#[test]
+fn desktop_raw_file_challenge_fixture_requires_exact_designated_synthetic_claim() {
+    for changed in [
+        None,
+        Some("name"),
+        Some("profile"),
+        Some("room"),
+        Some("workspace"),
+        Some("credential"),
+        Some("proxy"),
+        Some("expected"),
+        Some("account"),
+    ] {
+        let (dir, store, mut state, a, creds, _) = desktop_file_challenge_setup(changed);
+        let prepared = draft(&a, &dir);
+        let receipts = prepared.receipts().to_vec();
+        let journal = DotFileJournal::new(&a, "literal", &receipts).unwrap();
+        let expected = Message::new_dot_file(&a, "literal".into(), journal).unwrap();
+        let approved = prepared.approve(&a, &expected, &receipts, true).unwrap();
+        store
+            .claim_dot_file_message(&mut state, a.id, expected.clone())
+            .unwrap();
+        let mut supplied = expected.clone();
+        if changed == Some("expected") {
+            supplied.text.push('!');
+        }
+        let mut supplied_account = a.clone();
+        if changed == Some("account") {
+            supplied_account.base_url = "https://example.invalid".into();
+        }
+        let secret = creds.get(a.id).unwrap();
+        let result = approved.challenge_before_transport_fixture(
+            &supplied_account,
+            &supplied,
+            secret.as_str(),
+        );
+        if changed.is_none() {
+            let report = result.unwrap();
+            assert!(report.reported_dot_challenge_for(&expected));
+            assert_desktop_file_challenge_diagnostic(report.diagnostic(), receipts.len());
+            assert!(matches!(
+                store.finish_dot_file_report(&mut state, a.id, &expected, report),
+                Err(Error::DotChallenge)
+            ));
+            assert_eq!(
+                state.messages(a.id).last().unwrap().delivery,
+                Delivery::Unknown
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Conflict)));
+            assert_eq!(
+                state.messages(a.id).last().unwrap().delivery,
+                Delivery::Sending
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+#[test]
+fn desktop_admitted_file_challenge_fixtures_require_exact_synthetic_credential() {
+    for changed in [None, Some("credential"), Some("profile")] {
+        for mode in ["mixed", "signed", "reply"] {
+            let (dir, store, mut state, a, creds, target) = desktop_file_challenge_setup(changed);
+            let blocked = BTreeSet::new();
+            match mode {
+                "mixed" => {
+                    let prepared =
+                        mixed_prepare(&state, &creds, &a, &dir, "caption", mixed_image());
+                    let receipts = prepared.receipts().to_vec();
+                    let claim = prepared
+                        .claim(
+                            &store,
+                            &mut state,
+                            &creds,
+                            &MixedBatchReview {
+                                caption: "caption",
+                                receipts: &receipts,
+                                explicit_confirm: true,
+                                blocked: &blocked,
+                            },
+                        )
+                        .unwrap();
+                    let expected = claim.message().clone();
+                    let worker = claim.authorize(&state, &creds, &blocked).unwrap();
+                    let result = worker.challenge_before_transport_fixture();
+                    if changed.is_none() {
+                        let report = result.unwrap();
+                        assert!(report.reported_dot_challenge_for(&expected));
+                        assert_desktop_file_challenge_diagnostic(
+                            report.diagnostic(),
+                            receipts.len(),
+                        );
+                        assert!(matches!(
+                            store.finish_dot_file_report(&mut state, a.id, &expected, report),
+                            Err(Error::DotChallenge)
+                        ));
+                    } else {
+                        assert!(matches!(result, Err(Error::Conflict)));
+                    }
+                }
+                "signed" => {
+                    let prepared = SignedFilePrepared::prepare(
+                        &state,
+                        &creds,
+                        draft(&a, &dir),
+                        "caption",
+                        &blocked,
+                    )
+                    .unwrap();
+                    let receipts = prepared.receipts().to_vec();
+                    let claim = prepared
+                        .claim(
+                            &store,
+                            &mut state,
+                            &creds,
+                            &SignedFileReview {
+                                caption: "caption",
+                                receipts: &receipts,
+                                explicit_signed_transport: true,
+                                blocked: &blocked,
+                            },
+                        )
+                        .unwrap();
+                    let worker = claim.authorize(&state, &creds, &blocked).ok().unwrap();
+                    let result = worker.challenge_before_transport_fixture();
+                    if changed.is_none() {
+                        let completion = result.unwrap();
+                        assert_eq!(
+                            completion.current_dot_challenge_account(&state, &creds),
+                            Some(a.id)
+                        );
+                        assert_desktop_file_challenge_diagnostic(
+                            completion.diagnostic(),
+                            receipts.len(),
+                        );
+                        assert!(matches!(
+                            store.finish_dot_signed_files(&mut state, &creds, completion),
+                            Err(Error::DotChallenge)
+                        ));
+                    } else {
+                        assert!(matches!(result, Err(Error::Conflict)));
+                    }
+                }
+                "reply" => {
+                    let claim =
+                        reply_files_claim(&dir, &store, &mut state, &a, &creds, target, "caption");
+                    let count = claim
+                        .message()
+                        .dot_file_upload
+                        .as_ref()
+                        .unwrap()
+                        .files
+                        .len();
+                    let worker = claim.authorize(&state, &creds, &blocked).ok().unwrap();
+                    let result = worker.challenge_before_transport_fixture();
+                    if changed.is_none() {
+                        let completion = result.unwrap();
+                        assert_eq!(
+                            completion.current_dot_challenge_account(&state, &creds),
+                            Some(a.id)
+                        );
+                        assert_desktop_file_challenge_diagnostic(completion.diagnostic(), count);
+                        assert!(matches!(
+                            store.finish_dot_reply_files(&mut state, &creds, completion),
+                            Err(Error::DotChallenge)
+                        ));
+                    } else {
+                        assert!(matches!(result, Err(Error::Conflict)));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                state.messages(a.id).last().unwrap().delivery,
+                if changed.is_none() {
+                    Delivery::Unknown
+                } else {
+                    Delivery::Sending
+                }
+            );
+        }
+    }
+}
