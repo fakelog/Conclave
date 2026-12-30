@@ -3778,6 +3778,81 @@ impl<'a> DotHttp<'a> {
         let extra = inspect(raw, &fresh)?;
         Ok((extra, fresh, reported_scope.map(str::to_owned)))
     }
+    fn inspect_option_question(
+        &self,
+        row: &Message,
+        cancel: &AtomicBool,
+        guard: &impl Fn() -> Result<()>,
+    ) -> Result<crate::dot_option_inspect::QuestionObservation> {
+        use crate::dot_option_inspect::{ReplyScan, fresh_question};
+        guard()?;
+        let (profile_id, _) = target(self.account)?;
+        let secret = Adapter::cred(self.account, self.secret)?;
+        crate::dot_room_proof::check_account_hint(self.account, secret)?;
+        let workspace = self
+            .account
+            .dot_account_id
+            .as_deref()
+            .ok_or(Error::Conflict)?;
+        let profile = self.profile(profile_id)?;
+        guard()?;
+        let proof = self.prove_observed_profile(self.account, profile, secret, cancel)?;
+        if !proof.matches(self.account, secret) {
+            return Err(Error::Conflict);
+        }
+        let remote = row.remote_id.as_deref().ok_or(Error::Conflict)?;
+        let read_card = || {
+            guard()?;
+            let (question, _, scope) =
+                self.verified_around(&proof, remote, MAX_PAGE, cancel, |raw, fresh| {
+                    fresh_question(raw, fresh, row, &proof, workspace)
+                })?;
+            guard()?;
+            if scope.as_deref() != Some(workspace) {
+                return Err(Error::Conflict);
+            }
+            Ok(question)
+        };
+        let question = read_card()?;
+        if let Some(terminal) = question.terminal() {
+            return Ok(terminal);
+        }
+        let mut scan = ReplyScan::default();
+        let mut before: Option<String> = None;
+        loop {
+            guard()?;
+            let mut url = path(
+                &self.root,
+                &["messaging", "rooms", proof.room(), "messages"],
+            )?;
+            url.query_pairs_mut()
+                .append_pair("limit", "32")
+                .append_pair("reply_root_message_id", question.root());
+            if let Some(cursor) = before.as_deref() {
+                url.query_pairs_mut().append_pair("before", cursor);
+            }
+            let doc = Adapter::json(self.adapter.request(
+                self.account,
+                self.secret,
+                url,
+                reqwest::Method::GET,
+                None,
+            )?)?;
+            guard()?;
+            before = scan.page(&doc, &proof, workspace, remote, &question)?;
+            if before.is_none() {
+                break;
+            }
+        }
+        let status = scan.finish()?;
+        // Do not return a result against a question that changed during
+        // inspection. This is observation, not a server atomic snapshot.
+        if read_card()? != question {
+            return Err(Error::Conflict);
+        }
+        guard()?;
+        Ok(status)
+    }
     fn inspect_attached_task(
         &self,
         target_row: &Message,
@@ -4802,6 +4877,17 @@ impl<'a> DotHttp<'a> {
             }
         }
     }
+}
+/// Called only by a consumed confirmed question inspection worker.
+pub(crate) fn read_option_question(
+    adapter: &Adapter,
+    account: &Account,
+    secret: &str,
+    row: &Message,
+    cancel: &AtomicBool,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<crate::dot_option_inspect::QuestionObservation> {
+    DotHttp::new(adapter, account, Some(secret))?.inspect_option_question(row, cancel, guard)
 }
 /// Called only by a consumed, still-current attached-task review worker.
 pub(crate) fn read_attached_task(
