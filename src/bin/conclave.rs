@@ -2303,6 +2303,10 @@ struct View {
     dot_challenge_holds: dot_challenge_hold::AccountChallengeHolds,
     quarantine_settings: quarantine::QuarantineSettings,
     unsent_dispatches: BTreeMap<Id, (Account, Arc<AtomicBool>)>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    dot_text_test_hold_worker: bool,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    dot_text_test_worker: Option<direct_dot_text::TestClaim>,
     dot_outbox_open: bool,
     dot_outbox_offset: usize,
     dot_outbox_review: Option<(Account, Id)>,
@@ -3360,6 +3364,10 @@ impl View {
             dot_challenge_holds: Default::default(),
             quarantine_settings: quarantine::QuarantineSettings::default(),
             unsent_dispatches: BTreeMap::new(),
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            dot_text_test_hold_worker: false,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            dot_text_test_worker: None,
             dot_outbox_open: false,
             dot_outbox_offset: 0,
             dot_outbox_review: None,
