@@ -237,6 +237,59 @@ impl GroupNoticePin {
             && notice_lifecycle(after, self.room).is_ok_and(|current| current == self.lifecycle)
     }
 }
+/// Session-local enabled boundary. Construct only after a successful settings
+/// save or when opening an already-enabled workspace; never persist this pin.
+pub struct GroupNoticePreference {
+    generation: Id,
+    enabled_ms: u64,
+}
+impl GroupNoticePreference {
+    pub fn from_committed(state: &Snapshot, enabled_ms: u64) -> Option<Self> {
+        (state.local_settings.dot_group_notifications && enabled_ms != 0).then(|| Self {
+            generation: Id::new_v4(),
+            enabled_ms,
+        })
+    }
+    pub fn capture(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        watched: (Id, Id),
+    ) -> Result<GroupGlobalNoticePin> {
+        if !state.local_settings.dot_group_notifications {
+            return Err(Error::Conflict);
+        }
+        Ok(GroupGlobalNoticePin {
+            preference: self.generation,
+            scope: GroupNoticePin::capture(state, credentials, watched, self.enabled_ms)?,
+        })
+    }
+}
+/// Captured before an existing poll starts; a toggle off/on invalidates all
+/// earlier captures even if the final persisted preference is again enabled.
+pub struct GroupGlobalNoticePin {
+    preference: Id,
+    scope: GroupNoticePin,
+}
+impl GroupGlobalNoticePin {
+    fn admits_scan(
+        &self,
+        preference: &GroupNoticePreference,
+        before: &Snapshot,
+        after: &Snapshot,
+        pin: &ScanPin,
+    ) -> bool {
+        self.preference == preference.generation
+            && before.local_settings.dot_group_notifications
+            && after.local_settings.dot_group_notifications
+            && self.scope.admits_scan(before, after, pin)
+    }
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GroupNoticeEvidence {
+    pub one_shot: bool,
+    pub global: bool,
+}
 pub struct ScanBoundary<'a> {
     pub anchor: Option<&'a str>,
     pub started_ms: u64,
@@ -622,9 +675,25 @@ impl GroupObservedUnread {
         completed: CompletedScan<'_>,
         notice: Option<&GroupNoticePin>,
     ) -> bool {
+        self.complete_scan_with_notices(before, after, credentials, completed, notice, None)
+            .one_shot
+    }
+    /// Evaluate independently armed global and one-shot notices from the same
+    /// complete committed scan. Global evidence requires inactive window and
+    /// a still-current enabled preference; unread and Bell semantics remain
+    /// unchanged. The caller may coalesce both into one generic notice.
+    pub fn complete_scan_with_notices(
+        &mut self,
+        before: &Snapshot,
+        after: &Snapshot,
+        credentials: &Credentials,
+        completed: CompletedScan<'_>,
+        notice: Option<&GroupNoticePin>,
+        global: Option<(&GroupGlobalNoticePin, &GroupNoticePreference)>,
+    ) -> GroupNoticeEvidence {
         let key = &completed.pin.key;
         if self.watch != Some((key.room, key.watch)) {
-            return false;
+            return GroupNoticeEvidence::default();
         }
         self.reconcile(after, credentials);
         let complete = completed.report.pages > 0
@@ -640,17 +709,17 @@ impl GroupObservedUnread {
             || !key.current(after, credentials)
         {
             self.discard_member_baseline(key.room, key.account.id, key.watch);
-            return false;
+            return GroupNoticeEvidence::default();
         }
         let previous = self.baselines.remove(&key.account.id);
         if previous
             .as_ref()
             .is_some_and(|b| b.key == *key && completed.pin.started_ms < b.completed_ms)
         {
-            return false; // backward clock; next clean scan is baseline only
+            return GroupNoticeEvidence::default(); // backward clock; next clean scan is baseline only
         }
         if self.baselines.len() >= MAX_ROUTES {
-            return false;
+            return GroupNoticeEvidence::default();
         }
         self.baselines.insert(
             key.account.id,
@@ -660,26 +729,33 @@ impl GroupObservedUnread {
             },
         );
         let Some(previous) = previous.filter(|b| b.key == *key) else {
-            return false;
+            return GroupNoticeEvidence::default();
         };
         let notice = notice.filter(|pin| pin.admits_scan(before, after, completed.pin));
+        let global = global.filter(|(pin, preference)| {
+            completed.window_inactive && pin.admits_scan(preference, before, after, completed.pin)
+        });
         if !completed.window_inactive && notice.is_none() {
-            return false;
+            return GroupNoticeEvidence::default();
         }
         let fresh = fresh_group_rows(before, after, &completed, previous.completed_ms);
-        let qualified_notice = notice.is_some_and(|pin| {
+        let qualifies = |pin: &GroupNoticePin| {
             room(after, key.room).is_some_and(|group| {
                 group
                     .messages
                     .iter()
                     .any(|row| fresh.contains_key(&row.id) && row.created_at_ms > pin.armed_ms)
             })
-        });
+        };
+        let qualified = GroupNoticeEvidence {
+            one_shot: notice.is_some_and(qualifies),
+            global: global.is_some_and(|(pin, _)| qualifies(&pin.scope)),
+        };
         if !completed.window_inactive
             || fresh.is_empty()
             || (!self.markers.contains_key(&key.room) && self.markers.len() >= MAX_ROUTES)
         {
-            return qualified_notice;
+            return qualified;
         }
         let markers = self.markers.entry(key.room).or_insert_with(|| RoomMarkers {
             roster: key.roster,
@@ -702,7 +778,7 @@ impl GroupObservedUnread {
         if changed {
             markers.revision = Id::new_v4();
         }
-        qualified_notice
+        qualified
     }
     pub fn read_pin(
         &self,

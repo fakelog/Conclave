@@ -37,6 +37,9 @@ pub struct LocalSettings {
     /// Opt in to generic local desktop notices for fresh live Dot observations.
     #[serde(skip_serializing_if = "is_false")]
     pub dot_live_notifications: bool,
+    /// Opt in to generic notices for new public messages on existing group observations.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dot_group_notifications: bool,
 }
 fn is_false(value: &bool) -> bool {
     !*value
