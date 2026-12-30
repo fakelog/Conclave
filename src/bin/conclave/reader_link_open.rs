@@ -515,3 +515,481 @@ impl View {
         }
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc, thread, time::Duration};
+    fn action(view: &View, expanded: bool, slot: usize, cx: &App) -> LinkOpenAction {
+        let reader = view.direct_reader.as_ref().unwrap();
+        let (handle, generation) = if expanded {
+            let modal = reader.expanded.as_ref().unwrap();
+            (Some(modal.handle), modal.links_generation)
+        } else {
+            (None, reader.links_generation)
+        };
+        view.reader_link_open_action(
+            reader,
+            ReaderLinkAction {
+                origin: ReaderExportOrigin {
+                    reader: reader.id,
+                    expanded: handle,
+                    navigation: view.profile_switch_route_generation,
+                    generation: reader.export_generation,
+                },
+                generation,
+                slot,
+                candidate: reader.links[slot].clone(),
+            },
+            cx,
+        )
+        .unwrap()
+    }
+    fn dialog(view: &View) -> &LinkOpenDialog {
+        view.direct_reader
+            .as_ref()
+            .unwrap()
+            .opening_link
+            .as_ref()
+            .unwrap()
+    }
+    fn nonce(view: &View) -> (Id, Id) {
+        let d = dialog(view);
+        let Phase::Review(review) = &d.phase else {
+            panic!("expected explicit URL review");
+        };
+        (d.id, review.id())
+    }
+    #[::core::prelude::v1::test]
+    fn native_reader_open_link_explicit_local_review_and_stale_scope() {
+        for (width, height, retained) in [(1440., 900., false), (1024., 768., true)] {
+            thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(width, height, retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(width: f32, height: f32, retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut a = Account::new(
+            "Reader fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("fixture-reader-profile".into());
+        a.remote_room = Some("fixture-reader-room".into());
+        let aid = a.id;
+        data.add_account(a).unwrap();
+        if retained {
+            for i in 0..600 {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::User,
+                        format!("Earlier local row {i}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let literal = format!("https://example.invalid/{}/manual", "x".repeat(1700));
+        let source = format!(
+            "# Exact local report\n\n[External reference]({literal})\n\n[Platform reference](https://chatgpt.com/local)\n\n[Signed](https://example.invalid/path?signature=synthetic)\n\n{}",
+            "Literal source text.\n".repeat(60)
+        );
+        let row = data
+            .append(
+                aid,
+                Message::new(Role::Assistant, source.clone(), None, Delivery::Accepted).unwrap(),
+            )
+            .unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let read = SharedString::from(format!("direct-read-message-{row}"));
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Account(aid),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                );
+                v.inspector = false;
+            });
+            w.render_frame(cx);
+            if retained {
+                view.update(cx, |v, cx| {
+                    v.virtual_direct
+                        .as_ref()
+                        .unwrap()
+                        .state()
+                        .update(cx, |state, cx| state.scroll_to_end(cx))
+                });
+                w.render_frame(cx);
+            }
+            for _ in 0..12 {
+                if w.try_find(read.clone()).is_some_and(|e| e.visible()) {
+                    break;
+                }
+                w.scroll(
+                    "messages",
+                    ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                    cx,
+                );
+                w.render_frame(cx);
+            }
+            assert!(w.find(read.clone()).visible());
+            w.click(read.clone(), cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("direct-reader-links", cx);
+            w.render_frame(cx);
+            assert!(w.find("direct-reader-link-copy-0").visible());
+            assert!(w.find("direct-reader-link-copy-1").visible());
+            assert!(w.find("direct-reader-link-open-0").visible());
+            assert!(w.try_find("direct-reader-link-open-1").is_none());
+            assert!(w.try_find("direct-reader-link-copy-2").is_none());
+            assert!(view.read(cx).reader_open_test_pending.is_none());
+            // Open eligibility and Copy stay independent.
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+            w.click("direct-reader-link-copy-1", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|s| s.text()).as_deref(),
+                Some("https://chatgpt.com/local")
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string("untouched".into()));
+            let stale = action(view.read(cx), false, 0, cx);
+            w.click("direct-reader-link-open-0", cx);
+            w.render_frame(cx);
+            assert!(w.find("reader-open-url").visible());
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|t| t.text() == literal)
+            );
+            // The unbroken literal is wrapped in the tracked, bounded
+            // stock scroll viewport; its final glyph region is reachable.
+            let viewport = w.find("reader-open-url").bounds();
+            let content = w.find("reader-open-literal").bounds();
+            assert!(content.size.height > viewport.size.height);
+            let scroll = dialog(view.read(cx)).url_scroll.clone();
+            let max = scroll.max_offset().y;
+            assert!(max > px(0.));
+            scroll.set_offset(point(px(0.), -max));
+            w.render_frame(cx);
+            assert_eq!(scroll.offset().y, -max);
+            let viewport = w.find("reader-open-url").bounds();
+            let end = w.find("reader-open-literal").bounds();
+            assert!(end.bottom() <= viewport.bottom() + px(2.) && end.bottom() > viewport.top());
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|t| t.visible() && t.text() == literal)
+            );
+            assert!(view.read(cx).reader_open_test_pending.is_none());
+            view.update(cx, |v, cx| assert!(!v.copy_reader_link(&stale.link, w, cx)));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|s| s.text()).as_deref(),
+                Some("untouched")
+            );
+            w.click("reader-open-close", cx);
+            w.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .opening_link
+                    .is_none()
+            );
+            assert!(view.read(cx).reader_open_test_pending.is_none());
+            view.update(cx, |v, cx| assert!(!v.open_reader_link(&stale, w, cx)));
+        })
+        .unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        // Mode ABA: old paint action never revives after Links is selected again.
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let stale = action(view.read(cx), false, 0, cx);
+            w.click("direct-reader-source", cx);
+            w.render_frame(cx);
+            w.click("direct-reader-links", cx);
+            w.render_frame(cx);
+            view.update(cx, |v, cx| assert!(!v.open_reader_link(&stale, w, cx)));
+            let stale_find = action(view.read(cx), false, 0, cx);
+            view.update(cx, |v, cx| {
+                v.toggle_direct_search(aid, w, cx);
+                v.toggle_direct_search_filter(cx);
+                v.toggle_direct_search_filter(cx);
+                v.toggle_direct_search(aid, w, cx);
+                assert!(!v.open_reader_link(&stale_find, w, cx));
+                v.direct_reader.as_ref().unwrap().focus.focus(w, cx);
+            });
+            w.render_frame(cx);
+            w.click("direct-reader-link-open-0", cx);
+            w.render_frame(cx);
+            let (id, review) = nonce(view.read(cx));
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic cover before Open"));
+            view.update(cx, |v, cx| {
+                assert!(!v.confirm_reader_link_open(id, review, w, cx))
+            });
+            assert!(view.read(cx).reader_open_test_pending.is_none());
+            w.close_dialog_by_id(cover, cx);
+            // Close the exact old review without ever consuming it.
+            view.update(cx, |v, cx| v.close_reader_link_open(id, false, w, cx));
+        })
+        .unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        // Genuine stock expanded reader and nested link review, five mock
+        // outcomes. The consumed workers are opaque and never call open().
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("direct-reader-expand", cx);
+            w.render_frame(cx);
+            assert!(w.find("expanded-reader-links").visible());
+        })
+        .unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        for (outcome, expected) in [
+            (
+                WebLinkOpenOutcome::PortalAccepted,
+                "System accepted open request. Page load not verified.",
+            ),
+            (
+                WebLinkOpenOutcome::PortalCancelled,
+                "The system reported cancellation. No open confirmed.",
+            ),
+            (
+                WebLinkOpenOutcome::CancelledBeforeRequest,
+                "Cancelled before an open request was started.",
+            ),
+            (
+                WebLinkOpenOutcome::Unavailable,
+                "System OpenURI portal unavailable. No alternate launcher was used.",
+            ),
+            (
+                WebLinkOpenOutcome::NotConfirmed,
+                "Open request not confirmed. It may have reached the system. No automatic retry.",
+            ),
+        ] {
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("expanded-reader-link-open-0").visible());
+                w.click("expanded-reader-link-open-0", cx);
+                w.render_frame(cx);
+                assert!(view.read(cx).reader_open_test_pending.is_none());
+                let (id, review) = nonce(view.read(cx));
+                w.click("reader-open-confirm", cx);
+                w.render_frame(cx);
+                view.update(cx, |v, cx| {
+                    assert!(matches!(dialog(v).phase, Phase::Loading(_)));
+                    assert!(!v.confirm_reader_link_open(id, review, w, cx));
+                    let pending = v.reader_open_test_pending.take().unwrap();
+                    assert_eq!(pending.id, id);
+                    assert!(!pending.worker.cancelled_for_desktop_fixture());
+                    v.finish_reader_link_open(id, outcome, w, cx);
+                    assert!(pending.worker.cancelled_for_desktop_fixture());
+                    assert!(matches!(dialog(v).phase,Phase::Done(found) if found==outcome));
+                });
+                w.render_frame(cx);
+                assert!(
+                    gpui_kit::base::test_support::texts(w)
+                        .iter()
+                        .any(|t| t.visible() && t.text() == expected)
+                );
+                assert!(w.try_find("reader-open-confirm").is_none());
+                w.click("reader-open-close", cx);
+                w.render_frame(cx);
+                assert!(
+                    view.read(cx)
+                        .direct_reader
+                        .as_ref()
+                        .unwrap()
+                        .expanded
+                        .is_some()
+                );
+            })
+            .unwrap();
+            app.advance_clock(Duration::from_secs(1));
+            app.run_until_parked();
+        }
+        // Exact source ABA before another draw: two actual synthetic local
+        // saves, the first changed source permanently retires this worker and
+        // painted Open epoch even though the second restores identical bytes.
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let stale = action(view.read(cx), true, 0, cx);
+            w.click("expanded-reader-link-open-0", cx);
+            w.render_frame(cx);
+            w.click("reader-open-confirm", cx);
+            let pending = view.update(cx, |v, cx| {
+                let pending = v.reader_open_test_pending.take().unwrap();
+                assert!(!pending.worker.cancelled_for_desktop_fixture());
+                v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == row)
+                    .unwrap()
+                    .text
+                    .push_str(" changed");
+                v.save();
+                assert!(pending.worker.cancelled_for_desktop_fixture());
+                v.data
+                    .conversations
+                    .get_mut(&aid)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == row)
+                    .unwrap()
+                    .text = source.clone();
+                v.save();
+                assert!(!v.open_reader_link(&stale, w, cx));
+                pending
+            });
+            w.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .unwrap()
+                    .opening_link
+                    .is_none()
+            );
+            w.click("expanded-reader-link-open-0", cx);
+            w.render_frame(cx);
+            let replacement = dialog(view.read(cx)).id;
+            assert_ne!(replacement, pending.id);
+            view.update(cx, |v, cx| {
+                v.finish_reader_link_open(pending.id, WebLinkOpenOutcome::PortalAccepted, w, cx);
+                assert_eq!(dialog(v).id, replacement);
+                assert!(matches!(dialog(v).phase, Phase::Review(_)));
+            });
+            w.click("reader-open-close", cx);
+        })
+        .unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        // A covering app dialog cancels a pending worker on draw and stale
+        // completion never steals its focus or resurrects an Open review.
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("expanded-reader-link-open-0", cx);
+            w.render_frame(cx);
+            w.click("reader-open-confirm", cx);
+            let pending = view.update(cx, |v, _| v.reader_open_test_pending.take().unwrap());
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic cover while waiting"));
+            let focus = w.focused(cx).unwrap();
+            w.render_frame(cx);
+            assert!(pending.worker.cancelled_for_desktop_fixture());
+            view.update(cx, |v, cx| {
+                v.finish_reader_link_open(pending.id, WebLinkOpenOutcome::PortalAccepted, w, cx)
+            });
+            assert!(focus.contains_focused(w, cx));
+            assert!(!view.read(cx).owns_reader_link_dialog());
+            w.close_dialog_by_id(cover, cx);
+        })
+        .unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        // A controllable Settings entry signals the worker before the next
+        // paint; its typed stale result cannot resurrect the reader there.
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            if view
+                .read(cx)
+                .direct_reader
+                .as_ref()
+                .unwrap()
+                .expanded
+                .is_none()
+            {
+                view.update(cx, |v, cx| {
+                    v.direct_reader.as_ref().unwrap().focus.focus(w, cx)
+                });
+                w.click("direct-reader-expand", cx);
+                w.render_frame(cx);
+            }
+            w.click("expanded-reader-link-open-0", cx);
+            w.render_frame(cx);
+            w.click("reader-open-confirm", cx);
+            let pending = view.update(cx, |v, cx| {
+                let pending = v.reader_open_test_pending.take().unwrap();
+                v.open_app_settings(w, cx);
+                assert!(pending.worker.cancelled_for_desktop_fixture());
+                pending
+            });
+            view.update(cx, |v, cx| {
+                v.finish_reader_link_open(pending.id, WebLinkOpenOutcome::PortalAccepted, w, cx)
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).app_settings_open);
+            assert!(!view.read(cx).owns_reader_link_dialog());
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("untouched")
+            );
+        })
+        .unwrap();
+        // Stored source and ordinary Copy state were untouched by mock opens.
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        app.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+            assert!(v.dot_live.is_none() && v.dot_watch.is_none());
+        });
+    }
+}
