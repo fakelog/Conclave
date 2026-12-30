@@ -4,8 +4,11 @@ use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
     dot_goal::{DotModelRoster, DotNativeModelSelection},
-    dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
-    dot_native_journal::{InterruptProgress, NativeMode, NativeRecord, NativeState},
+    dot_native::{
+        NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent,
+        NativeTurnObservation,
+    },
+    dot_native_journal::{InterruptProgress, NativeClaim, NativeMode, NativeRecord, NativeState},
     native_model_preference::{NativeModelPreferenceReview, NativeModelPreferenceScope},
 };
 use gpui_kit::component::ActiveTheme as _;
@@ -1496,74 +1499,229 @@ impl View {
         // The adapter must not proceed to the next observation before that ack.
         let (tx, rx) = async_channel::bounded::<(NativeTurnEvent, async_channel::Sender<bool>)>(1);
         let job = cx.background_executor().spawn(async move {
-            let adapter = pin.adapter()?;
-            let mut persistence_failed = false;
-            let mut emit = |event| {
-                if persistence_failed {
-                    return;
+            let result = pin.adapter().and_then(|adapter| {
+                let mut persistence_failed = false;
+                let mut emit = |event| {
+                    if persistence_failed {
+                        return;
+                    }
+                    let (ack, wait) = async_channel::bounded(1);
+                    if tx.send_blocking((event, ack)).is_err() || wait.recv_blocking() != Ok(true) {
+                        persistence_failed = true;
+                        cancel.store(true, Ordering::Release);
+                    }
+                };
+                match claim.mode() {
+                    NativeMode::ExistingThread => adapter.dot_native_turn(
+                        pin.account(),
+                        Some(secret.as_str()),
+                        claim.draft(),
+                        &cancel,
+                        &mut emit,
+                    ),
+                    NativeMode::ExplicitResume => adapter.dot_native_turn_resumed(
+                        pin.account(),
+                        Some(secret.as_str()),
+                        claim.draft(),
+                        &cancel,
+                        &mut emit,
+                    ),
                 }
-                let (ack, wait) = async_channel::bounded(1);
-                if tx.send_blocking((event, ack)).is_err() || wait.recv_blocking() != Ok(true) {
-                    persistence_failed = true;
-                    cancel.store(true, Ordering::Release);
-                }
-            };
-            match claim.mode() {
-                NativeMode::ExistingThread => adapter.dot_native_turn(
-                    pin.account(),
-                    Some(secret.as_str()),
-                    claim.draft(),
-                    &cancel,
-                    &mut emit,
-                ),
-                NativeMode::ExplicitResume => adapter.dot_native_turn_resumed(
-                    pin.account(),
-                    Some(secret.as_str()),
-                    claim.draft(),
-                    &cancel,
-                    &mut emit,
-                ),
-            }
+            });
+            // Close the event channel before returning the original claim,
+            // including when adapter creation itself failed.
+            drop(tx);
+            (pin, claim, result)
         });
-        cx.spawn(async move|weak,cx|{
-            let mut failed=false;
-            while let Ok((event,ack))=rx.recv().await{
-                let applied=weak.update(cx,|this,cx|->conclave::Result<()>{
-                    if !this.native_turn_route_current(&expected,local_id,&target,&flag){return Err(Error::Conflict);}
+        cx.spawn(async move |weak, cx| {
+            let mut failed = false;
+            while let Ok((event, ack)) = rx.recv().await {
+                let applied = weak.update(cx, |this, cx| -> conclave::Result<()> {
+                    if !this.native_turn_route_current(&expected, local_id, &target, &flag) {
+                        return Err(Error::Conflict);
+                    }
                     let before = this.data.native_journal.get(local_id)?.state();
-                    this.store.commit_native_event(&mut this.data,&expected,local_id,&target,event,conclave::now_ms())?;
-                    this.native_watch_after_commit(&expected,local_id,&target,&flag,before,cx);
+                    this.store.commit_native_event(
+                        &mut this.data,
+                        &expected,
+                        local_id,
+                        &target,
+                        event,
+                        conclave::now_ms(),
+                    )?;
+                    this.native_watch_after_commit(&expected, local_id, &target, &flag, before, cx);
                     cx.notify();
                     Ok(())
                 });
-                let ok=matches!(applied,Ok(Ok(())));
-                let _=ack.try_send(ok);
-                if !ok{failed=true;flag.store(true,Ordering::Release);break;}
+                let ok = matches!(applied, Ok(Ok(())));
+                let _ = ack.try_send(ok);
+                if !ok {
+                    failed = true;
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
             }
             drop(rx);
-            let result=job.await;
-            let _=weak.update(cx,|this,cx|{
-                if !this.native_lease_matches(id,&flag){return;}
-                let before=this.data.native_journal.get(local_id).ok().map(|r|r.state());
-                let outcome=if failed || !this.native_turn_route_current(&expected,local_id,&target,&flag) {
-                    this.store.mark_native_unknown(&mut this.data,local_id,&target,conclave::now_ms())
-                }else {
-                    match this.store.commit_native_finish(&mut this.data,&expected,local_id,&target,result,conclave::now_ms()){
-                        Ok(state)=>Ok(state),
-                        Err(e)=>{let _=this.store.mark_native_unknown(&mut this.data,local_id,&target,conclave::now_ms());Err(e)},
-                    }
-                };
-                if outcome.is_ok() && let Some(before)=before {
-                    this.native_watch_after_commit(&expected,local_id,&target,&flag,before,cx);
-                }
-                this.native_end_lease(id,&flag);
-                this.status=match outcome{
-                    Ok(state)=>format!("Native turn {local_id}: {state:?}. No automatic retry."),
-                    Err(e)=>format!("Native final journal save unconfirmed: {e}. Do not resend automatically; restart recovers active claim as Unknown."),
-                };
-                cx.notify();
+            let (pin, claim, result) = job.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.finish_native_turn_worker(&pin, &claim, result, failed, cx);
             });
-        }).detach();
+        })
+        .detach();
+    }
+    /// The reported HTTP upgrade challenge can only be current before any
+    /// native event. Keep the original claim, route and registered leases
+    /// through the single atomic Unknown/schedule-pause transaction.
+    fn finish_native_turn_worker(
+        &mut self,
+        pin: &WorkerRoutePin,
+        claim: &NativeClaim,
+        result: conclave::Result<NativeTurnObservation>,
+        failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let expected = pin.account();
+        let id = expected.id;
+        let local_id = claim.id();
+        let target = claim.draft().target();
+        let flag = pin.cancellation();
+        if !self.native_lease_matches(id, &flag) {
+            return;
+        }
+        let before = self
+            .data
+            .native_journal
+            .get(local_id)
+            .ok()
+            .map(|r| r.state());
+        let current = self.native_turn_route_current(expected, local_id, target, &flag);
+        if matches!(&result, Err(Error::DotChallenge)) {
+            if !self.native.turn_leases.get(&id).is_some_and(|lease| {
+                &lease.account == expected
+                    && lease.record == local_id
+                    && &lease.target == target
+                    && Arc::ptr_eq(&lease.flag, &flag)
+            }) {
+                return;
+            }
+            let status_current = current
+                && pin
+                    .require_current_callback(&self.data, &self.credentials, Some(&flag))
+                    .is_ok()
+                && self.selection == Selection::Account(id)
+                && self.dot_pane == DotPane::Native
+                && self.workbench_page == WorkbenchPage::Chat
+                && !self.app_settings_open
+                && !self.group_management
+                && !self.adding
+                && !self.room_creating
+                && !self.vault_busy
+                && self.workbench_tool.is_none()
+                && self.command_palette.is_none()
+                && self.saved_document.is_none();
+            let pristine = !failed
+                && current
+                && self.data.current_native_challenge_account(
+                    &self.credentials,
+                    pin,
+                    Some(&flag),
+                    claim,
+                    &result,
+                ) == Some(id);
+            if pristine
+                && self.dot_challenge_holds.observe_worker(
+                    &self.data,
+                    &self.credentials,
+                    pin,
+                    Some(&flag),
+                    &Error::DotChallenge,
+                )
+            {
+                self.stop_challenged_observations(id, Some(&flag));
+                self.schedule_row_action_generation = Id::new_v4();
+                self.invalidate_paused_schedule_run_review();
+                match self.store.commit_native_challenge_finish(
+                    &mut self.data,
+                    &self.credentials,
+                    pin,
+                    Some(&flag),
+                    conclave::dot_native_commit::NativeChallengeFinish {
+                        claim,
+                        result: &result,
+                        now: conclave::now_ms(),
+                    },
+                ) {
+                    Ok(_) => {
+                        self.dot_challenge_holds.schedule_pause_committed(id);
+                        if let Some(before) = before {
+                            self.native_watch_after_commit(
+                                expected, local_id, target, &flag, before, cx,
+                            );
+                        }
+                        self.native_end_lease(id, &flag);
+                        if status_current {
+                            self.status = "Dot challenge reported. Native turn outcome unconfirmed; automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into();
+                        }
+                    }
+                    Err(_) => {
+                        // The exact prior did not commit. Keep both original
+                        // leases and claim; no ordinary finish or second save.
+                        if status_current {
+                            self.status = "Dot challenge reported. Native turn outcome unconfirmed; schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into();
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            // Stale or contradictory typed upgrade evidence cannot settle
+            // even the old pending claim through a legacy save: its durable
+            // prior may have changed. Preserve the journal for normal local
+            // recovery; accepted/terminal evidence is never downgraded.
+            self.native_end_lease(id, &flag);
+            if status_current {
+                self.status = "Native upgrade challenge did not match the original current pristine claim. Existing journal evidence kept; no retry.".into();
+            }
+            cx.notify();
+            return;
+        }
+        let outcome = if failed || !current {
+            self.store
+                .mark_native_unknown(&mut self.data, local_id, target, conclave::now_ms())
+        } else {
+            match self.store.commit_native_finish(
+                &mut self.data,
+                expected,
+                local_id,
+                target,
+                result,
+                conclave::now_ms(),
+            ) {
+                Ok(state) => Ok(state),
+                Err(e) => {
+                    let _ = self.store.mark_native_unknown(
+                        &mut self.data,
+                        local_id,
+                        target,
+                        conclave::now_ms(),
+                    );
+                    Err(e)
+                }
+            }
+        };
+        if outcome.is_ok()
+            && let Some(before) = before
+        {
+            self.native_watch_after_commit(expected, local_id, target, &flag, before, cx);
+        }
+        self.native_end_lease(id, &flag);
+        self.status = match outcome {
+            Ok(state) => format!("Native turn {local_id}: {state:?}. No automatic retry."),
+            Err(e) => format!(
+                "Native final journal save unconfirmed: {e}. Do not resend automatically; restart recovers active claim as Unknown."
+            ),
+        };
+        cx.notify();
     }
     fn native_watch_scope_current(&self, pin: &NativeWatchPin, cx: &App) -> bool {
         let id = pin.account.id;
