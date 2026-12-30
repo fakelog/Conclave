@@ -140,8 +140,8 @@ fn commit_candidate(state: &mut Snapshot, store: &Store, candidate: Snapshot) ->
     Ok(())
 }
 
-/// One synchronous native CLI turn owns one exact in-memory worker lease.
-/// Capture literal credential and route before the durable claim.
+/// One synchronous native CLI operation owns one exact in-memory worker
+/// lease. Capture literal credential and route before operation admission.
 struct NativeCliWorker {
     credentials: Credentials,
     pin: WorkerRoutePin,
@@ -187,6 +187,40 @@ impl NativeCliWorker {
         self.pin
             .require_current_callback(state, &self.credentials, Some(&self.lease))
     }
+}
+
+/// An explicit manual native thread operation has no local turn claim.
+/// Only the actual first-party upgrade marker may pause future schedules;
+/// preserve the original typed error even when that local pause fails.
+fn execute_native_thread_operation<T>(
+    state: &mut Snapshot,
+    store: &Store,
+    worker: &NativeCliWorker,
+    invoke: impl FnOnce(&Account, &str, &AtomicBool) -> Result<T>,
+) -> Result<T> {
+    let account = worker.pin.account();
+    worker.require_current(state, account, &worker.lease)?;
+    let result = invoke(account, worker.secret.as_str(), &worker.lease);
+    if let Err(error @ Error::DotChallenge) = &result {
+        match store.pause_dot_challenge_schedules(
+            state,
+            &worker.credentials,
+            &worker.pin,
+            Some(&worker.lease),
+            error,
+        ) {
+            Ok(0) => eprintln!(
+                "Dot challenge reported; this account has no enabled future schedules. No retry."
+            ),
+            Ok(_) => eprintln!(
+                "Dot challenge reported; future enabled schedules for this account were paused. No retry."
+            ),
+            Err(_) => eprintln!(
+                "Dot challenge reported; schedule pause not saved. Manually pause this account's enabled schedules before running scheduled work. Complete verification on the official ChatGPT site if requested. No retry."
+            ),
+        }
+    }
+    result
 }
 
 /// Generic boundary for fixture tests: production supplies only the exact
@@ -376,16 +410,22 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
     if !args.first().is_some_and(|s| s.starts_with("dot-native-")) {
         return Ok(false);
     }
-    let cancel = AtomicBool::new(false);
     match args {
         ["dot-native-thread-read", raw, thread] => {
             let a = account_for_native(state, parse_id(raw)?)?;
             let target = NativeThreadTarget::new(&a, thread)?;
             let active = state.active_account_for(&a, RouteUse::Direct)?;
             let secret = credential(&active)?;
-            let observation = state
-                .adapter_for_active(&a, RouteUse::Direct)?
-                .dot_native_thread_read(&a, Some(secret.as_str()), &target, &cancel)?;
+            let worker = NativeCliWorker::capture(state, &a, secret.as_str())?;
+            let adapter = worker.pin.adapter()?;
+            let observation = execute_native_thread_operation(
+                state,
+                store,
+                &worker,
+                |account, secret, cancel| {
+                    adapter.dot_native_thread_read(account, Some(secret), &target, cancel)
+                },
+            )?;
             print_json(&observation)?;
         }
         ["dot-native-thread-start", raw, model] => {
@@ -402,12 +442,19 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
             )?;
             let active = state.active_account_for(&a, RouteUse::Direct)?;
             let secret = credential(&active)?;
-            let observation = state
-                .adapter_for_active(&a, RouteUse::Direct)?
-                .dot_native_thread_start(&a, Some(secret.as_str()), model, &cancel)
-                .inspect_err(|_| {
-                    eprintln!("Native thread creation not confirmed; do not automatically retry.")
-                })?;
+            let worker = NativeCliWorker::capture(state, &a, secret.as_str())?;
+            let adapter = worker.pin.adapter()?;
+            let observation = execute_native_thread_operation(
+                state,
+                store,
+                &worker,
+                |account, secret, cancel| {
+                    adapter.dot_native_thread_start(account, Some(secret), model, cancel)
+                },
+            )
+            .inspect_err(|_| {
+                eprintln!("Native thread creation not confirmed; do not automatically retry.")
+            })?;
             print_json(&observation)?;
         }
         ["dot-native-thread-resume", raw, thread, model] => {
@@ -425,9 +472,16 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
             )?;
             let active = state.active_account_for(&a, RouteUse::Direct)?;
             let secret = credential(&active)?;
-            let observation = state
-                .adapter_for_active(&a, RouteUse::Direct)?
-                .dot_native_thread_resume(&a, Some(secret.as_str()), &target, model, &cancel)?;
+            let worker = NativeCliWorker::capture(state, &a, secret.as_str())?;
+            let adapter = worker.pin.adapter()?;
+            let observation = execute_native_thread_operation(
+                state,
+                store,
+                &worker,
+                |account, secret, cancel| {
+                    adapter.dot_native_thread_resume(account, Some(secret), &target, model, cancel)
+                },
+            )?;
             print_json(&observation)?;
         }
         ["dot-native-turn", raw, thread, mode, model, effort, prompt] => {
