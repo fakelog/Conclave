@@ -855,6 +855,33 @@ mod projection_tests {
     }
 
     #[test]
+    fn candidate_only_counts_matching_ineligible_rows_and_empty_candidates() {
+        let (mut state, id) = fixture(128, 128);
+        let rows = &mut state.conversations.get_mut(&id).unwrap().messages;
+        let valid = rows[0].id;
+        let duplicate = rows[0].remote_id.clone();
+        // All but the first have option metadata but are ineligible:
+        // only the first's keys should be indexed, yet every raw row can
+        // invalidate them. Distinct malformed keys never invalidate it.
+        for (i, row) in rows.iter_mut().enumerate().skip(1) {
+            let metadata = row.dot_observation.as_mut().unwrap();
+            metadata.option_picker_only = true;
+            row.remote_id = Some(format!("invalid/remote-{i}"));
+        }
+        assert_eq!(check(&state, id), BTreeSet::from([valid]));
+        let rows = &mut state.conversations.get_mut(&id).unwrap().messages;
+        rows[127].remote_id = duplicate;
+        assert!(check(&state, id).is_empty());
+        let rows = &mut state.conversations.get_mut(&id).unwrap().messages;
+        rows[127].remote_id = Some("invalid/remote-127".into());
+        rows[127].id = valid;
+        assert!(check(&state, id).is_empty());
+        let rows = &mut state.conversations.get_mut(&id).unwrap().messages;
+        rows[0].dot_observation.as_mut().unwrap().option_picker_only = true;
+        assert!(check(&state, id).is_empty());
+    }
+
+    #[test]
     #[ignore = "paired debug timings on synthetic bounded history; not a release benchmark"]
     fn benchmark_picker_projection() {
         use std::{hint::black_box, time::Instant};
