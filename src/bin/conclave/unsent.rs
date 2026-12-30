@@ -502,6 +502,12 @@ mod tests {
             Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
         a.remote_profile = Some("fixture-profile".into());
         a.remote_room = Some("fixture-room".into());
+        // Even a regression that erroneously entered Adapter::send cannot
+        // connect to a real provider: every request uses this private local
+        // socket as an explicit proxy, with no direct fallback. No requests
+        // are accepted by the fixture listener.
+        let isolated_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        a.proxy = Some(format!("http://{}", isolated_proxy.local_addr().unwrap()));
         let id = a.id;
         let mut data = Snapshot::default();
         data.add_account(a).unwrap();
@@ -637,16 +643,53 @@ mod tests {
             assert_eq!(w.find("unsent-review-next").focused(), Some(true));
             w.press("enter", cx);
             let review = v.read(cx).unsent_ui.review.as_ref().unwrap();
-            assert_eq!(review.item().text(), "third exact queue text");
-            assert!(review.requires_credential_reauthorization());
+            assert_eq!(review.review.item().text(), "third exact queue text");
+            assert!(review.review.requires_credential_reauthorization());
             assert!(w.try_find("unsent-exact-text").is_some());
+            let old = review.action.clone();
+            let before = std::fs::read(&path).unwrap();
+            // Reopen the same head without even changing its approval digest.
+            // The old painted confirm and cancel must not act on the new
+            // user review, even though core would accept that newer review.
+            w.click("unsent-review-next", cx);
+            let current = v.read(cx).unsent_ui.review.as_ref().unwrap().action.clone();
+            assert_eq!(current.approval, old.approval);
+            assert_ne!(current.opening, old.opening);
+            v.update(cx, |v, cx| {
+                assert!(v.unsent_send_action_current(&current, w, cx));
+                v.send_reviewed_unsent(&old, w, cx);
+                v.discard_unsent_review(&old, w, cx);
+                assert!(
+                    v.unsent_ui
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| r.action == current)
+                );
+                assert!(v.busy.is_empty());
+                assert!(v.data.messages(id).is_empty());
+            });
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let cover = w.open_dialog(cx, |d, _, _| d.title("Synthetic cover"));
+            w.render_frame(cx);
+            v.update(cx, |v, cx| {
+                v.send_reviewed_unsent(&current, w, cx);
+                assert!(
+                    v.unsent_ui
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| r.action == current)
+                );
+                assert!(v.busy.is_empty());
+            });
+            w.close_dialog_by_id(cover, cx);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
             v.update(cx, |v, cx| {
                 v.credentials.set(id, "FIXTURE_ROTATED".into()).unwrap();
                 cx.notify();
             });
             w.render_frame(cx);
             assert_eq!(w.find("unsent-confirm-send").disabled(), Some(true));
-            v.update(cx, |v, cx| v.send_reviewed_unsent(id, cx));
+            v.update(cx, |v, cx| v.send_reviewed_unsent(&current, w, cx));
             assert!(v.read(cx).busy.is_empty());
             assert!(v.read(cx).data.messages(id).is_empty());
             assert_eq!(v.read(cx).data.dot_unsent.items().len(), 3);
