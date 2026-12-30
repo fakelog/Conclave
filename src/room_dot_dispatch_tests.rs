@@ -775,3 +775,98 @@ fn actual_marker_cannot_fall_back_to_ordinary_group_completion() {
     assert!(room_at(&state, room).unwrap().active.is_some());
     assert_eq!(std::fs::read(store.path()).unwrap(), raw);
 }
+
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+#[test]
+fn desktop_group_challenge_fixture_requires_exact_designated_claim_and_secret() {
+    for case in 0..9 {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        let mut account = Account::new(
+            "fixture-group-challenge",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account
+            .set_dot_account_id("fixture-group-challenge-workspace")
+            .unwrap();
+        account.remote_profile = Some("fixture-group-challenge-profile".into());
+        account.remote_room = Some("fixture-group-challenge-room".into());
+        let member = account.id;
+        state.add_account(account).unwrap();
+        let r = Room::new("group", vec![member], RoomMode::Autonomous).unwrap();
+        let rid = r.id;
+        state.rooms.push(r);
+        let mut credentials = Credentials::default();
+        credentials
+            .set(member, "synthetic-group-challenge-token".into())
+            .unwrap();
+        let pin =
+            WorkerRoutePin::capture(&state, &credentials, member, RouteUse::Group(rid)).unwrap();
+        let lease = pin.cancellation();
+        let mut dispatch = claim(&store, &mut state, rid, member);
+        let mut secret = "synthetic-group-challenge-token";
+        match case {
+            0 => {}
+            1 => dispatch.account.name.push('!'),
+            2 => dispatch.account.remote_profile = Some("wrong-profile".into()),
+            3 => dispatch.account.remote_room = Some("wrong-room".into()),
+            4 => dispatch.account.dot_account_id = Some("wrong-workspace".into()),
+            5 => dispatch.account.base_url = "https://fixture.invalid".into(),
+            6 => dispatch.account.proxy = Some("http://127.0.0.1:9999".into()),
+            7 => secret = "wrong-synthetic-token",
+            8 => dispatch.turn.prompt.push('!'),
+            _ => unreachable!(),
+        }
+        let raw = std::fs::read(store.path()).unwrap();
+        let result = dispatch.challenge_before_transport_fixture(secret);
+        if case == 0 {
+            let completion = result.unwrap();
+            assert!(completion.is_dot_challenge());
+            assert_eq!(
+                completion.current_dot_challenge_account(
+                    &state,
+                    &credentials,
+                    &pin,
+                    Some(&lease),
+                    Some(&lease)
+                ),
+                Some(member)
+            );
+            assert_eq!(
+                std::fs::read(store.path()).unwrap(),
+                raw,
+                "fixture itself never writes"
+            );
+            assert_eq!(
+                store
+                    .finish_dot_room_challenge(
+                        &mut state,
+                        &credentials,
+                        &pin,
+                        Some(&lease),
+                        Some(&lease),
+                        &completion
+                    )
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                state.messages(member).last().unwrap().delivery,
+                Delivery::Unknown
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Conflict)), "case {case}");
+            assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+            assert_eq!(
+                state.messages(member).last().unwrap().delivery,
+                Delivery::Sending
+            );
+        }
+    }
+}
