@@ -253,13 +253,56 @@ impl View {
             });
             (worker, row, result)
         });
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(w, async move |weak, cx| {
             let (worker, row, result) = job.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.finish_dot_delete_preview(worker, row, opening, result, cx)
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if !this.handle_page_delete_preview_challenge(&worker, &row, &result, w, cx) {
+                    this.finish_dot_delete_preview(worker, row, opening, result, cx);
+                }
             });
         })
         .detach();
+    }
+    /// The Page preview is a read of the current authenticated account's
+    /// Library roster, not a candidate profile's separate runtime. The
+    /// original one-shot worker Arc is its exact pending admission marker.
+    /// No deletion or review can result from a typed challenge here.
+    fn handle_page_delete_preview_challenge(
+        &mut self,
+        worker: &WorkerRoutePin,
+        row: &DeleteRowPin,
+        result: &conclave::Result<DeleteDraft>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Err(error @ Error::DotChallenge) = result else {
+            return false;
+        };
+        if row.row.kind() != DeleteKind::Page {
+            return false;
+        }
+        let id = row.scope.account.id;
+        let lease = self.busy.get(&id).cloned();
+        if !worker.owns_lease(lease.as_ref()) {
+            return true;
+        }
+        if worker.account() == &row.scope.account
+            && self.dot_delete_row_current(row)
+            && self.dot_delete_draft.is_none()
+            && !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+            && self.record_dot_challenge(worker, lease.as_ref(), error)
+        {
+            self.status = if self.dot_challenge_holds.schedule_pause_pending(id) {
+                "Dot challenge reported. Page deletion preview unconfirmed; nothing deleted. Schedule pause not saved. Automatic scheduled work stays blocked this session. Explicitly pause all enabled schedules for this account before closing or restarting Conclave. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            } else {
+                "Dot challenge reported. Page deletion preview unconfirmed; nothing deleted. Automatic observation and schedules paused. Complete verification on the official ChatGPT site if requested. No retry.".into()
+            };
+        }
+        let _ = worker.retire_callback(&self.data, &self.credentials, &mut self.busy);
+        cx.notify();
+        true
     }
     fn finish_dot_delete_preview(
         &mut self,
