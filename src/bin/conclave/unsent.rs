@@ -4,10 +4,26 @@ use super::*;
 use conclave::dot_unsent::{QueueMove, QueueReview};
 use gpui_kit::component::{ActiveTheme, WindowExt as _};
 
+#[derive(Clone, PartialEq, Eq)]
+struct UnsentSendAction {
+    opening: Id,
+    account: Id,
+    navigation: Id,
+    settings: Id,
+    pane: DotPane,
+    page: WorkbenchPage,
+    approval: String,
+}
+
+struct OpenedUnsentReview {
+    action: UnsentSendAction,
+    review: QueueReview,
+}
+
 #[derive(Default)]
 pub(super) struct UnsentUi {
     pub(super) open: bool,
-    review: Option<QueueReview>,
+    review: Option<OpenedUnsentReview>,
     cancel: Option<(Id, Id)>,
 }
 impl UnsentUi {
@@ -166,14 +182,32 @@ impl View {
                         })
                 })
     }
-    fn open_unsent_review(&mut self, id: Id, cx: &mut Context<Self>) {
+    fn open_unsent_review(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.unsent_ui.open
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+        {
+            return;
+        }
         self.unsent_ui.review = None;
         self.unsent_ui.cancel = None;
         if self.unsent_account(id).is_none() || self.vault_busy {
             return;
         }
         match self.data.preview_dot_unsent(id, &self.credentials) {
-            Ok(review) => self.unsent_ui.review = Some(review),
+            Ok(review) => {
+                let action = UnsentSendAction {
+                    opening: Id::new_v4(),
+                    account: id,
+                    navigation: self.profile_switch_route_generation,
+                    settings: self.app_settings_scope_generation,
+                    pane: self.dot_pane,
+                    page: self.workbench_page,
+                    approval: review.approval_sha256().to_owned(),
+                };
+                self.unsent_ui.review = Some(OpenedUnsentReview { action, review });
+            }
             Err(e) => self.status = format!("Queue review blocked: {e}"),
         }
         cx.notify();
@@ -224,8 +258,59 @@ impl View {
         }
         cx.notify();
     }
-    fn send_reviewed_unsent(&mut self, id: Id, cx: &mut Context<Self>) {
-        let Some(review) = self.unsent_ui.review.take() else {
+    fn unsent_send_action_current(
+        &self,
+        action: &UnsentSendAction,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.unsent_ui.open
+            && self.profile_switch_route_generation == action.navigation
+            && self.app_settings_scope_generation == action.settings
+            && self.dot_pane == action.pane
+            && self.workbench_page == action.page
+            && self.unsent_account(action.account).is_some()
+            && !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+            && self.unsent_ui.review.as_ref().is_some_and(|opened| {
+                opened.action == *action && opened.review.approval_sha256() == action.approval
+            })
+    }
+
+    fn discard_unsent_review(
+        &mut self,
+        action: &UnsentSendAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .unsent_ui
+            .review
+            .as_ref()
+            .is_some_and(|opened| opened.action == *action)
+            && !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+        {
+            self.unsent_ui.review = None;
+            cx.notify();
+        }
+    }
+
+    fn send_reviewed_unsent(
+        &mut self,
+        action: &UnsentSendAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A deferred click belongs only to the exact review that was painted,
+        // even if another review has identical text and approval digest.
+        if !self.unsent_send_action_current(action, w, cx) {
+            return;
+        }
+        let id = action.account;
+        let Some(OpenedUnsentReview { review, .. }) = self.unsent_ui.review.take() else {
             return;
         };
         let Some(target) = self.unsent_account(id).cloned() else {
@@ -340,7 +425,7 @@ impl View {
         let preview = self.data.preview_dot_unsent(id, &self.credentials);
         let can_review = preview.is_ok() && !self.vault_busy;
         panel=panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Local text only. Nothing is sent until you review and confirm the next item."))
-            .child(Button::new("unsent-review-next").small().label("Review Send next").disabled(!can_review).tooltip(if can_review {"Review exact text and target"} else {"Set the credential or remove the invalidated first item"}).on_click(cx.listener(move|this,_,_,cx|this.open_unsent_review(id,cx))))
+            .child(Button::new("unsent-review-next").small().label("Review Send next").disabled(!can_review).tooltip(if can_review {"Review exact text and target"} else {"Set the credential or remove the invalidated first item"}).on_click(cx.listener(move|this,_,w,cx|this.open_unsent_review(id,w,cx))))
             .child(div().id("unsent-records").max_h(rems(10.)).overflow_y_scroll().child(v_flex().gap_1().children(items.iter().enumerate().map(|(ix,item)|{
                 let key=item.id();
                 let invalid=item.route_invalidated();
@@ -356,17 +441,24 @@ impl View {
                         .when(cancel,|p|p.child(Button::new(SharedString::from(format!("unsent-keep-{key}"))).small().ghost().label("Keep").on_click(cx.listener(|this,_,_,cx|{this.unsent_ui.cancel=None;cx.notify();})))))
                     .test_support()
             }))).test_support());
-        if let Some(review) = self
+        if let Some(opened) = self
             .unsent_ui
             .review
             .as_ref()
-            .filter(|r| r.item().target().id == id)
+            .filter(|r| r.review.item().target().id == id)
         {
+            let review = &opened.review;
+            let send_action = opened.action.clone();
+            let cancel_action = opened.action.clone();
             let a = review.item().target();
-            let stale = preview
-                .as_ref()
-                .ok()
-                .is_none_or(|v| v.approval_sha256() != review.approval_sha256());
+            let stale = send_action.navigation != self.profile_switch_route_generation
+                || send_action.settings != self.app_settings_scope_generation
+                || send_action.pane != self.dot_pane
+                || send_action.page != self.workbench_page
+                || preview
+                    .as_ref()
+                    .ok()
+                    .is_none_or(|v| v.approval_sha256() != review.approval_sha256());
             panel=panel.child(v_flex().id("unsent-review").gap_1().border_1().border_color(cx.theme().border).rounded_md().p_2()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Send next to {}",a.name)))
                 .child(div().text_xs().child(format!("Profile: {} • Room: {}",a.remote_profile.as_deref().unwrap_or(""),a.remote_room.as_deref().unwrap_or(""))))
@@ -376,8 +468,8 @@ impl View {
                 .when(stale,|p|p.child(div().text_xs().child("Review expired. Review the current head again.")))
                 .child(div().id("unsent-exact-text").max_h(rems(7.)).overflow_y_scroll().child(div().text_sm().child(review.item().text().to_string()).test_text(review.item().text().to_string())).test_support())
                 .child(h_flex().gap_1()
-                    .child(Button::new("unsent-confirm-send").primary().small().label("Send reviewed text once").disabled(stale||self.unsent_busy(a)||self.native.has_draft(cx)||self.dot_image.is_some()||self.generic_files_pending(cx)||self.prompt_fill.is_some()).on_click(cx.listener(move|this,_,_,cx|this.send_reviewed_unsent(id,cx))))
-                    .child(Button::new("unsent-discard-review").small().ghost().label("Cancel review").on_click(cx.listener(|this,_,_,cx|{this.unsent_ui.review=None;cx.notify();}))))
+                    .child(Button::new("unsent-confirm-send").primary().small().label("Send reviewed text once").disabled(stale||self.unsent_busy(a)||self.native.has_draft(cx)||self.dot_image.is_some()||self.generic_files_pending(cx)||self.prompt_fill.is_some()).on_click(cx.listener(move|this,_,w,cx|this.send_reviewed_unsent(&send_action,w,cx))))
+                    .child(Button::new("unsent-discard-review").small().ghost().label("Cancel review").on_click(cx.listener(move|this,_,w,cx|this.discard_unsent_review(&cancel_action,w,cx)))))
                 .test_support());
         }
         panel
