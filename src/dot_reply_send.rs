@@ -360,6 +360,29 @@ impl ReplyClaim {
             result,
         }
     }
+    /// Deterministic desktop fixture only. Consume an actual durable
+    /// synthetic claim without constructing any provider transport.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn challenge_before_transport_fixture(self) -> Result<ReplyCompletion> {
+        let account = self.account();
+        if account.provider != Provider::Dot
+            || account.name != "fixture-reply-challenge"
+            || account.base_url != Provider::Dot.default_url()
+            || account.remote_profile.as_deref() != Some("fixture-reply-challenge-profile")
+            || account.remote_room.as_deref() != Some("fixture-reply-challenge-room")
+            || account.dot_account_id.as_deref() != Some("fixture-reply-challenge-workspace")
+            || account.proxy.is_some()
+            || self.secret() != "synthetic-reply-challenge-token"
+            || !self.exact(account, self.secret())
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(ReplyCompletion {
+            claim: self,
+            result: Err(Error::DotChallenge),
+        })
+    }
     #[cfg(test)]
     pub(crate) fn complete_fixture(self, result: Result<SendOutcome>) -> ReplyCompletion {
         ReplyCompletion {
