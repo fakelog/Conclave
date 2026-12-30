@@ -48,6 +48,12 @@ pub(super) struct GoalReviewUiPin {
     desired: Option<String>,
 }
 
+struct GoalReadWorker {
+    scope: GoalScope,
+    operation: Id,
+    view: dot_challenge_hold::ManagementReadViewPin,
+}
+
 struct GoalOperation {
     scope: GoalScope,
     id: Id,
@@ -302,6 +308,11 @@ impl View {
             return;
         };
         let operation = self.begin_goal_operation(scope.clone(), &pin);
+        let worker = GoalReadWorker {
+            scope,
+            operation,
+            view: dot_challenge_hold::ManagementReadViewPin::capture(self),
+        };
         self.status = "Reading goal of freshly verified root thread…".into();
         cx.notify();
         let cancel = pin.cancellation();
@@ -326,18 +337,58 @@ impl View {
         cx.spawn_in(w, async move |weak, cx| {
             let (pin, result) = task.await;
             let _ = weak.update_in(cx, |this, w, cx| {
-                if !this.retire_goal_operation(&pin, &scope, operation, w, cx) {
-                    return;
-                }
-                this.status =
-                    match result.and_then(|prior| this.goal_install_observation(scope, prior)) {
-                        Ok(()) => "Goal read from exact root thread".into(),
-                        Err(e) => format!("Goal not observed: {e}. Read again before changing."),
-                    };
-                cx.notify();
+                this.finish_goal_read(&pin, worker, result, w, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_goal_read(
+        &mut self,
+        pin: &WorkerRoutePin,
+        worker: GoalReadWorker,
+        result: conclave::Result<GoalObservation>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(&result, Err(Error::DotChallenge)) {
+            let id = worker.scope.account.id;
+            if !pin.owns_lease(self.busy.get(&id)) {
+                return;
+            }
+            let same_operation = self.goal_editor.pending.as_ref().is_some_and(|pending| {
+                pending.id == worker.operation
+                    && pending.scope == worker.scope
+                    && pin.owns_lease(Some(&pending.cancel))
+            });
+            let current = same_operation
+                && self.goal_editor.operation == worker.operation
+                && self.goal_scope(id).as_ref() == Some(&worker.scope)
+                && !w.has_active_dialog(cx)
+                && !w.has_active_sheet(cx)
+                && !w.has_active_prompt();
+            if current {
+                self.handle_management_read_challenge(pin, &worker.view, &result, cx);
+            } else {
+                // Covered or stale read evidence cannot mint a hold or
+                // replace another scope's status. Retire only our old worker.
+                let _ = pin.retire_callback(&self.data, &self.credentials, &mut self.busy);
+            }
+            if same_operation {
+                self.goal_editor.pending = None;
+            }
+            cx.notify();
+            return;
+        }
+        if !self.retire_goal_operation(pin, &worker.scope, worker.operation, w, cx) {
+            return;
+        }
+        self.status =
+            match result.and_then(|prior| self.goal_install_observation(worker.scope, prior)) {
+                Ok(()) => "Goal read from exact root thread".into(),
+                Err(e) => format!("Goal not observed: {e}. Read again before changing."),
+            };
+        cx.notify();
     }
 
     pub(super) fn goal_preview_pin(&self, id: Id, clear: bool, cx: &App) -> Option<GoalPreviewPin> {
