@@ -1682,20 +1682,7 @@ impl crate::Store {
         if account.provider != Provider::Dot
             || account.remote_profile.is_none()
             || account.remote_room.is_none()
-            || message.id.is_nil()
-            || message.role != Role::User
-            || message.delivery != Delivery::Sending
-            || message.member.is_some()
-            || message.remote_id.is_some()
-            || message.image.is_some()
-            || message.dot_image_approval.is_some()
-            || message.dot_file_upload.is_some()
-            || message.dot_reply_send.is_some()
-            || message.dot_observation.is_some()
-            || message.outbox_reviewed_at_ms.is_some()
-            || message.final_deliverable
-            || !message.dot_attachments.is_empty()
-            || message.text.trim().is_empty()
+            || !crate::dot_text_completion::plain_text_sending(&message)
         {
             return Err(Error::Conflict);
         }

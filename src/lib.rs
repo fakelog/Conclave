@@ -50,6 +50,7 @@ pub mod dot_profile_switch;
 pub mod dot_reply;
 pub mod dot_reply_send;
 pub mod dot_room_proof;
+pub mod dot_text_completion;
 pub mod dot_tombstone;
 pub mod dot_unsent;
 pub mod dot_upload;

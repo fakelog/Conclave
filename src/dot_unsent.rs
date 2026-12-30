@@ -246,6 +246,10 @@ impl QueueClaim {
     pub fn message_id(&self) -> Id {
         self.message.id
     }
+    /// Exact immutable claimed row for the shared Direct text completion.
+    pub fn message(&self) -> &Message {
+        &self.message
+    }
     pub fn matches_credential(&self, credentials: &Credentials) -> bool {
         credentials.generation(self.target.id) == Some(self.generation)
     }

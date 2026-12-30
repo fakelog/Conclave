@@ -699,6 +699,16 @@ impl Store {
         )
     }
 
+    /// Ordinary Direct Dot completion against the exact durable claim's
+    /// current Snapshot, retaining all existing metadata successor guards.
+    pub(crate) fn save_dot_text_completion_exact(
+        &self,
+        prior: &Snapshot,
+        s: &Snapshot,
+    ) -> Result<()> {
+        self.save_metadata(s, Some(ExactPrior::plain(prior)))
+    }
+
     /// Challenge completion pauses future schedules only against the exact
     /// persisted claim and current workspace. All ordinary queue, avatar
     /// and option reservation guards remain in force.

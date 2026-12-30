@@ -2035,7 +2035,7 @@ impl Snapshot {
     // Call only after the exact local Dot account and current challenge
     // evidence are established. Pause future slots, never in-flight claims,
     // and do not extend a challenge to another local UUID or provider.
-    fn pause_enabled_dot_schedules(&mut self, account: &Account) -> usize {
+    pub(crate) fn pause_enabled_dot_schedules(&mut self, account: &Account) -> usize {
         debug_assert_eq!(account.provider, Provider::Dot);
         let mut paused = 0;
         for job in &mut self.schedules {
