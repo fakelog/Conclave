@@ -5,6 +5,7 @@ use super::*;
 use conclave::{
     direct_chronology::{self, RowChronology},
     dot_option_picker::{ObservedSelection, PassiveOptionPicker},
+    schedule::DirectRunProvenance,
 };
 use gpui_kit::{
     base::ColorTokens,
@@ -191,6 +192,7 @@ pub(super) struct DirectTimeline {
     authors: Arc<BTreeMap<Id, String>>,
     replies: Arc<BTreeMap<Id, conclave::dot_reply::ReplyDisplay>>,
     option_picker_ids: Arc<BTreeSet<Id>>,
+    schedule_provenance: Arc<BTreeMap<Id, DirectRunProvenance>>,
     filter: bool,
     query: String,
     hits: Vec<Id>,
@@ -278,6 +280,9 @@ impl DirectTimeline {
         let option_picker_ids = Arc::new(conclave::dot_option_picker::current_direct_picker_ids(
             snapshot, account.id,
         ));
+        let schedule_provenance = Arc::new(conclave::schedule::direct_run_provenance(
+            snapshot, account.id,
+        ));
         let result = Self {
             account,
             state,
@@ -293,6 +298,7 @@ impl DirectTimeline {
             ),
             replies,
             option_picker_ids,
+            schedule_provenance,
             filter,
             query: query.to_owned(),
             hits,
@@ -384,8 +390,14 @@ impl DirectTimeline {
         let next_picker_ids =
             conclave::dot_option_picker::current_direct_picker_ids(snapshot, self.account.id);
         let picker_ids_changed = self.option_picker_ids.as_ref() != &next_picker_ids;
+        // The retained ledger changes independently from the message bytes.
+        let next_schedule_provenance =
+            conclave::schedule::direct_run_provenance(snapshot, self.account.id);
+        let schedule_provenance_changed =
+            self.schedule_provenance.as_ref() != &next_schedule_provenance;
         if !source_changed
             && !picker_ids_changed
+            && !schedule_provenance_changed
             && !filter_changed
             && !authors_changed
             && !reply_buttons_changed
@@ -447,6 +459,7 @@ impl DirectTimeline {
                 // is updated/deleted. Remeasure/paint that dependent row.
                 && self.replies.get(&self.messages[old].id)==next_replies.get(&next_messages[new].id)
                 && self.option_picker_ids.contains(&self.messages[old].id) == next_picker_ids.contains(&next_messages[new].id)
+                && self.schedule_provenance.get(&self.messages[old].id) == next_schedule_provenance.get(&next_messages[new].id)
                 // A new visible predecessor can change the date divider or
                 // sender run without changing this message's own content.
                 && self.chronology[old_ix] == next_chronology[new_ix]
@@ -470,6 +483,9 @@ impl DirectTimeline {
         self.replies = next_replies;
         if picker_ids_changed {
             self.option_picker_ids = Arc::new(next_picker_ids);
+        }
+        if schedule_provenance_changed {
+            self.schedule_provenance = Arc::new(next_schedule_provenance);
         }
         self.indices = next_indices;
         self.chronology = next_chronology;
@@ -571,6 +587,7 @@ impl DirectTimeline {
         let authors = self.authors.clone();
         let replies = self.replies.clone();
         let picker_ids = self.option_picker_ids.clone();
+        let schedule_provenance = self.schedule_provenance.clone();
         let fallback = self.account.name.clone();
         let current = self.current;
         let rich_start = self.rich_start;
@@ -611,6 +628,7 @@ impl DirectTimeline {
                                 cx.theme().color_tokens(),
                                 replies.get(&message.id),
                                 current_picker_for_row(message, &picker_ids),
+                                schedule_provenance.get(&message.id).copied(),
                                 reply_action.as_ref(),
                                 copy_action.as_ref(),
                                 article_allowed,
@@ -803,6 +821,7 @@ pub(super) fn render_row(
     colors: ColorTokens,
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
     option_picker: Option<&PassiveOptionPicker>,
+    schedule_provenance: Option<DirectRunProvenance>,
     reply_action: Option<&super::reply_send::ReplyRowAction>,
     copy_action: Option<&super::direct_copy::CopyRowAction>,
     article_allowed: bool,
@@ -1048,13 +1067,19 @@ pub(super) fn render_row(
                 .child(
                     h_flex()
                         .gap_1()
-                        .when(quote.is_some(), |footer| footer.flex_wrap())
+                        .when(quote.is_some() || schedule_provenance.is_some(), |footer| footer.flex_wrap())
                         .px(px(6.))
                         .mt_1()
                         .min_h(px(20.))
                         .text_size(px(11.))
                         .line_height(px(16.))
                         .text_color(colors.muted_foreground)
+                        .when_some(schedule_provenance, |footer, provenance| {
+                            footer.child(div().id(SharedString::from(format!("direct-schedule-provenance-{}",m.id)))
+                                .child(gpui_kit::component::tag::Tag::secondary().small()
+                                    .child(provenance.label().test_text(provenance.label())))
+                                .test_support())
+                        })
                         .child(div().child(format!("{:?}", m.delivery)))
                         .when_some(
                             actions.as_ref().map(|(action, pin)| action.buttons(pin)),

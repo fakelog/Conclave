@@ -23,6 +23,206 @@ const WEEK: u64 = 7 * DAY;
 const MAX_MINUTES: u32 = 525_600;
 const GRACE: u64 = MINUTE;
 
+/// Read-only source attribution of the exact retained local scheduled claim,
+/// not evidence of remote acceptance, reply, or a future enabled schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectRunProvenance {
+    Scheduled,
+    Manual,
+}
+impl DirectRunProvenance {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scheduled => "Scheduled",
+            Self::Manual => "Manual schedule run",
+        }
+    }
+}
+
+/// Cheap historical ledger shape: no recurrence solving, TZif/cron resolution,
+/// clock, current prompt comparison, file, or transport. The Store already
+/// validates the schedule's full recurrence on load and mutation. Recheck
+/// the relevant bounded historical record shape for passive UI projection.
+fn provenance_history_valid(schedule: &Schedule) -> bool {
+    let mut ids = BTreeSet::new();
+    let mut previous = None;
+    let mut pending = 0usize;
+    let mut active_history = false;
+    for run in &schedule.history {
+        if run.id.is_nil()
+            || !ids.insert(run.id)
+            || previous.is_some_and(|slot| slot >= run.slot_ms)
+            || (run.outcome == Outcome::Claimed) != run.finished_ms.is_none()
+            || run
+                .finished_ms
+                .is_some_and(|finished| finished < run.slot_ms)
+            || run.decision_at_ms.is_some_and(|decision| {
+                decision < run.slot_ms
+                    || (run.manual && decision != run.slot_ms)
+                    || (matches!(
+                        run.outcome,
+                        Outcome::Missed
+                            | Outcome::Busy
+                            | Outcome::MissingCredential
+                            | Outcome::TargetChanged
+                    ) && run.finished_ms != Some(decision))
+            })
+            || (run.archived_rule.is_some()
+                && (active_history || !schedule.is_recurring() || run.outcome == Outcome::Claimed))
+            || (schedule.absolute_once.is_some() && run.manual)
+        {
+            return false;
+        }
+        if run.archived_rule.is_none() {
+            active_history = true;
+        }
+        previous = Some(run.slot_ms);
+        pending += usize::from(run.outcome == Outcome::Claimed);
+    }
+    pending <= 1
+        && !schedule
+            .next_at_ms
+            .is_some_and(|next| previous.is_some_and(|slot| next <= slot))
+}
+
+fn claim_provenance(run: &Run, row: &Message) -> Option<DirectRunProvenance> {
+    // Every actual timed/manual local claim uses the same UUID for Run and
+    // Message, and records decision_at_ms. Legacy missing decision evidence
+    // does not earn a newly invented trigger classification.
+    run.decision_at_ms?;
+    let expected = match run.outcome {
+        Outcome::Claimed => Delivery::Sending,
+        Outcome::Accepted => Delivery::Accepted,
+        Outcome::Failed => Delivery::Failed,
+        Outcome::Unknown => Delivery::Unknown,
+        Outcome::Missed | Outcome::Busy | Outcome::MissingCredential | Outcome::TargetChanged => {
+            return None;
+        }
+    };
+    if row.id != run.id
+        || row.role != Role::User
+        || row.member.is_some()
+        || row.delivery != expected
+        || row.text.trim().is_empty()
+        || row.text == crate::export::REMOTE_DELETED_NOTICE
+        || row.final_deliverable
+        || row.image.is_some()
+        || row.dot_image_approval.is_some()
+        || row.dot_file_upload.is_some()
+        || row.dot_reply_send.is_some()
+        || !row.dot_attachments.is_empty()
+        || (row.delivery != Delivery::Accepted && row.remote_id.is_some())
+        || row
+            .remote_id
+            .as_deref()
+            .is_some_and(|id| !crate::dot::valid_id(id))
+    {
+        return None;
+    }
+    Some(if run.manual {
+        DirectRunProvenance::Manual
+    } else {
+        DirectRunProvenance::Scheduled
+    })
+}
+
+/// Exact current Direct Dot row attribution. Bounded global run identity
+/// counts include unrelated schedules and non-message runs. Row IDs are
+/// unique within this exact current Direct conversation. No guessed
+/// associations by caption, adjacency, date, prompt, or current recurrence.
+/// Labels disappear if the supporting ledger was deleted or trimmed.
+pub fn direct_run_provenance(state: &Snapshot, id: Id) -> BTreeMap<Id, DirectRunProvenance> {
+    let Ok(active) = state.active_account(id, RouteUse::Direct) else {
+        return BTreeMap::new();
+    };
+    let account = active.account();
+    if account.provider != Provider::Dot
+        || account
+            .remote_profile
+            .as_deref()
+            .is_none_or(|p| !crate::dot::valid_id(p))
+        || account
+            .remote_room
+            .as_deref()
+            .is_none_or(|r| !crate::dot::valid_id(r))
+        || state
+            .accounts
+            .iter()
+            .any(|other| crate::room_dispatch_fence::dot_alias(account, other))
+        || state.schedules.len() > MAX_SCHEDULES
+        || !state
+            .schedules
+            .iter()
+            .any(|job| job.target == *account && !job.history.is_empty())
+        || state
+            .schedules
+            .iter()
+            .any(|job| job.history.len() > HISTORY_LIMIT)
+    {
+        return BTreeMap::new();
+    }
+    let Some(conversation) = state.conversations.get(&id) else {
+        return BTreeMap::new();
+    };
+    if conversation.account != id || conversation.messages.len() > 10_000 {
+        return BTreeMap::new();
+    }
+
+    let mut schedule_counts = BTreeMap::new();
+    let mut run_counts = BTreeMap::new();
+    for job in &state.schedules {
+        let count = schedule_counts.entry(job.id).or_insert(0u8);
+        *count = (*count + 1).min(2);
+        for run in &job.history {
+            let count = run_counts.entry(run.id).or_insert(0u8);
+            *count = (*count + 1).min(2);
+        }
+    }
+    let runs: BTreeMap<_, _> = state
+        .schedules
+        .iter()
+        .filter(|job| {
+            job.target == *account
+                && !job.id.is_nil()
+                && schedule_counts.get(&job.id) == Some(&1)
+                && provenance_history_valid(job)
+        })
+        .flat_map(|job| {
+            job.history
+                .iter()
+                .filter(|run| run_counts.get(&run.id) == Some(&1))
+        })
+        .map(|run| (run.id, run))
+        .collect();
+    if runs.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let deleted = state.dot_direct_deletion_index(id);
+    let mut seen = BTreeSet::new();
+    let mut labels = BTreeMap::new();
+    for row in &conversation.messages {
+        let Some(run) = runs.get(&row.id) else {
+            continue;
+        };
+        if !seen.insert(row.id) {
+            labels.remove(&row.id);
+            continue;
+        }
+        if row
+            .remote_id
+            .as_deref()
+            .is_some_and(|remote| deleted.contains(remote))
+        {
+            continue;
+        }
+        if let Some(label) = claim_provenance(run, row) {
+            labels.insert(row.id, label);
+        }
+    }
+    labels
+}
+
 /// Explicit authoring units for the existing relative repeat-minute field.
 /// This converts a period only; it does not pick a first slot or epoch phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

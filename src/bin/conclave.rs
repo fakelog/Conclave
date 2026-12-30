@@ -13910,6 +13910,11 @@ impl View {
         } else {
             BTreeSet::new()
         };
+        let direct_schedule_provenance = if !room && is_dot && virtual_timeline.is_none() {
+            conclave::schedule::direct_run_provenance(&self.data, id)
+        } else {
+            BTreeMap::new()
+        };
         let hits = virtual_timeline
             .and_then(|timeline| timeline.search_hits(&query))
             .map_or_else(
@@ -14091,7 +14096,7 @@ impl View {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let chronology=conclave::direct_chronology::row(previous_direct,m);
                                 previous_direct=Some(m);
-                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),virtual_direct::current_picker_for_row(m,&direct_picker_ids),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
+                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),virtual_direct::current_picker_for_row(m,&direct_picker_ids),direct_schedule_provenance.get(&m.id).copied(),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
                             }
                             self.render_group_public_row(index,m,messages.get(index.saturating_sub(1)),&group_public_paint,&group_row_actions,cx)
                         },
