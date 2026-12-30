@@ -2,7 +2,7 @@
 use crate::{
     Credentials, Delivery, Error, Message, Provider, Result, Role, SendOutcome, Snapshot, Store,
     active_route::{RouteUse, WorkerRoutePin},
-    dot_upload::{FileSendDiagnostic, FileSendReport},
+    dot_upload::{FileSendDiagnostic, FileSendReport, ReplyFileCompletion, SignedFileCompletion},
 };
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -61,6 +61,77 @@ impl Store {
             return Err(Error::Conflict);
         }
         let diagnostic = report.diagnostic().copied().ok_or(Error::Conflict)?;
+        self.finish_dot_attachment_challenge(
+            state,
+            credentials,
+            pin,
+            lease,
+            expected,
+            Some(diagnostic),
+        )
+    }
+
+    /// Exact admitted signed-file completion, never reinterpreted as an
+    /// ordinary multipart attempt. The typed completion retains the
+    /// original approved claim and actual first-party challenge.
+    pub fn finish_dot_signed_file_challenge(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        completion: &SignedFileCompletion,
+    ) -> Result<usize> {
+        let expected = completion.message();
+        if completion.current_dot_challenge_account(state, credentials) != Some(pin.account().id)
+            || expected.image.is_some()
+            || expected.dot_image_approval.is_some()
+            || expected.dot_file_upload.as_ref().is_none_or(|journal| {
+                journal.botark_signed_request != Some(expected.id)
+                    || journal.reply_intent.is_some()
+                    || !journal
+                        .matches_outbound(pin.account(), expected)
+                        .unwrap_or(false)
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        let diagnostic = completion.diagnostic().copied().ok_or(Error::Conflict)?;
+        self.finish_dot_attachment_challenge(
+            state,
+            credentials,
+            pin,
+            lease,
+            expected,
+            Some(diagnostic),
+        )
+    }
+
+    /// Exact admitted reply-file completion, including its immutable reply
+    /// target and actual current claim. No ordinary multipart fallback.
+    pub fn finish_dot_reply_file_challenge(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        pin: &WorkerRoutePin,
+        lease: Option<&Arc<AtomicBool>>,
+        completion: &ReplyFileCompletion,
+    ) -> Result<usize> {
+        let expected = completion.message();
+        if completion.current_dot_challenge_account(state, credentials) != Some(pin.account().id)
+            || expected.image.is_some()
+            || expected.dot_image_approval.is_some()
+            || expected.dot_file_upload.as_ref().is_none_or(|journal| {
+                journal.reply_intent.is_none()
+                    || journal.botark_signed_request.is_some()
+                    || !journal
+                        .matches_outbound(pin.account(), expected)
+                        .unwrap_or(false)
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        let diagnostic = completion.diagnostic().copied().ok_or(Error::Conflict)?;
         self.finish_dot_attachment_challenge(
             state,
             credentials,
