@@ -1115,6 +1115,13 @@ impl View {
             return;
         }
         let aid = d.scope.account.id;
+        if d.scope
+            .group()
+            .is_some_and(|group| group.pin.group() == aid)
+        {
+            // Group and member must have independent registered lease keys.
+            return;
+        }
         let purpose = d
             .scope
             .group()
@@ -1212,6 +1219,23 @@ impl View {
             .is_ok()
             && self.history_part_scope_current(&transfer.scope, cx)
             && transfer.plan.current(&self.data, &self.credentials);
+        if let Err(HistoryPartDownloadError::Other(error @ Error::DotChallenge)) = &result {
+            // Only first-party typed errors from this exact fresh-history
+            // plan count. Signed storage HTTP failures remain ordinary.
+            if current
+                && group.is_none_or(|gid| gid != aid)
+                && let Some(status) = self.file_read_challenge_status(&pin, error)
+            {
+                self.status = status;
+            }
+            self.busy.remove(&aid);
+            if let Some(group) = group {
+                self.busy.remove(&group);
+            }
+            self.history_part_worker = None;
+            cx.notify();
+            return;
+        }
         self.status = if current {
             match result{
             Ok(download)=>match download.save_pinned(&transfer.plan,&self.data,&self.credentials,&transfer.destination){

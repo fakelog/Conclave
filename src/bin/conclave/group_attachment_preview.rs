@@ -562,6 +562,9 @@ impl View {
         let scope = d.scope.clone();
         let gid = scope.group().map(|g| g.pin.group());
         let aid = scope.account.id;
+        if gid == Some(aid) {
+            return;
+        }
         let Ok(worker) = WorkerRoutePin::capture(
             &self.data,
             &self.credentials,
@@ -657,6 +660,20 @@ impl View {
                     && self.group_preview_current(d, cx)
             })
             && plan.preview_current(&scope, &self.data, &self.credentials);
+        let challenge = if current && gid.is_none_or(|gid| gid != aid) {
+            if let Err(HistoryPartDownloadError::Other(error @ Error::DotChallenge)) = &result {
+                // The exact loading modal is the current output context.
+                // Do not overwrite the unrelated underlying screen status.
+                let prior_status = self.status.clone();
+                let status = self.file_read_challenge_status(&worker, error);
+                self.status = prior_status;
+                status
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if owns {
             self.busy.remove(&aid);
         }
@@ -665,6 +682,11 @@ impl View {
         }
         if same {
             self.history_part_worker = None;
+        }
+        if let Some(detail) = challenge {
+            self.group_preview_dialog.as_mut().unwrap().phase = Phase::Unavailable { plan, detail };
+            cx.notify();
+            return;
         }
         if !current {
             // Leave an exact cancelled modal empty; never alter a newer one.
