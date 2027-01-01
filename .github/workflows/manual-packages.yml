@@ -1,0 +1,826 @@
+name: Manual Linux packages (shared build)
+on:
+  workflow_call:
+    inputs:
+      expected_sha:
+        required: true
+        type: string
+      format:
+        required: true
+        type: string
+      publish_appimage:
+        required: true
+        type: boolean
+      prerelease:
+        required: true
+        type: boolean
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version_bundle: ${{ steps.version_bundle.outputs.artifact-id }}
+      source_sha: ${{ steps.source.outputs.sha }}
+      release_tag: ${{ steps.source.outputs.release_tag }}
+      image_id: ${{ steps.image.outputs.artifact-id }}
+      checksum_id: ${{ steps.checksum.outputs.artifact-id }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+      glibc: ${{ steps.package.outputs.glibc }}
+      optional_audio: ${{ steps.source.outputs.optional_audio }}
+    steps:
+      - name: Require the exact reviewed main commit
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Run this workflow manually on the main branch."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Enter the full 40-character lowercase SHA of the reviewed commit."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the immutable reviewed main ancestor and verify version
+        id: base
+        shell: bash
+        env:
+          PRERELEASE: ${{ inputs.prerelease }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git cat-file -t "$EXPECTED_SHA")" = commit
+          test "$EXPECTED_SHA" = "$GITHUB_SHA" # Never bump a queued or historical ancestor.
+          if ! git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"; then
+            echo "::error::The selected commit is not an ancestor of the dispatched main commit."
+            exit 1
+          fi
+          git checkout --detach "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, tomllib
+          package = tomllib.load(open("Cargo.toml", "rb"))["package"]
+          version = package["version"]
+          tag = "v" + version
+          # Strict SemVer core and prerelease identifiers; exclude build metadata.
+          num = r"(?:0|[1-9][0-9]*)"
+          ident = rf"(?:{num}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          pattern = rf"v{num}\.{num}\.{num}(?:-{ident}(?:\.{ident})*)?"
+          if len(tag) > 80 or not re.fullmatch(pattern, tag):
+              raise SystemExit("Invalid release tag; use vMAJOR.MINOR.PATCH[-prerelease]")
+          if "-" in tag and os.environ["PRERELEASE"] != "true":
+              raise SystemExit("A prerelease version must be marked as prerelease")
+          # Only the final reviewed GUI integration may declare this marker.
+          # Selecting an older ancestor never enables its incomplete helper.
+          release = package.get("metadata", {}).get("conclave", {}).get("release", {})
+          marker = release.get("optional-audio", None)
+          if "optional-audio" not in release:
+              enabled = False
+          elif type(marker) is str and marker == "pipewire-helper-v1":
+              enabled = True
+              witnesses = (
+                  "crates/audio-helper/Cargo.toml",
+                  "crates/audio-helper/Cargo.lock",
+                  "crates/audio-helper/assets/conclave-audio.conf",
+                  "crates/audio-helper/DEPENDENCY-LICENSES.txt",
+                  "src/audio_supervisor.rs",
+                  "src/bin/conclave/saved_audio.rs",
+                  "src/gui_tests/conclave_saved_audio_smoke.rs",
+                  "packaging/linux/build_appimage.py",
+              )
+              for name in witnesses:
+                  path = pathlib.Path(name)
+                  if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                      raise SystemExit("Incomplete reviewed audio release source")
+                  subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                                 check=True, stdout=subprocess.DEVNULL)
+          else:
+              raise SystemExit("Unknown optional audio release protocol")
+          # Build identity is an opt-in witness of this exact selected source.
+          # Older authorized ancestors have no marker; their packaging path
+          # and version smoke remain unchanged.
+          if "build-source" not in release:
+              build_identity = False
+          elif release["build-source"] == "recorded-sha-v1":
+              build_identity = True
+              for name in ("build.rs", "src/build_identity.rs", "tests/build_identity_cli.rs",
+                           "packaging/linux/verify_build_identity.py", "packaging/linux/test_verify_build_identity.py"):
+                  path = pathlib.Path(name)
+                  if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                      raise SystemExit("Incomplete reviewed build identity source")
+                  subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                                 check=True, stdout=subprocess.DEVNULL)
+          else:
+              raise SystemExit("Unknown build identity protocol")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("optional_audio=" + str(enabled).lower(), file=out)
+              print("build_identity=" + str(build_identity).lower(), file=out)
+              print("release_tag=" + tag, file=out)
+          PY
+          echo "sha=$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
+      - name: Require successful exact CI for the reviewed base
+        id: ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.base.outputs.sha }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          OPTIONAL_AUDIO: ${{ steps.base.outputs.optional_audio }}
+        run: |
+          test "$SOURCE_SHA" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          sha = os.environ["SOURCE_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("Invalid selected source SHA")
+          def get_complete(path, field, *params):
+              # Exact SHA normally returns one CI run. Never treat an
+              # incomplete response or API error as sufficient evidence.
+              command = ["gh", "api", "--method", "GET", path, "-F", "per_page=100"]
+              for parameter in params:
+                  command.extend(["-f", parameter])
+              result = subprocess.run(command, check=True, capture_output=True, timeout=60)
+              data = json.loads(result.stdout)
+              rows = data[field]
+              if not isinstance(rows, list) or type(data["total_count"]) is not int or data["total_count"] != len(rows):
+                  raise SystemExit("Incomplete CI evidence")
+              return rows
+          runs = [run for event in ("push", "workflow_dispatch") for run in get_complete(
+              f"repos/{repo}/actions/workflows/ci.yml/runs", "workflow_runs",
+              f"head_sha={sha}", "branch=main", f"event={event}", "status=success",
+          )]
+          if not runs:
+              raise SystemExit("No successful CI for this exact commit")
+          for run in runs:
+              if not (
+                  run["head_sha"] == sha
+                  and run["head_branch"] == "main"
+                  and run["event"] in ("push", "workflow_dispatch")
+                  and run["path"] == ".github/workflows/ci.yml"
+                  and run["status"] == "completed"
+                  and run["conclusion"] == "success"
+                  and run["repository"]["full_name"].lower() == repo.lower()
+                  and run["head_repository"]["full_name"].lower() == repo.lower()
+                  and type(run["id"]) is int and run["id"] > 0
+                  and type(run["run_attempt"]) is int and run["run_attempt"] > 0
+              ):
+                  raise SystemExit("CI run evidence does not match the exact requested source")
+          run = max(runs, key=lambda row: row["id"])
+          run_id, attempt = run["id"], run["run_attempt"]
+          jobs = get_complete(
+              f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs",
+          )
+          required = ["core (ubuntu-26.04)", "desktop (ubuntu-26.04)"]
+          optional_audio = os.environ["OPTIONAL_AUDIO"]
+          if optional_audio == "true":
+              required.extend(["audio (ubuntu-24.04)", "audio (ubuntu-26.04)"])
+          elif optional_audio != "false":
+              raise SystemExit("Invalid optional audio selection")
+          for name in required:
+              exact = [job for job in jobs if job["name"] == name]
+              if len(exact) != 1 or not (
+                  exact[0]["run_id"] == run_id
+                  and exact[0]["head_sha"] == sha
+                  and exact[0]["status"] == "completed"
+                  and exact[0]["conclusion"] == "success"
+              ):
+                  raise SystemExit(f"Required Linux CI job {name} must pass in the same exact attempt")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"run_id={run_id}", file=out)
+              print(f"attempt={attempt}", file=out)
+          PY
+      - name: Prepare one local patch-version commit
+        id: source
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.expected_sha }}
+          FORMAT: ${{ inputs.format }}
+          PUBLISH: ${{ inputs.publish_appimage }}
+          IDENTITY: ${{ steps.base.outputs.build_identity }}
+          AUDIO: ${{ steps.base.outputs.optional_audio }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$FORMAT" == bundle || "$FORMAT" == appimage || "$FORMAT" == both ]]
+          [[ "$PUBLISH" == false || "$FORMAT" != bundle ]]
+          test "$IDENTITY" = true
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          python3 packaging/linux/test_bump_version.py -v
+          git for-each-ref --format='%(refname:strip=2)' refs/tags > "$RUNNER_TEMP/conclave-tags"
+          # Draft releases can reserve names without a Git tag.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' >> "$RUNNER_TEMP/conclave-tags"
+          previous="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          python3 packaging/linux/bump_version.py --expect "$previous" --existing-tags "$RUNNER_TEMP/conclave-tags" --apply > "$RUNNER_TEMP/conclave-version.json"
+          tag="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag"])' "$RUNNER_TEMP/conclave-version.json")"
+          test "$(git diff --name-only | sort)" = $'Cargo.lock\nCargo.toml'
+          git -c user.name='Conclave package CI' -c user.email='actions@users.noreply.github.com' commit -am "chore: prepare version ${tag#v}"
+          sha="$(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          test -z "$(git status --porcelain)"
+          git bundle create "$RUNNER_TEMP/conclave-version.bundle" HEAD "^$BASE_SHA"
+          git bundle verify "$RUNNER_TEMP/conclave-version.bundle"
+          {
+            echo "sha=$sha"
+            echo "release_tag=$tag"
+            echo "build_identity=true"
+            echo "optional_audio=$AUDIO"
+          } >> "$GITHUB_OUTPUT"
+          echo "CONCLAVE_BUILD_SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils pkg-config python3 curl ca-certificates musl-tools erofs-utils \
+            libfontconfig-dev libfreetype-dev fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xkb-dev libudev-dev libgl-dev libegl-dev libvulkan1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.format != 'appimage'
+        with:
+          repository: fakelog/Bundle
+          ref: 0c8c096663ec265843e3a750f602fd6f473252c3
+          path: bundle-toolchain
+          persist-credentials: false
+      - name: Compile official pinned Bundle CLI and runtime together
+        if: inputs.format != 'appimage'
+        shell: bash
+        working-directory: bundle-toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = 0c8c096663ec265843e3a750f602fd6f473252c3
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/conclave-bundle-tool-target"
+          cargo +1.100.1 build --locked --release --target x86_64-unknown-linux-musl -p bundle-cli -p bundle-runtime
+          "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/bundle" --version
+      - name: Test core and AppImage packaging
+        shell: bash
+        env:
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          cargo test --locked --no-default-features
+          python3 packaging/linux/test_build_appimage.py -v
+          python3 packaging/linux/test_build_bundle.py -v
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/test_verify_build_identity.py -v
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
+      - name: Build optimized native GUI and CLI
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            export CONCLAVE_BUILD_SOURCE_SHA="$SOURCE_SHA"
+          elif [[ "$BUILD_IDENTITY" == false ]]; then
+            unset CONCLAVE_BUILD_SOURCE_SHA
+          else
+            exit 1
+          fi
+          cargo build --locked --release --bins
+      - name: Audit optimized main binaries for optional audio dependency
+        shell: bash
+        run: |
+          for binary in target/release/conclave target/release/conclavectl; do
+            needed="$(readelf -d "$binary")"
+            if grep -E '(NEEDED).*lib(pipewire|spa)-' <<< "$needed"; then
+              echo "Unexpected audio dependency in $binary" >&2
+              exit 1
+            fi
+          done
+      - name: Pack and verify unsigned EROFS Bundle
+        if: inputs.format != 'appimage'
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.source.outputs.sha }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          mkdir -p dist
+          identity_args=()
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            identity_args=(--expected-build-source-sha "$EXPECTED_SHA")
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
+          python3 packaging/linux/build_bundle.py "${identity_args[@]}" \
+            --gui target/release/conclave --cli target/release/conclavectl \
+            --bundle-cli "$RUNNER_TEMP/conclave-bundle-tool-target/x86_64-unknown-linux-musl/release/bundle" \
+            --bundle-source bundle-toolchain --output dist/Conclave-x86_64.bundle
+          (cd dist && sha256sum Conclave-x86_64.bundle > Conclave-x86_64.bundle.sha256)
+          {
+            echo '## Conclave Linux Bundle (unsigned EROFS)'
+            printf 'Source: `%s`\n' "$EXPECTED_SHA"
+            echo 'Bundle CLI/runtime: `0c8c096663ec265843e3a750f602fd6f473252c3` (0.4.0-rc2)'
+            echo 'Artifacts: Conclave-x86_64.bundle and its full-file SHA-256.'
+            echo 'Static verification, exact EROFS extraction and isolated native CLI smoke completed. Bundle sandbox/Wayland/portal/real Dot launch NOT tested.'
+            echo 'Wayland + shared host network namespace requested; selected read-only documents/folders and DRI optional. In-app host FileChooser is not supported by this runtime. No audio helper (PulseAudio only); PDF worker fails closed under current outer seccomp. Private workspace, no host-wide filesystem access or signing.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified Bundle without archiving
+        if: inputs.format != 'appimage'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.bundle
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload full-file checksum without archiving
+        if: inputs.format != 'appimage'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.bundle.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build the optional production audio helper on Noble
+        id: audio
+        if: inputs.format != 'bundle' && steps.source.outputs.optional_audio == 'true'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          # Build-time only; no PipeWire service, module or runtime install.
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          work="$(mktemp -d "$RUNNER_TEMP/conclave-audio-release.XXXXXXXX")"
+          mkdir "$work/debs" "$work/root"
+          (
+            cd "$work/debs"
+            version="$(apt-cache policy libpipewire-0.3-dev | awk '/Candidate:/{print $2}')"
+            test -n "$version"
+            test "$version" != "(none)"
+            # apt authenticates the downloads against its signed archive index.
+            for package in libpipewire-0.3-dev libspa-0.2-dev libpipewire-0.3-0t64; do
+              apt-get download "$package=$version"
+            done
+            for archive in ./*.deb; do
+              dpkg-deb -f "$archive" Package Version
+              dpkg-deb -x "$archive" "$work/root"
+            done
+          )
+          sdk="$work/root"
+          libdir="$sdk/usr/lib/x86_64-linux-gnu"
+          test -f "$libdir/pkgconfig/libpipewire-0.3.pc"
+          (
+            unset PKG_CONFIG_PATH
+            export PKG_CONFIG_SYSROOT_DIR="$sdk"
+            export PKG_CONFIG_LIBDIR="$libdir/pkgconfig:$sdk/usr/share/pkgconfig"
+            export LIBRARY_PATH="$libdir"
+            export CARGO_TARGET_DIR="$work/target"
+            cd crates/audio-helper
+            cargo build --locked --release --no-default-features
+          )
+          helper="$work/target/release/conclave-audio-helper"
+          test -x "$helper"
+          needed="$(readelf -W -d "$helper")"
+          grep -F 'Shared library: [libpipewire-0.3.so.0]' <<< "$needed"
+          if grep -E '\((RPATH|RUNPATH)\)' <<< "$needed"; then
+            echo "Unexpected helper runtime search path" >&2
+            exit 1
+          fi
+          echo "helper=$helper" >> "$GITHUB_OUTPUT"
+          echo "libdir=$libdir" >> "$GITHUB_OUTPUT"
+      - name: Obtain and verify pinned AppImage tooling
+        if: inputs.format != 'bundle'
+        shell: bash
+        run: |
+          tools="$RUNNER_TEMP/conclave-appimage-tools"
+          mkdir -m 700 "$tools"
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 180 \
+            --proto '=https' --proto-redir '=https' \
+            'https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage' \
+            -o "$tools/appimagetool-x86_64.AppImage"
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 180 \
+            --proto '=https' --proto-redir '=https' \
+            'https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64' \
+            -o "$tools/runtime-x86_64"
+          # The continuous asset may be replaced upstream. A changed digest
+          # must fail; review and update the pin instead of running new bytes.
+          (
+            cd "$tools"
+            printf '%s  %s\n' \
+              ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 appimagetool-x86_64.AppImage \
+              617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 runtime-x86_64 | sha256sum --check --strict
+            chmod 700 appimagetool-x86_64.AppImage
+          )
+      - name: Build and inspect real Type 2 AppImage
+        if: inputs.format != 'bundle'
+        id: package
+        shell: bash
+        env:
+          AUDIO_HELPER: ${{ steps.audio.outputs.helper }}
+          AUDIO_LIBDIR: ${{ steps.audio.outputs.libdir }}
+          RELEASE_TAG: ${{ steps.source.outputs.release_tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          EXPECTED_SHA: ${{ steps.source.outputs.sha }}
+          OPTIONAL_AUDIO: ${{ steps.source.outputs.optional_audio }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          test "$SOURCE_SHA" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          tools="$RUNNER_TEMP/conclave-appimage-tools"
+          mkdir -p dist
+          audio_args=()
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            test -n "$AUDIO_HELPER"
+            test -x "$AUDIO_HELPER"
+            test -n "$AUDIO_LIBDIR"
+            test -d "$AUDIO_LIBDIR"
+            audio_args=(--audio-helper "$AUDIO_HELPER" --library-dir "$AUDIO_LIBDIR")
+          elif [[ "$OPTIONAL_AUDIO" != false ]]; then
+            exit 1
+          fi
+          python3 packaging/linux/build_appimage.py \
+            --gui target/release/conclave --cli target/release/conclavectl "${audio_args[@]}" \
+            --arch x86_64 --version "${RELEASE_TAG#v}" \
+            --tool "$tools/appimagetool-x86_64.AppImage" \
+            --tool-sha256 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 \
+            --runtime "$tools/runtime-x86_64" \
+            --runtime-sha256 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 \
+            --output dist/Conclave-x86_64.AppImage
+          image="$PWD/dist/Conclave-x86_64.AppImage"
+          smoke="$(mktemp -d "$RUNNER_TEMP/conclave-appimage-smoke.XXXXXXXX")"
+          (cd "$smoke" && "$image" --appimage-extract)
+          extracted="$smoke/squashfs-root"
+          cmp target/release/conclave "$extracted/usr/bin/conclave"
+          cmp target/release/conclavectl "$extracted/usr/bin/conclavectl"
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/verify_build_identity.py \
+              --version "${RELEASE_TAG#v}" --source "$SOURCE_SHA" "$extracted/AppRun"
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
+          cmp LICENSE "$extracted/usr/share/licenses/conclave/LICENSE"
+          test -x "$extracted/AppRun"
+          test -f "$extracted/conclave.desktop"
+          test -f "$extracted/conclave.svg"
+          # Historical explicitly selected CI-verified ancestors may predate
+          # PDF support. Require the offline smoke for any source declaring it.
+          pdf_feature="$(python3 -c 'import tomllib; print(int("pdf-preview" in tomllib.load(open("Cargo.toml", "rb")).get("features", {})))')"
+          if [[ "$pdf_feature" == 1 ]]; then
+            python3 packaging/linux/smoke_pdf_worker.py "$extracted/usr/bin/conclave"
+          elif [[ "$pdf_feature" != 0 ]]; then
+            exit 1
+          fi
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            cmp "$AUDIO_HELPER" "$extracted/usr/bin/conclave-audio-helper"
+            cmp crates/audio-helper/assets/conclave-audio.conf "$extracted/usr/bin/conclave-audio-config/conclave-audio.conf"
+            cmp crates/audio-helper/DEPENDENCY-LICENSES.txt "$extracted/usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"
+            test -x "$extracted/usr/bin/conclave-audio-helper"
+            test ! -L "$extracted/usr/bin/conclave-audio-helper"
+          fi
+          python3 - "$image" "$extracted" <<'PY'
+          import hashlib, json, os, pathlib, re, stat, sys
+          with open(sys.argv[1], "rb") as image:
+              h = image.read(11)
+          if h[:4] != b"\x7fELF" or h[8:11] != b"AI\x02":
+              raise SystemExit("Not a Type 2 AppImage")
+          root = pathlib.Path(sys.argv[2])
+          observed = json.loads((root / "usr/share/conclave/runtime-dependencies.json").read_text())
+          floor = tuple(map(int, observed["minimum_detected_glibc"].split(".")))
+          if floor > (2, 39):
+              raise SystemExit("Release exceeds glibc 2.39 baseline; review build runner")
+          if observed["architecture"] != "x86_64":
+              raise SystemExit("Unexpected package architecture")
+          for name in ("cli", "gui"):
+              f = "target/release/" + ("conclavectl" if name == "cli" else "conclave")
+              with open(f, "rb") as binary:
+                  if hashlib.file_digest(binary, "sha256").hexdigest() != observed[name + "_sha256"]:
+                      raise SystemExit("Embedded binary provenance mismatch")
+          def audio_soname(name):
+              return re.fullmatch(r"lib(?:pipewire(?:-.*)?|spa(?:-.*)?)\.so(?:\..*)?", name) is not None
+          if any(audio_soname(name) for name in observed["host_dt_needed"]):
+              raise SystemExit("Main GUI/CLI unexpectedly depends on optional audio")
+          if observed["bundled_sonames"] or list((root / "usr/lib").iterdir()):
+              raise SystemExit("Unexpected bundled runtime libraries")
+          audio = observed.get("optional_audio")
+          entries = (
+              ("helper_sha256", "usr/bin/conclave-audio-helper", 0o755),
+              ("config_sha256", "usr/bin/conclave-audio-config/conclave-audio.conf", 0o644),
+              ("licenses_sha256", "usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt", 0o644),
+          )
+          if os.environ["OPTIONAL_AUDIO"] == "true":
+              if not isinstance(audio, dict) or "libpipewire-0.3.so.0" not in audio["host_dt_needed"]:
+                  raise SystemExit("Missing independent audio helper dependency report")
+              audio_floor = tuple(map(int, audio["minimum_detected_glibc"].split(".")))
+              if audio_floor > floor:
+                  raise SystemExit("Package glibc floor excludes the audio helper")
+              config_dir = root / "usr/bin/conclave-audio-config"
+              if config_dir.is_symlink() or {p.name for p in config_dir.iterdir()} != {"conclave-audio.conf"}:
+                  raise SystemExit("Unexpected audio configuration directory")
+              for field, rel, mode in entries:
+                  path = root / rel
+                  if path.is_symlink() or not path.is_file() or stat.S_IMODE(path.stat().st_mode) != mode:
+                      raise SystemExit("Unexpected audio helper file or mode")
+                  with path.open("rb") as stream:
+                      if hashlib.file_digest(stream, "sha256").hexdigest() != audio[field]:
+                          raise SystemExit("Embedded audio helper provenance mismatch")
+          else:
+              # Historical packages may not yet contain the report key.
+              if audio is not None or any((root / rel).exists() or (root / rel).is_symlink()
+                                          for _, rel, _ in entries):
+                  raise SystemExit("Unexpected audio helper in historical release")
+              config_dir = root / "usr/bin/conclave-audio-config"
+              if config_dir.exists() or config_dir.is_symlink():
+                  raise SystemExit("Unexpected audio helper configuration directory")
+          PY
+          for mode in runtime extracted; do
+            dir="$smoke/$mode"
+            mkdir -m 700 "$dir"
+            mkdir -m 700 "$dir/home" "$dir/config" "$dir/data" "$dir/cache" "$dir/state" "$dir/runtime"
+            clean=(PATH=/usr/bin:/bin HOME="$dir/home" XDG_CONFIG_HOME="$dir/config"
+              XDG_DATA_HOME="$dir/data" XDG_CACHE_HOME="$dir/cache"
+              XDG_STATE_HOME="$dir/state" XDG_RUNTIME_DIR="$dir/runtime" TMPDIR="$dir/runtime")
+            if [[ "$mode" = runtime ]]; then
+              env -i "${clean[@]}" "$image" --appimage-extract-and-run --cli status > "$dir/status.json"
+            else
+              env -i "${clean[@]}" "$extracted/AppRun" --cli status > "$dir/status.json"
+            fi
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$dir/status.json"
+          done
+          (cd dist && sha256sum Conclave-x86_64.AppImage > Conclave-x86_64.AppImage.sha256)
+          echo "sha256=$(sha256sum "$image" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "glibc=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["minimum_detected_glibc"])' "$extracted/usr/share/conclave/runtime-dependencies.json")" >> "$GITHUB_OUTPUT"
+      - name: Transfer verified AppImage without archiving
+        if: inputs.format != 'bundle'
+        id: image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.AppImage
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Transfer checksum without archiving
+        if: inputs.format != 'bundle'
+        id: checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.AppImage.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Ensure only exact generated source was built
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CONCLAVE_BUILD_SOURCE_SHA"
+          git diff --exit-code -- Cargo.toml Cargo.lock
+      - name: Mark uploaded packages provisional until finalization
+        shell: bash
+        run: |
+          echo 'Uploaded artifacts are provisional until the overall manual run succeeds. A failed main reservation or exact CI means do not use these artifacts as a completed build or release.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Transfer exact generated source commit
+        id: version_bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/conclave-version.bundle
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+  finalize:
+    name: Reserve verified version and qualify exact source CI
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 85
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      source_sha: ${{ steps.qualification.outputs.source_sha }}
+      ci_run_id: ${{ steps.qualification.outputs.run_id }}
+      ci_attempt: ${{ steps.qualification.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.expected_sha }}
+          fetch-depth: 0
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.version_bundle }}
+          path: transfer
+          digest-mismatch: error
+      - name: Verify exact generated commit then advance main without force
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.expected_sha }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          bundle="$PWD/transfer/conclave-version.bundle"
+          test -f "$bundle" && test ! -L "$bundle"
+          git bundle verify "$bundle"
+          test "$(git bundle list-heads "$bundle")" = "$SOURCE_SHA HEAD"
+          git fetch "$bundle" HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-list --parents -n 1 "$SOURCE_SHA")" = "$SOURCE_SHA $BASE_SHA"
+          test "$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | sort)" = $'Cargo.lock\nCargo.toml'
+          # Independently reconstruct exactly the version-only tree on the
+          # original reviewed checkout. Neither the transferred commit nor
+          # anything in its payload is executed.
+          git fetch origin refs/heads/main --tags
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          git for-each-ref --format='%(refname:strip=2)' refs/tags > "$RUNNER_TEMP/conclave-tags"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' >> "$RUNNER_TEMP/conclave-tags"
+          previous="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          python3 packaging/linux/bump_version.py --expect "$previous" --existing-tags "$RUNNER_TEMP/conclave-tags" --apply > "$RUNNER_TEMP/conclave-version.json"
+          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag"])' "$RUNNER_TEMP/conclave-version.json")" = "$RELEASE_TAG"
+          git show "$SOURCE_SHA:Cargo.toml" | cmp - Cargo.toml
+          git show "$SOURCE_SHA:Cargo.lock" | cmp - Cargo.lock
+          git add -- Cargo.toml Cargo.lock
+          test "$(git write-tree)" = "$(git rev-parse "$SOURCE_SHA^{tree}")"
+          git restore --staged --worktree -- Cargo.toml Cargo.lock
+          # The normal fast-forward push is the final CAS. A concurrent
+          # main change or branch protection rejection blocks publication.
+          git push origin "$SOURCE_SHA:refs/heads/main"
+          printf 'Version %s reserved on main at %s; CI still pending.\n' "$RELEASE_TAG" "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Dispatch and verify exact generated commit CI
+        id: qualification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          OPTIONAL_AUDIO: ${{ needs.build.outputs.optional_audio }}
+        run: |
+          set -euo pipefail
+          origin="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh workflow run ci.yml --ref main -f source_sha="$SOURCE_SHA" -f origin_run_id="$origin"
+          export ORIGIN_RUN_ID="$origin"
+          python3 - <<'PY'
+          import datetime, json, os, subprocess, time
+
+          source = os.environ["SOURCE_SHA"]
+          origin = os.environ["ORIGIN_RUN_ID"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          title = f"Conclave CI (package {origin})"
+          deadline = time.monotonic() + 75 * 60
+          # Search recent dispatches by unique origin, not only the requested
+          # SHA, so an intervening main advance fails promptly by head check.
+          since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+          def get(path, field, *params):
+              cmd = ["gh", "api", "--method", "GET", path, "-F", "per_page=100"]
+              for param in params:
+                  cmd.extend(["-f", param])
+              data = json.loads(subprocess.run(cmd, check=True, capture_output=True, timeout=60).stdout)
+              rows = data[field]
+              if not isinstance(rows, list) or data["total_count"] != len(rows):
+                  raise SystemExit("Incomplete CI evidence")
+              return rows
+
+          while time.monotonic() < deadline:
+              runs = get(f"repos/{repo}/actions/workflows/ci.yml/runs", "workflow_runs",
+                         "branch=main", "event=workflow_dispatch", f"created=>={since}")
+              matches = [run for run in runs if run["display_title"] == title]
+              if len(matches) > 1:
+                  raise SystemExit("Ambiguous package CI dispatch")
+              if not matches:
+                  time.sleep(15)
+                  continue
+              run = matches[0]
+              if not (run["head_sha"] == source and run["head_branch"] == "main"
+                      and run["event"] == "workflow_dispatch"
+                      and run["path"] == ".github/workflows/ci.yml"
+                      and run["repository"]["full_name"].lower() == repo.lower()
+                      and run["head_repository"]["full_name"].lower() == repo.lower()
+                      and type(run["id"]) is int and run["id"] > 0
+                      and type(run["run_attempt"]) is int and run["run_attempt"] == 1):
+                  raise SystemExit("CI provenance mismatched")
+              if run["status"] != "completed":
+                  time.sleep(30)
+                  continue
+              if run["conclusion"] != "success":
+                  raise SystemExit("Version reserved, exact generated CI failed; no release")
+              run_id, attempt = run["id"], run["run_attempt"]
+              jobs = get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+              required = ["core (ubuntu-26.04)", "desktop (ubuntu-26.04)"]
+              if os.environ["OPTIONAL_AUDIO"] == "true":
+                  required += ["audio (ubuntu-24.04)", "audio (ubuntu-26.04)"]
+              elif os.environ["OPTIONAL_AUDIO"] != "false":
+                  raise SystemExit("Invalid audio selection")
+              for name in required:
+                  exact = [job for job in jobs if job["name"] == name]
+                  if len(exact) != 1 or not (exact[0]["run_id"] == run_id
+                      and exact[0]["head_sha"] == source and exact[0]["status"] == "completed"
+                      and exact[0]["conclusion"] == "success"):
+                      raise SystemExit(f"Required exact Linux CI job {name} did not pass")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print(f"run_id={run_id}", file=out)
+                  print(f"attempt={attempt}", file=out)
+                  print(f"source_sha={source}", file=out)
+              break
+          else:
+              raise SystemExit("Version reserved, generated CI unavailable or timed out; no release")
+          PY
+  publish:
+    name: Publish new GitHub Release
+    needs: [build, finalize]
+    if: inputs.publish_appimage && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download exact verified files from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.image_id }},${{ needs.build.outputs.checksum_id }}
+          path: dist
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify source binding and exact downloaded checksum
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.build.outputs.source_sha }}
+          INPUT_SHA: ${{ needs.finalize.outputs.source_sha }}
+          EXPECTED_DIGEST: ${{ needs.build.outputs.sha256 }}
+        run: |
+          test "$EXPECTED_SHA" = "$INPUT_SHA"
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EXPECTED_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          cd dist
+          test -f Conclave-x86_64.AppImage && test ! -L Conclave-x86_64.AppImage
+          test -f Conclave-x86_64.AppImage.sha256 && test ! -L Conclave-x86_64.AppImage.sha256
+          test "$(cat Conclave-x86_64.AppImage.sha256)" = "$EXPECTED_DIGEST  Conclave-x86_64.AppImage"
+          sha256sum --check --strict Conclave-x86_64.AppImage.sha256
+      - name: Create new release at the built commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          EXPECTED_SHA: ${{ needs.build.outputs.source_sha }}
+          INPUT_SHA: ${{ needs.finalize.outputs.source_sha }}
+          EXPECTED_DIGEST: ${{ needs.build.outputs.sha256 }}
+          GLIBC_FLOOR: ${{ needs.build.outputs.glibc }}
+          CI_RUN_ID: ${{ needs.finalize.outputs.ci_run_id }}
+          CI_ATTEMPT: ${{ needs.finalize.outputs.ci_attempt }}
+          OPTIONAL_AUDIO: ${{ needs.build.outputs.optional_audio }}
+        run: |
+          test "$EXPECTED_SHA" = "$INPUT_SHA"
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]*$ && "$CI_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          audio_note=""
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            audio_note=" Optional local WAV playback requires a compatible host PipeWire session, client library, modules and SPA plugins; none are bundled or installed. Playback is unavailable if these are absent. Audio CI used isolated null sinks only, not physical devices."
+          elif [[ "$OPTIONAL_AUDIO" != false ]]; then
+            exit 1
+          fi
+          # List all releases to detect an existing draft or published tag;
+          # API failure aborts, rather than treating it as "not found".
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/existing-release-tags"
+          if grep -Fxq "$RELEASE_TAG" "$RUNNER_TEMP/existing-release-tags"; then
+            echo "::error::Release already exists for this tag. No overwrite permitted."
+            exit 1
+          fi
+          # Atomically create a *new* tag pointing directly to the exact build.
+          # GitHub rejects an existing ref; never force-update or delete a tag.
+          # If upload fails later, the reserved tag remains for manual review.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$RELEASE_TAG" -f sha="$EXPECTED_SHA" --silent
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$EXPECTED_SHA"
+          flags=()
+          if [[ "$PRERELEASE" == true ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" \
+            dist/Conclave-x86_64.AppImage dist/Conclave-x86_64.AppImage.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$EXPECTED_SHA" --verify-tag \
+            --title "Conclave $RELEASE_TAG" "${flags[@]}" \
+            --notes "Linux x86_64 AppImage only. Source commit: $EXPECTED_SHA. Verified exact dispatched CI: https://github.com/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/attempts/$CI_ATTEMPT. SHA-256: $EXPECTED_DIGEST. Detected packaged ELF glibc floor: $GLIBC_FLOOR. Compatible host graphics, display, font and CA libraries are required. Offline package and CLI smoke verified; real Dot accounts not tested.$audio_note"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$EXPECTED_SHA"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,tagName,isPrerelease,assets

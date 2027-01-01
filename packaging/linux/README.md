@@ -8,7 +8,7 @@ Build the native binaries first:
 cargo build --locked --release --bin conclave --bin conclavectl
 python3 packaging/linux/build_appimage.py \
   --gui target/release/conclave --cli target/release/conclavectl \
-  --arch x86_64 --version 0.1.2 --appdir Conclave.AppDir
+  --arch x86_64 --appdir Conclave.AppDir
 ```
 
 To build a Type 2 AppImage, obtain the reviewed, matching-architecture
@@ -20,7 +20,7 @@ review its new hash before using it.
 ```sh
 python3 packaging/linux/build_appimage.py \
   --gui target/release/conclave --cli target/release/conclavectl \
-  --arch x86_64 --version 0.1.2 \
+  --arch x86_64 \
   --tool ./appimagetool-x86_64.AppImage \
   --tool-sha256 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 \
   --runtime ./runtime-x86_64 \
@@ -52,8 +52,15 @@ compatibility handles existing installations. No release is published.
 
 ## Bundle (manual build artifact)
 
-The **Build Linux Bundle** Actions workflow is manual only. Enter the full
-main-ancestor commit SHA containing Bundle packaging. Download the raw
+The manual **Build Linux Packages** workflow builds Bundle, AppImage, or both
+from the exact current main commit with successful Linux CI. **Build Linux
+Bundle** remains the Bundle-only entry; **Release Linux AppImage** is the
+separate manual release entry. Each successful verified package build reserves
+one patch version in Cargo.toml and Cargo.lock, then runs CI on that exact
+commit. If post-reservation CI fails, the version remains reserved and no
+release is created. Uploaded packages are provisional until the overall
+manual run succeeds; do not use artifacts from a failed or incomplete run.
+No ordinary push CI bumps the version. Download the raw
 `Conclave-x86_64.bundle` and `Conclave-x86_64.bundle.sha256` artifacts from the
 completed run; it does not create a GitHub Release.
 
