@@ -8,7 +8,7 @@ The initial Rust relay caps are based on `src/renderer/src/rooms/roomRelayCaps.t
 
 Linux PDF raster preview uses Hayro 0.10.0 (MIT or Apache-2.0), its embedded PDFium/Foxit standard fonts and Adobe CMaps (BSD notices), and seccompiler 0.5.0 (Apache-2.0 or BSD-3-Clause). Their original notices are included in `packaging/linux/licenses/` and the AppImage.
 
-The optional, separate Linux audio helper prototype uses the MIT-licensed
+The separate, optional Linux audio helper for AppImage uses the MIT-licensed
 PipeWire Rust bindings 0.10.1 and the exact locked dependency notices in
 `crates/audio-helper/DEPENDENCY-LICENSES.txt`. It is not linked into the main
 Conclave GUI/CLI; distro PipeWire libraries and modules are not bundled.
