@@ -2,7 +2,7 @@
 
 ## GitHub Actions
 
-Run a manual workflow on main with its current commit SHA:
+Run a manual workflow on main. The source SHA is captured automatically at dispatch; queued builds never silently switch to a newer commit:
 
 - **Build Linux Packages**: Bundle, AppImage or both; artifact only.
 - **Build Linux Bundle**: Bundle only.

@@ -2,10 +2,6 @@ name: Build Linux Packages
 on:
   workflow_dispatch:
     inputs:
-      expected_sha:
-        description: 'Exact current main commit SHA'
-        required: true
-        type: string
       format:
         description: 'Build-only artifact formats; one version bump per successful run'
         type: choice
@@ -27,7 +23,7 @@ jobs:
       actions: write
     uses: ./.github/workflows/manual-packages.yml
     with:
-      expected_sha: ${{ inputs.expected_sha }}
+      expected_sha: ${{ github.sha }}
       format: ${{ inputs.format }}
       publish_appimage: false
       prerelease: true

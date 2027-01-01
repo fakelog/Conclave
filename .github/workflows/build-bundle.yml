@@ -1,11 +1,6 @@
 name: Build Linux Bundle
 on:
   workflow_dispatch:
-    inputs:
-      expected_sha:
-        description: 'Exact current main commit SHA'
-        required: true
-        type: string
 permissions:
   contents: read
 concurrency:
@@ -19,7 +14,7 @@ jobs:
       actions: write
     uses: ./.github/workflows/manual-packages.yml
     with:
-      expected_sha: ${{ inputs.expected_sha }}
+      expected_sha: ${{ github.sha }}
       format: bundle
       publish_appimage: false
       prerelease: true

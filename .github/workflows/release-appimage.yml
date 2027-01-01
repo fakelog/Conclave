@@ -2,10 +2,6 @@ name: Release Linux AppImage
 on:
   workflow_dispatch:
     inputs:
-      expected_sha:
-        description: 'Exact current main commit SHA'
-        required: true
-        type: string
       prerelease:
         description: 'Mark release as prerelease'
         type: boolean
@@ -23,7 +19,7 @@ jobs:
       actions: write
     uses: ./.github/workflows/manual-packages.yml
     with:
-      expected_sha: ${{ inputs.expected_sha }}
+      expected_sha: ${{ github.sha }}
       format: appimage
       publish_appimage: true
       prerelease: ${{ inputs.prerelease }}
