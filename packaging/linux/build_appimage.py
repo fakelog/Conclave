@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 ARCH = {
@@ -285,7 +286,9 @@ def run():
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--audio-helper", type=Path,
                         help="Optional verified x86_64 PipeWire helper ELF; host audio stack is not bundled")
-    parser.add_argument("--version", default="0.1.2")
+    with (HERE.parent.parent / "Cargo.toml").open("rb") as manifest:
+        version = tomllib.load(manifest)["package"]["version"]
+    parser.add_argument("--version", default=version)
     parser.add_argument("--library-dir", action="append", default=[], type=Path,
                         help="Explicit additional dependency lookup root (not copied recursively)")
     parser.add_argument("--bundle", action="append", nargs=3, default=[],

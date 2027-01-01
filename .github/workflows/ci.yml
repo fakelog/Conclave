@@ -1,10 +1,19 @@
 name: Conclave CI
+run-name: ${{ inputs.origin_run_id && format('Conclave CI (package {0})', inputs.origin_run_id) || 'Conclave CI' }}
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
+      source_sha:
+        description: 'Optional exact generated package commit; normally leave empty'
+        type: string
+        required: false
+      origin_run_id:
+        description: 'Package run correlation; normally leave empty'
+        type: string
+        required: false
       include_deferred_platforms:
         description: 'Also verify deferred macOS and Windows targets'
         type: boolean
@@ -34,6 +43,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_sha || github.sha }}
+      - name: Verify exact CI source
+        shell: bash
+        env:
+          SELECTED_SHA: ${{ inputs.source_sha || github.sha }}
+          ORIGIN: ${{ inputs.origin_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SELECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SELECTED_SHA"
+          test "$SELECTED_SHA" = "$GITHUB_SHA"
+          if [[ -n "$ORIGIN" ]]; then
+            [[ "$ORIGIN" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          fi
       # All hosted runners have rustup. The checked-in rust-toolchain.toml
       # selects the exact compiler and components, not a moving stable tag.
       - name: Verify pinned Rust toolchain
@@ -82,6 +106,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_sha || github.sha }}
+      - name: Verify exact CI source
+        shell: bash
+        env:
+          SELECTED_SHA: ${{ inputs.source_sha || github.sha }}
+          ORIGIN: ${{ inputs.origin_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SELECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SELECTED_SHA"
+          test "$SELECTED_SHA" = "$GITHUB_SHA"
+          if [[ -n "$ORIGIN" ]]; then
+            [[ "$ORIGIN" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          fi
       - name: Verify pinned Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
@@ -294,6 +333,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_sha || github.sha }}
+      - name: Verify exact CI source
+        shell: bash
+        env:
+          SELECTED_SHA: ${{ inputs.source_sha || github.sha }}
+          ORIGIN: ${{ inputs.origin_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SELECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SELECTED_SHA"
+          test "$SELECTED_SHA" = "$GITHUB_SHA"
+          if [[ -n "$ORIGIN" ]]; then
+            [[ "$ORIGIN" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          fi
       - name: Verify pinned Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy

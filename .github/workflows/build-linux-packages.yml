@@ -1,0 +1,33 @@
+name: Build Linux Packages
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: 'Exact current main commit with successful Linux CI'
+        required: true
+        type: string
+      format:
+        description: 'Build-only artifact formats; one version bump per successful run'
+        type: choice
+        options:
+          - both
+          - bundle
+          - appimage
+        default: both
+permissions:
+  contents: read
+concurrency:
+  group: conclave-manual-packages-${{ github.repository }}
+  cancel-in-progress: false
+  queue: max
+jobs:
+  packages:
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/manual-packages.yml
+    with:
+      expected_sha: ${{ inputs.expected_sha }}
+      format: ${{ inputs.format }}
+      publish_appimage: false
+      prerelease: true
