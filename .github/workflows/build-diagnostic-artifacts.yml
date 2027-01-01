@@ -1,0 +1,502 @@
+name: Build diagnostic Conclave Linux artifacts
+on:
+  push:
+    branches:
+      - 'validation/conclave-artifacts-7fd1fe0'
+permissions:
+  contents: read
+concurrency:
+  group: conclave-diagnostic-artifacts-7fd1fe0
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+  EXPECTED_SHA: 7fd1fe0aabaa917c813698b766b3546cc98536bb
+  CONCLAVE_BUILD_SOURCE_SHA: 7fd1fe0aabaa917c813698b766b3546cc98536bb
+jobs:
+  bundle:
+    name: Diagnostic unsigned x86_64 Bundle (build only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Require diagnostic build branch and checkout exact reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/validation/conclave-artifacts-7fd1fe0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7fd1fe0aabaa917c813698b766b3546cc98536bb
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact diagnostic commit, tree and build witnesses
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD^{tree})" = 137dbceeb3ab475b5c25efa7080ae1c9c0fb1e7f
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tomllib
+          package = tomllib.load(open("Cargo.toml", "rb"))["package"]
+          assert package["version"] == "0.1.2"
+          release = package["metadata"]["conclave"]["release"]
+          assert release["build-source"] == "recorded-sha-v1"
+          assert release["optional-audio"] == "pipewire-helper-v1"
+          for name in ("build.rs", "src/build_identity.rs", "tests/build_identity_cli.rs",
+                       "tests/desktop_entry.rs", "packaging/linux/verify_build_identity.py",
+                       "packaging/linux/test_verify_build_identity.py", "packaging/linux/bundle.toml",
+                       "packaging/linux/build_bundle.py", "packaging/linux/build_appimage.py",
+                       "crates/audio-helper/Cargo.toml", "crates/audio-helper/Cargo.lock",
+                       "crates/audio-helper/assets/conclave-audio.conf",
+                       "crates/audio-helper/DEPENDENCY-LICENSES.txt",
+                       "src/audio_supervisor.rs", "src/bin/conclave/saved_audio.rs",
+                       "src/gui_tests/conclave_saved_audio_smoke.rs"):
+              path = pathlib.Path(name)
+              assert not path.is_symlink() and path.is_file() and path.stat().st_size
+              subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                             check=True, stdout=subprocess.DEVNULL)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("build_identity=true", file=out)
+              print("optional_audio=true", file=out)
+              print("sha=" + os.environ["EXPECTED_SHA"], file=out)
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fakelog/Bundle
+          ref: 0c8c096663ec265843e3a750f602fd6f473252c3
+          path: bundle-toolchain
+          persist-credentials: false
+      - name: Install packaging and native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils pkg-config python3 musl-tools erofs-utils \
+            libfontconfig-dev libfreetype-dev fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xkb-dev libudev-dev libgl-dev libegl-dev libvulkan1
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl
+      - name: Compile official pinned Bundle CLI and runtime together
+        shell: bash
+        working-directory: bundle-toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = 0c8c096663ec265843e3a750f602fd6f473252c3
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/conclave-bundle-tool-target"
+          cargo +1.100.1 build --locked --release --target x86_64-unknown-linux-musl -p bundle-cli -p bundle-runtime
+          "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/bundle" --version
+      - name: Verify core and build exact native payload
+        shell: bash
+        env:
+          EXPECTED_SHA: 7fd1fe0aabaa917c813698b766b3546cc98536bb
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          cargo test --locked --no-default-features
+          python3 packaging/linux/test_build_appimage.py -v
+          python3 packaging/linux/test_build_bundle.py -v
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/test_verify_build_identity.py -v
+            export CONCLAVE_BUILD_SOURCE_SHA="$EXPECTED_SHA"
+          elif [[ "$BUILD_IDENTITY" == false ]]; then
+            unset CONCLAVE_BUILD_SOURCE_SHA
+          else
+            exit 1
+          fi
+          cargo build --locked --release --bins
+      - name: Verify actual optimized desktop entry without a graphical session
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_TERM_COLOR=never cargo test --locked --release --test desktop_entry -- --test-threads=1 | tee "$RUNNER_TEMP/conclave-entry.log"
+          grep -Fx 'test no_graphical_session_reports_startup_failure_and_exits_nonzero ... ok' "$RUNNER_TEMP/conclave-entry.log"
+          grep -Fx 'test version_still_exits_successfully_without_a_graphical_session ... ok' "$RUNNER_TEMP/conclave-entry.log"
+      - name: Pack and verify unsigned EROFS Bundle
+        shell: bash
+        env:
+          EXPECTED_SHA: 7fd1fe0aabaa917c813698b766b3546cc98536bb
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          mkdir dist
+          identity_args=()
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            identity_args=(--expected-build-source-sha "$EXPECTED_SHA")
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
+          python3 packaging/linux/build_bundle.py "${identity_args[@]}" \
+            --gui target/release/conclave --cli target/release/conclavectl \
+            --bundle-cli "$RUNNER_TEMP/conclave-bundle-tool-target/x86_64-unknown-linux-musl/release/bundle" \
+            --bundle-source bundle-toolchain --output dist/Conclave-x86_64.bundle
+          (cd dist && sha256sum Conclave-x86_64.bundle > Conclave-x86_64.bundle.sha256)
+          {
+            echo '## Diagnostic Conclave Linux Bundle (unsigned EROFS; no release)'
+            printf 'Source: `%s`\n' "$EXPECTED_SHA"
+            echo 'Bundle CLI/runtime: `0c8c096663ec265843e3a750f602fd6f473252c3` (0.4.0-rc2)'
+            echo 'Artifacts: Conclave-x86_64.bundle and its full-file SHA-256.'
+            echo 'Static verification, exact EROFS extraction and isolated native CLI smoke completed. Bundle sandbox/Wayland/portal/real Dot launch NOT tested.'
+            echo 'Wayland + shared host network namespace requested; selected read-only documents/folders and DRI optional. In-app host FileChooser is not supported by this runtime. No audio helper (PulseAudio only); PDF worker fails closed under current outer seccomp. Private workspace, no host-wide filesystem access or signing.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified Bundle without archiving
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.bundle
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload full-file checksum without archiving
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.bundle.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+  appimage:
+    name: Diagnostic x86_64 AppImage (build only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Require diagnostic build branch and checkout exact reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/validation/conclave-artifacts-7fd1fe0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7fd1fe0aabaa917c813698b766b3546cc98536bb
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact diagnostic commit, tree and build witnesses
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD^{tree})" = 137dbceeb3ab475b5c25efa7080ae1c9c0fb1e7f
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tomllib
+          package = tomllib.load(open("Cargo.toml", "rb"))["package"]
+          assert package["version"] == "0.1.2"
+          release = package["metadata"]["conclave"]["release"]
+          assert release["build-source"] == "recorded-sha-v1"
+          assert release["optional-audio"] == "pipewire-helper-v1"
+          for name in ("build.rs", "src/build_identity.rs", "tests/build_identity_cli.rs",
+                       "tests/desktop_entry.rs", "packaging/linux/verify_build_identity.py",
+                       "packaging/linux/test_verify_build_identity.py", "packaging/linux/bundle.toml",
+                       "packaging/linux/build_bundle.py", "packaging/linux/build_appimage.py",
+                       "crates/audio-helper/Cargo.toml", "crates/audio-helper/Cargo.lock",
+                       "crates/audio-helper/assets/conclave-audio.conf",
+                       "crates/audio-helper/DEPENDENCY-LICENSES.txt",
+                       "src/audio_supervisor.rs", "src/bin/conclave/saved_audio.rs",
+                       "src/gui_tests/conclave_saved_audio_smoke.rs"):
+              path = pathlib.Path(name)
+              assert not path.is_symlink() and path.is_file() and path.stat().st_size
+              subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                             check=True, stdout=subprocess.DEVNULL)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("build_identity=true", file=out)
+              print("optional_audio=true", file=out)
+              print("sha=" + os.environ["EXPECTED_SHA"], file=out)
+          PY
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils pkg-config python3 curl ca-certificates \
+            libfontconfig-dev libfreetype-dev fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xkb-dev libudev-dev libgl-dev libegl-dev libvulkan1
+      - name: Test core and AppImage packaging
+        shell: bash
+        env:
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          cargo test --locked --no-default-features
+          python3 packaging/linux/test_build_appimage.py -v
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/test_verify_build_identity.py -v
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
+      - name: Build optimized native GUI and CLI
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            export CONCLAVE_BUILD_SOURCE_SHA="$SOURCE_SHA"
+          elif [[ "$BUILD_IDENTITY" == false ]]; then
+            unset CONCLAVE_BUILD_SOURCE_SHA
+          else
+            exit 1
+          fi
+          cargo build --locked --release --bins
+      - name: Audit optimized main binaries for optional audio dependency
+        shell: bash
+        run: |
+          for binary in target/release/conclave target/release/conclavectl; do
+            needed="$(readelf -d "$binary")"
+            if grep -E '(NEEDED).*lib(pipewire|spa)-' <<< "$needed"; then
+              echo "Unexpected audio dependency in $binary" >&2
+              exit 1
+            fi
+          done
+      - name: Build the optional production audio helper on Noble
+        id: audio
+        if: steps.source.outputs.optional_audio == 'true'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          # Build-time only; no PipeWire service, module or runtime install.
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          work="$(mktemp -d "$RUNNER_TEMP/conclave-audio-release.XXXXXXXX")"
+          mkdir "$work/debs" "$work/root"
+          (
+            cd "$work/debs"
+            version="$(apt-cache policy libpipewire-0.3-dev | awk '/Candidate:/{print $2}')"
+            test -n "$version"
+            test "$version" != "(none)"
+            # apt authenticates the downloads against its signed archive index.
+            for package in libpipewire-0.3-dev libspa-0.2-dev libpipewire-0.3-0t64; do
+              apt-get download "$package=$version"
+            done
+            for archive in ./*.deb; do
+              dpkg-deb -f "$archive" Package Version
+              dpkg-deb -x "$archive" "$work/root"
+            done
+          )
+          sdk="$work/root"
+          libdir="$sdk/usr/lib/x86_64-linux-gnu"
+          test -f "$libdir/pkgconfig/libpipewire-0.3.pc"
+          (
+            unset PKG_CONFIG_PATH
+            export PKG_CONFIG_SYSROOT_DIR="$sdk"
+            export PKG_CONFIG_LIBDIR="$libdir/pkgconfig:$sdk/usr/share/pkgconfig"
+            export LIBRARY_PATH="$libdir"
+            export CARGO_TARGET_DIR="$work/target"
+            cd crates/audio-helper
+            cargo build --locked --release --no-default-features
+          )
+          helper="$work/target/release/conclave-audio-helper"
+          test -x "$helper"
+          needed="$(readelf -W -d "$helper")"
+          grep -F 'Shared library: [libpipewire-0.3.so.0]' <<< "$needed"
+          if grep -E '\((RPATH|RUNPATH)\)' <<< "$needed"; then
+            echo "Unexpected helper runtime search path" >&2
+            exit 1
+          fi
+          echo "helper=$helper" >> "$GITHUB_OUTPUT"
+          echo "libdir=$libdir" >> "$GITHUB_OUTPUT"
+      - name: Obtain and verify pinned AppImage tooling
+        shell: bash
+        run: |
+          tools="$RUNNER_TEMP/conclave-appimage-tools"
+          mkdir -m 700 "$tools"
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 180 \
+            --proto '=https' --proto-redir '=https' \
+            'https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage' \
+            -o "$tools/appimagetool-x86_64.AppImage"
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 180 \
+            --proto '=https' --proto-redir '=https' \
+            'https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64' \
+            -o "$tools/runtime-x86_64"
+          # The continuous asset may be replaced upstream. A changed digest
+          # must fail; review and update the pin instead of running new bytes.
+          (
+            cd "$tools"
+            printf '%s  %s\n' \
+              ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 appimagetool-x86_64.AppImage \
+              617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 runtime-x86_64 | sha256sum --check --strict
+            chmod 700 appimagetool-x86_64.AppImage
+          )
+      - name: Build and inspect real Type 2 AppImage
+        id: package
+        shell: bash
+        env:
+          AUDIO_HELPER: ${{ steps.audio.outputs.helper }}
+          AUDIO_LIBDIR: ${{ steps.audio.outputs.libdir }}
+          RELEASE_TAG: v0.1.2
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          EXPECTED_SHA: 7fd1fe0aabaa917c813698b766b3546cc98536bb
+          OPTIONAL_AUDIO: ${{ steps.source.outputs.optional_audio }}
+          BUILD_IDENTITY: ${{ steps.source.outputs.build_identity }}
+        run: |
+          test "$SOURCE_SHA" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          tools="$RUNNER_TEMP/conclave-appimage-tools"
+          mkdir dist
+          audio_args=()
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            test -n "$AUDIO_HELPER"
+            test -x "$AUDIO_HELPER"
+            test -n "$AUDIO_LIBDIR"
+            test -d "$AUDIO_LIBDIR"
+            audio_args=(--audio-helper "$AUDIO_HELPER" --library-dir "$AUDIO_LIBDIR")
+          elif [[ "$OPTIONAL_AUDIO" != false ]]; then
+            exit 1
+          fi
+          python3 packaging/linux/build_appimage.py \
+            --gui target/release/conclave --cli target/release/conclavectl "${audio_args[@]}" \
+            --arch x86_64 --version "${RELEASE_TAG#v}" \
+            --tool "$tools/appimagetool-x86_64.AppImage" \
+            --tool-sha256 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 \
+            --runtime "$tools/runtime-x86_64" \
+            --runtime-sha256 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 \
+            --output dist/Conclave-x86_64.AppImage
+          image="$PWD/dist/Conclave-x86_64.AppImage"
+          smoke="$(mktemp -d "$RUNNER_TEMP/conclave-appimage-smoke.XXXXXXXX")"
+          (cd "$smoke" && "$image" --appimage-extract)
+          extracted="$smoke/squashfs-root"
+          cmp target/release/conclave "$extracted/usr/bin/conclave"
+          cmp target/release/conclavectl "$extracted/usr/bin/conclavectl"
+          if [[ "$BUILD_IDENTITY" == true ]]; then
+            python3 packaging/linux/verify_build_identity.py \
+              --version "${RELEASE_TAG#v}" --source "$SOURCE_SHA" "$extracted/AppRun"
+          elif [[ "$BUILD_IDENTITY" != false ]]; then
+            exit 1
+          fi
+          cmp LICENSE "$extracted/usr/share/licenses/conclave/LICENSE"
+          test -x "$extracted/AppRun"
+          test -f "$extracted/conclave.desktop"
+          test -f "$extracted/conclave.svg"
+          # Historical explicitly selected CI-verified ancestors may predate
+          # PDF support. Require the offline smoke for any source declaring it.
+          pdf_feature="$(python3 -c 'import tomllib; print(int("pdf-preview" in tomllib.load(open("Cargo.toml", "rb")).get("features", {})))')"
+          if [[ "$pdf_feature" == 1 ]]; then
+            python3 packaging/linux/smoke_pdf_worker.py "$extracted/usr/bin/conclave"
+          elif [[ "$pdf_feature" != 0 ]]; then
+            exit 1
+          fi
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            cmp "$AUDIO_HELPER" "$extracted/usr/bin/conclave-audio-helper"
+            cmp crates/audio-helper/assets/conclave-audio.conf "$extracted/usr/bin/conclave-audio-config/conclave-audio.conf"
+            cmp crates/audio-helper/DEPENDENCY-LICENSES.txt "$extracted/usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"
+            test -x "$extracted/usr/bin/conclave-audio-helper"
+            test ! -L "$extracted/usr/bin/conclave-audio-helper"
+          fi
+          python3 - "$image" "$extracted" <<'PY'
+          import hashlib, json, os, pathlib, re, stat, sys
+          with open(sys.argv[1], "rb") as image:
+              h = image.read(11)
+          if h[:4] != b"\x7fELF" or h[8:11] != b"AI\x02":
+              raise SystemExit("Not a Type 2 AppImage")
+          root = pathlib.Path(sys.argv[2])
+          observed = json.loads((root / "usr/share/conclave/runtime-dependencies.json").read_text())
+          floor = tuple(map(int, observed["minimum_detected_glibc"].split(".")))
+          if floor > (2, 39):
+              raise SystemExit("Release exceeds glibc 2.39 baseline; review build runner")
+          if observed["architecture"] != "x86_64":
+              raise SystemExit("Unexpected package architecture")
+          for name in ("cli", "gui"):
+              f = "target/release/" + ("conclavectl" if name == "cli" else "conclave")
+              with open(f, "rb") as binary:
+                  if hashlib.file_digest(binary, "sha256").hexdigest() != observed[name + "_sha256"]:
+                      raise SystemExit("Embedded binary provenance mismatch")
+          def audio_soname(name):
+              return re.fullmatch(r"lib(?:pipewire(?:-.*)?|spa(?:-.*)?)\.so(?:\..*)?", name) is not None
+          if any(audio_soname(name) for name in observed["host_dt_needed"]):
+              raise SystemExit("Main GUI/CLI unexpectedly depends on optional audio")
+          if observed["bundled_sonames"] or list((root / "usr/lib").iterdir()):
+              raise SystemExit("Unexpected bundled runtime libraries")
+          audio = observed.get("optional_audio")
+          entries = (
+              ("helper_sha256", "usr/bin/conclave-audio-helper", 0o755),
+              ("config_sha256", "usr/bin/conclave-audio-config/conclave-audio.conf", 0o644),
+              ("licenses_sha256", "usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt", 0o644),
+          )
+          if os.environ["OPTIONAL_AUDIO"] == "true":
+              if not isinstance(audio, dict) or "libpipewire-0.3.so.0" not in audio["host_dt_needed"]:
+                  raise SystemExit("Missing independent audio helper dependency report")
+              audio_floor = tuple(map(int, audio["minimum_detected_glibc"].split(".")))
+              if audio_floor > floor:
+                  raise SystemExit("Package glibc floor excludes the audio helper")
+              config_dir = root / "usr/bin/conclave-audio-config"
+              if config_dir.is_symlink() or {p.name for p in config_dir.iterdir()} != {"conclave-audio.conf"}:
+                  raise SystemExit("Unexpected audio configuration directory")
+              for field, rel, mode in entries:
+                  path = root / rel
+                  if path.is_symlink() or not path.is_file() or stat.S_IMODE(path.stat().st_mode) != mode:
+                      raise SystemExit("Unexpected audio helper file or mode")
+                  with path.open("rb") as stream:
+                      if hashlib.file_digest(stream, "sha256").hexdigest() != audio[field]:
+                          raise SystemExit("Embedded audio helper provenance mismatch")
+          else:
+              # Historical packages may not yet contain the report key.
+              if audio is not None or any((root / rel).exists() or (root / rel).is_symlink()
+                                          for _, rel, _ in entries):
+                  raise SystemExit("Unexpected audio helper in historical release")
+              config_dir = root / "usr/bin/conclave-audio-config"
+              if config_dir.exists() or config_dir.is_symlink():
+                  raise SystemExit("Unexpected audio helper configuration directory")
+          PY
+          for mode in runtime extracted; do
+            dir="$smoke/$mode"
+            mkdir -m 700 "$dir"
+            mkdir -m 700 "$dir/home" "$dir/config" "$dir/data" "$dir/cache" "$dir/state" "$dir/runtime"
+            clean=(PATH=/usr/bin:/bin HOME="$dir/home" XDG_CONFIG_HOME="$dir/config"
+              XDG_DATA_HOME="$dir/data" XDG_CACHE_HOME="$dir/cache"
+              XDG_STATE_HOME="$dir/state" XDG_RUNTIME_DIR="$dir/runtime" TMPDIR="$dir/runtime")
+            if [[ "$mode" = runtime ]]; then
+              env -i "${clean[@]}" "$image" --appimage-extract-and-run --cli status > "$dir/status.json"
+            else
+              env -i "${clean[@]}" "$extracted/AppRun" --cli status > "$dir/status.json"
+            fi
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$dir/status.json"
+          done
+          # Exercise the actual extracted desktop entry in a private,
+          # intentionally display-less environment. Do not start a provider,
+          # grant anything or claim a real desktop launch.
+          dir="$smoke/gui-no-display"
+          mkdir -m 700 "$dir" "$dir/home" "$dir/config" "$dir/data" "$dir/cache" "$dir/state" "$dir/runtime"
+          clean=(PATH=/usr/bin:/bin HOME="$dir/home" XDG_CONFIG_HOME="$dir/config"
+            XDG_DATA_HOME="$dir/data" XDG_CACHE_HOME="$dir/cache"
+            XDG_STATE_HOME="$dir/state" XDG_RUNTIME_DIR="$dir/runtime" TMPDIR="$dir/runtime"
+            CONCLAVE_DATA_PATH="$dir/workspace.json"
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$dir/runtime/no-session-bus"
+            DBUS_SYSTEM_BUS_ADDRESS="unix:path=$dir/runtime/no-system-bus")
+          status=0
+          timeout -k 2s 20s env -i "${clean[@]}" "$extracted/AppRun" > "$dir/stdout" 2> "$dir/stderr" || status=$?
+          test "$status" -eq 1
+          test ! -s "$dir/stdout"
+          grep -Fx 'Conclave could not open its main window: no graphical session is connected.' "$dir/stderr"
+          (cd dist && sha256sum Conclave-x86_64.AppImage > Conclave-x86_64.AppImage.sha256)
+          echo "sha256=$(sha256sum "$image" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "glibc=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["minimum_detected_glibc"])' "$extracted/usr/share/conclave/runtime-dependencies.json")" >> "$GITHUB_OUTPUT"
+      - name: Transfer verified AppImage without archiving
+        id: image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.AppImage
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Transfer checksum without archiving
+        id: checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.AppImage.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
