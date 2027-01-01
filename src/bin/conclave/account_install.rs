@@ -84,10 +84,12 @@ impl View {
                         "Credential not changed: workspace/account conflicts with this existing destination. No route was changed.".into(),
                     Error::Invalid("Dot credential workspace ID") =>
                         "Credential not changed: invalid workspace ID in JSON.".into(),
+                    Error::Invalid("malformed Dot JSON") =>
+                        "Credential not changed: JSON is malformed or incomplete. Paste one complete JSON object.".into(),
                     Error::Invalid("Dot session JSON") =>
-                        "Credential not changed: invalid session JSON. Paste one supported object with accessToken and account.id, or only accessToken; no refresh tokens or cookies.".into(),
+                        "Credential not changed: session JSON does not match the supported schema. Expected accessToken and account.id strings; missing fields, wrong types, duplicate keys and additional credentials or ambiguous identity fields are rejected.".into(),
                     Error::Invalid("Dot credential JSON") =>
-                        "Credential not changed: invalid credential JSON. Paste one access-token record or session object, not a bundle.".into(),
+                        "Credential not changed: JSON does not match the supported object format. Duplicate keys, collections and credential bundles are unsupported.".into(),
                     Error::Invalid("Dot access token") =>
                         "Credential not changed: paste accessToken without quotes (optional Bearer prefix), or supported ChatGPT session JSON. No refresh tokens.".into(),
                     _ => format!("Credential not changed: {e}"),

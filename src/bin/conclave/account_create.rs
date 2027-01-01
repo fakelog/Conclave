@@ -80,10 +80,12 @@ impl View {
             Error::Limit => "Credential exceeds the local limit (64 KiB JSON / 16 KiB access token).".into(),
             Error::Invalid("Dot access token") =>
                 "Invalid access token. Paste the accessToken value without quotes (optional Bearer prefix), or a supported ChatGPT session JSON. Refresh tokens are unsupported.".into(),
+            Error::Invalid("malformed Dot JSON") =>
+                "Credential JSON is malformed or incomplete. Paste one complete JSON object.".into(),
             Error::Invalid("Dot session JSON") =>
-                "Invalid ChatGPT session JSON. Expected accessToken and account.id; refresh tokens, cookies and extra credential fields are unsupported. Alternatively paste only accessToken.".into(),
+                "ChatGPT session JSON does not match the supported schema. Expected accessToken and account.id strings. Missing fields, wrong types, duplicate keys and additional credentials or ambiguous identity fields are rejected.".into(),
             Error::Invalid("Dot credential JSON") =>
-                "Invalid credential JSON. Paste one access-token record or supported ChatGPT session object, not a collection or credential bundle.".into(),
+                "Credential JSON does not match the supported object format. Duplicate keys, collections and credential bundles are unsupported.".into(),
             _ => error.to_string(),
         }
     }

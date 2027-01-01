@@ -209,7 +209,7 @@ fn exercise() {
         w.render_frame(cx);
         for (raw, expected) in [
             (r#"{"accessToken":"synthetic-wrong-A","account":{"id":"other-workspace"}}"#, "conflicts"),
-            (r#"{"accessToken":"synthetic-forbidden-A","account":{"id":"fixture-workspace"},"sessionToken":"PRIVATE_METADATA"}"#, "invalid session JSON"),
+            (r#"{"accessToken":"synthetic-forbidden-A","account":{"id":"fixture-workspace"},"sessionToken":"PRIVATE_METADATA"}"#, "session JSON does not match the supported schema"),
         ] {
             set_input(w, cx, raw);
             super::reveal_inspector_section(w, "unlock", cx);
