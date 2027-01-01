@@ -1,0 +1,113 @@
+name: Validate selective session import
+on:
+  push:
+    branches: ['validation/conclave-session-selective-fmt']
+permissions:
+  contents: read
+concurrency:
+  group: conclave-session-selective-fmt-validation
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+  VALIDATION_SOURCE_SHA: 3cf94a9ef53aac433b310ef7cbcc9f27658c86ed
+  VALIDATION_SOURCE_TREE: 8c966470b9a80a24135b55446d24d35407f0d6ce
+jobs:
+  core:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.VALIDATION_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify immutable source and pinned compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/validation/conclave-session-selective-fmt
+          test "$(git rev-parse HEAD)" = "$VALIDATION_SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$VALIDATION_SOURCE_TREE"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - run: cargo fmt --all --check
+      - name: Run full core and require exact selective session test witnesses
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CONCLAVE_API_KEY DOTPOOL_API_KEY CONCLAVE_DATA_PATH DOTPOOL_DATA_PATH
+          cargo test --locked --no-default-features 2>&1 | tee "$RUNNER_TEMP/core.log"
+          grep -Fx 'test dot_credentials::tests::pasted_session_streams_unrelated_metadata_without_relaxing_identity ... ok' "$RUNNER_TEMP/core.log"
+          grep -Fx 'test dot_credentials::tests::pasted_session_diagnostics_classify_without_echoing_user_data ... ok' "$RUNNER_TEMP/core.log"
+          grep -Fx 'test dot_credentials::tests::pasted_session_rejects_ambiguous_schema_and_secrets_recursively ... ok' "$RUNNER_TEMP/core.log"
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+  desktop:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.VALIDATION_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify immutable source and pinned compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/validation/conclave-session-selective-fmt
+          test "$(git rev-parse HEAD)" = "$VALIDATION_SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$VALIDATION_SOURCE_TREE"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - name: Install Linux desktop build and software-rendering dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils pkg-config python3 \
+            libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xkb-dev libudev-dev libgl-dev libegl-dev \
+            libvulkan1 mesa-vulkan-drivers
+      - name: Lint and build native GUI and CLI
+        shell: bash
+        run: |
+          cargo clippy --locked --features desktop-smoke --all-targets -- -D warnings
+          cargo build --locked --bins
+      - name: Verify synthetic account-create, install and paste in stock offscreen GUI
+        shell: bash
+        run: |
+          set -euo pipefail
+          icd_list="$(dpkg-query -L mesa-vulkan-drivers | grep -E '/vulkan/icd\.d/lvp_icd(\.[^/]+)?\.json$')"
+          mapfile -t icds <<< "$icd_list"
+          test "${#icds[@]}" -eq 1
+          test -r "${icds[0]}"
+          export VK_DRIVER_FILES="${icds[0]}"
+          export VK_ICD_FILENAMES="${icds[0]}"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export WGPU_BACKEND=vulkan
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/conclave-runtime.XXXXXXXX")"
+          export XDG_CACHE_HOME="$(mktemp -d "$RUNNER_TEMP/conclave-render-cache.XXXXXXXX")"
+          chmod 700 "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS
+          unset CONCLAVE_API_KEY DOTPOOL_API_KEY CONCLAVE_DATA_PATH DOTPOOL_DATA_PATH
+          for fixture in \
+            desktop_account_install_smoke::native_account_install_offscreen \
+            desktop_add_form_accessibility_smoke::add_form_accessibility_standard \
+            desktop_add_form_accessibility_smoke::add_form_accessibility_compact
+          do
+            cargo test --locked --features desktop-smoke --bin conclave -- "$fixture" --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/gui.log"
+            grep -Fx "test $fixture ... ok" "$RUNNER_TEMP/gui.log"
+            grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gui.log"
+          done
