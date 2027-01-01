@@ -18878,19 +18878,55 @@ fn main() {
             std::process::exit(1);
         }
     };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Startup {
+        Pending,
+        Opened,
+        Failed,
+    }
+    let startup = std::rc::Rc::new(std::cell::Cell::new(Startup::Pending));
+    let startup_in_app = startup.clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            // GPUI on Linux can automatically start headless. That is valid
+            // for its test platform, but not for Conclave's desktop entry.
+            #[cfg(target_os = "linux")]
+            if cx.graphical_environment().is_none() {
+                eprintln!(
+                    "Conclave could not open its main window: no graphical session is connected."
+                );
+                startup_in_app.set(Startup::Failed);
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+                return;
+            }
             gpui_kit::init(cx);
             cx.set_app_identity(live_notices::APP_ID, "Conclave");
             bind_navigation_keys(cx);
             let opts =
                 main_window_options(WindowBounds::centered(None, size(px(1260.), px(820.)), cx));
-            gpui_kit::open_window(opts, cx, move |window, cx| {
+            let opening = gpui_kit::open_window(opts, cx, move |window, cx| {
                 cx.new(|cx| View::new(store, data, window, cx))
+            });
+            cx.spawn(async move |cx| match opening.await {
+                Ok(_) => startup_in_app.set(Startup::Opened),
+                Err(error) => {
+                    eprintln!("Conclave could not open its main window: {error:#}");
+                    startup_in_app.set(Startup::Failed);
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
+    if startup.get() == Startup::Pending {
+        eprintln!("Conclave exited before opening its main window.");
+    }
+    if startup.get() != Startup::Opened {
+        std::process::exit(1);
+    }
 }
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]

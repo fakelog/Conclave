@@ -111,6 +111,14 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build native GUI and CLI
         run: cargo build --locked --bins
+      - name: Verify desktop entry failure without a graphical session
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_TERM_COLOR=never cargo test --locked --test desktop_entry -- --test-threads=1 | tee "$RUNNER_TEMP/conclave-entry-tests.log"
+          grep -Fx 'test no_graphical_session_reports_startup_failure_and_exits_nonzero ... ok' "$RUNNER_TEMP/conclave-entry-tests.log"
+          grep -Fx 'test version_still_exits_successfully_without_a_graphical_session ... ok' "$RUNNER_TEMP/conclave-entry-tests.log"
       - name: Ensure optional audio is not linked into main GUI or CLI
         if: runner.os == 'Linux'
         shell: bash
