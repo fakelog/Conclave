@@ -57,7 +57,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Select the immutable reviewed main ancestor and verify version
+      - name: Select the immutable dispatched main commit and verify version
         id: base
         shell: bash
         env:
@@ -137,79 +137,6 @@ jobs:
               print("release_tag=" + tag, file=out)
           PY
           echo "sha=$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
-      - name: Require successful exact CI for the reviewed base
-        id: ci
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ steps.base.outputs.sha }}
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
-          OPTIONAL_AUDIO: ${{ steps.base.outputs.optional_audio }}
-        run: |
-          test "$SOURCE_SHA" = "$EXPECTED_SHA"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          python3 - <<'PY'
-          import json, os, re, subprocess
-          sha = os.environ["SOURCE_SHA"]
-          repo = os.environ["GITHUB_REPOSITORY"]
-          if not re.fullmatch(r"[0-9a-f]{40}", sha):
-              raise SystemExit("Invalid selected source SHA")
-          def get_complete(path, field, *params):
-              # Exact SHA normally returns one CI run. Never treat an
-              # incomplete response or API error as sufficient evidence.
-              command = ["gh", "api", "--method", "GET", path, "-F", "per_page=100"]
-              for parameter in params:
-                  command.extend(["-f", parameter])
-              result = subprocess.run(command, check=True, capture_output=True, timeout=60)
-              data = json.loads(result.stdout)
-              rows = data[field]
-              if not isinstance(rows, list) or type(data["total_count"]) is not int or data["total_count"] != len(rows):
-                  raise SystemExit("Incomplete CI evidence")
-              return rows
-          runs = [run for event in ("push", "workflow_dispatch") for run in get_complete(
-              f"repos/{repo}/actions/workflows/ci.yml/runs", "workflow_runs",
-              f"head_sha={sha}", "branch=main", f"event={event}", "status=success",
-          )]
-          if not runs:
-              raise SystemExit("No successful CI for this exact commit")
-          for run in runs:
-              if not (
-                  run["head_sha"] == sha
-                  and run["head_branch"] == "main"
-                  and run["event"] in ("push", "workflow_dispatch")
-                  and run["path"] == ".github/workflows/ci.yml"
-                  and run["status"] == "completed"
-                  and run["conclusion"] == "success"
-                  and run["repository"]["full_name"].lower() == repo.lower()
-                  and run["head_repository"]["full_name"].lower() == repo.lower()
-                  and type(run["id"]) is int and run["id"] > 0
-                  and type(run["run_attempt"]) is int and run["run_attempt"] > 0
-              ):
-                  raise SystemExit("CI run evidence does not match the exact requested source")
-          run = max(runs, key=lambda row: row["id"])
-          run_id, attempt = run["id"], run["run_attempt"]
-          jobs = get_complete(
-              f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs",
-          )
-          required = ["core (ubuntu-26.04)", "desktop (ubuntu-26.04)"]
-          optional_audio = os.environ["OPTIONAL_AUDIO"]
-          if optional_audio == "true":
-              required.extend(["audio (ubuntu-24.04)", "audio (ubuntu-26.04)"])
-          elif optional_audio != "false":
-              raise SystemExit("Invalid optional audio selection")
-          for name in required:
-              exact = [job for job in jobs if job["name"] == name]
-              if len(exact) != 1 or not (
-                  exact[0]["run_id"] == run_id
-                  and exact[0]["head_sha"] == sha
-                  and exact[0]["status"] == "completed"
-                  and exact[0]["conclusion"] == "success"
-              ):
-                  raise SystemExit(f"Required Linux CI job {name} must pass in the same exact attempt")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print(f"run_id={run_id}", file=out)
-              print(f"attempt={attempt}", file=out)
-          PY
       - name: Prepare one local patch-version commit
         id: source
         shell: bash
@@ -485,8 +412,7 @@ jobs:
           test -x "$extracted/AppRun"
           test -f "$extracted/conclave.desktop"
           test -f "$extracted/conclave.svg"
-          # Historical explicitly selected CI-verified ancestors may predate
-          # PDF support. Require the offline smoke for any source declaring it.
+          # Require the offline PDF smoke whenever the source declares support.
           pdf_feature="$(python3 -c 'import tomllib; print(int("pdf-preview" in tomllib.load(open("Cargo.toml", "rb")).get("features", {})))')"
           if [[ "$pdf_feature" == 1 ]]; then
             python3 packaging/linux/smoke_pdf_worker.py "$extracted/usr/bin/conclave"

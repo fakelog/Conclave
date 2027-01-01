@@ -2,13 +2,13 @@
 
 ## GitHub Actions
 
-Run a manual workflow on main with its current, successful-CI commit SHA:
+Run a manual workflow on main with its current commit SHA:
 
 - **Build Linux Packages**: Bundle, AppImage or both; artifact only.
 - **Build Linux Bundle**: Bundle only.
 - **Release Linux AppImage**: build and publish; the prerelease option is enabled by default.
 
-A verified build reserves one patch version in `Cargo.toml` and `Cargo.lock` and runs CI on that exact commit. The release tag is derived from this version. Push CI never bumps it. Download the package and its SHA-256 file only after the entire run succeeds; failed post-reservation CI leaves the version reserved without a release.
+Packaging starts without waiting for the preceding push CI. A verified build reserves one patch version in `Cargo.toml` and `Cargo.lock` and runs CI on that exact commit. The release tag is derived from this version. Push CI never bumps it. Download the package and its SHA-256 file only after the entire run succeeds; failed post-reservation CI leaves the version reserved without a release.
 
 ## AppImage locally
 

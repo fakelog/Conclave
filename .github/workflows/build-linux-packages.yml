@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       expected_sha:
-        description: 'Exact current main commit with successful Linux CI'
+        description: 'Exact current main commit SHA'
         required: true
         type: string
       format:
