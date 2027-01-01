@@ -52,8 +52,11 @@ fn paste_error(error: &Error) -> &'static str {
         Error::Invalid("embedded whitespace in raw credential paste") => {
             "Credential paste contains embedded tabs or line breaks. Paste one complete access token."
         }
+        Error::Invalid("malformed Dot JSON") => {
+            "Credential paste contains malformed or incomplete JSON. Paste one complete object."
+        }
         Error::Invalid("Dot credential JSON") => {
-            "Credential paste contains malformed JSON. Paste one complete object or accessToken."
+            "Credential paste does not match the supported object format. Duplicate keys and credential bundles are unsupported."
         }
         _ => "Credential paste rejected. Existing input was not changed.",
     }

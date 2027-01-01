@@ -130,40 +130,6 @@ fn metadata_key<E: de::Error>(key: &str) -> std::result::Result<(), E> {
     Ok(())
 }
 
-#[derive(Default)]
-struct DiscardedObject;
-#[derive(Default)]
-struct DiscardedString;
-#[derive(Default)]
-struct DiscardedBool;
-
-impl<'de> Deserialize<'de> for DiscardedString {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct StringVisitor;
-        impl<'de> de::Visitor<'de> for StringVisitor {
-            type Value = DiscardedString;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("session metadata string")
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
-                Ok(DiscardedString)
-            }
-            fn visit_string<E: de::Error>(
-                self,
-                value: String,
-            ) -> std::result::Result<Self::Value, E> {
-                drop(Zeroizing::new(value));
-                Ok(DiscardedString)
-            }
-        }
-        deserializer.deserialize_str(StringVisitor)
-    }
-}
-impl<'de> Deserialize<'de> for DiscardedBool {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        bool::deserialize(deserializer).map(|_| DiscardedBool)
-    }
-}
 struct DiscardedValue {
     depth: usize,
 }
@@ -241,26 +207,6 @@ fn discard_metadata_map<'de, A: de::MapAccess<'de>>(
     }
     Ok(())
 }
-impl<'de> Deserialize<'de> for DiscardedObject {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct ObjectVisitor;
-        impl<'de> de::Visitor<'de> for ObjectVisitor {
-            type Value = DiscardedObject;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("session user object")
-            }
-            fn visit_map<A: de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                discard_metadata_map(map, 0)?;
-                Ok(DiscardedObject)
-            }
-        }
-        deserializer.deserialize_map(ObjectVisitor)
-    }
-}
-
 struct SessionAccount {
     id: Secret,
 }
@@ -284,7 +230,7 @@ impl<'de> Deserialize<'de> for SessionAccount {
                     match key.as_str() {
                         "id" => id = Some(map.next_value::<Secret>()?),
                         "planType" => {
-                            map.next_value::<DiscardedString>()?;
+                            map.next_value_seed(DiscardedValue { depth: 1 })?;
                         }
                         _ => {
                             if normalized_key(&key) == "id" || normalized_key(&key) == "plantype" {
@@ -304,25 +250,48 @@ impl<'de> Deserialize<'de> for SessionAccount {
     }
 }
 
-/// The public session shape consumed by BotArk's importDotCredentialsFromRaw
-/// and trySyncFromElectronPartition. Only accessToken, account.id survive
-/// decoding. Other known harmless top-level metadata is discarded. All other
-/// top-level keys, including renewable tokens, account aliases and collections,
-/// are rejected instead of guessing a record.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Single pasted session: retain only the exact accessToken and account.id.
+/// Other ordinary metadata is streamed into the bounded discard visitor;
+/// credential/routing keys and duplicates remain errors at every depth.
 struct PastedSessionRecord {
-    #[serde(rename = "accessToken")]
     access_token: Secret,
     account: SessionAccount,
-    #[serde(default, rename = "user")]
-    _user: DiscardedObject,
-    #[serde(default, rename = "expires")]
-    _expires: DiscardedString,
-    #[serde(default, rename = "authProvider")]
-    _auth_provider: DiscardedString,
-    #[serde(default, rename = "isNewUser")]
-    _is_new_user: DiscardedBool,
+}
+impl<'de> Deserialize<'de> for PastedSessionRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct SessionVisitor;
+        impl<'de> de::Visitor<'de> for SessionVisitor {
+            type Value = PastedSessionRecord;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("single session object")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut access_token = None;
+                let mut account = None;
+                let mut seen = KeySet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let key = Zeroizing::new(key);
+                    unique_key(&mut seen, &key)?;
+                    match key.as_str() {
+                        "accessToken" => access_token = Some(map.next_value::<Secret>()?),
+                        "account" => account = Some(map.next_value::<SessionAccount>()?),
+                        _ => {
+                            metadata_key(&key)?;
+                            map.next_value_seed(DiscardedValue { depth: 1 })?;
+                        }
+                    }
+                }
+                Ok(PastedSessionRecord {
+                    access_token: access_token.ok_or_else(|| de::Error::custom("session access token required"))?,
+                    account: account.ok_or_else(|| de::Error::custom("session account required"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(SessionVisitor)
+    }
 }
 
 /// Classify a bounded JSON object's *top-level* account marker only.
@@ -337,6 +306,16 @@ struct CredentialJsonShape {
     session: bool,
     canonical_workspace: bool,
 }
+// Classify only serde_json's public error category. Never render its error
+// message: it may quote a user-supplied field name or value.
+fn redacted_json_error(error: serde_json::Error, schema: &'static str) -> Error {
+    use serde_json::error::Category;
+    match error.classify() {
+        Category::Data => Error::Invalid(schema),
+        Category::Syntax | Category::Eof | Category::Io => Error::Invalid("malformed Dot JSON"),
+    }
+}
+
 fn credential_json_shape(json: &[u8]) -> Result<CredentialJsonShape> {
     if json.len() > MAX_DOT_CREDENTIAL_JSON {
         return Err(Error::Limit);
@@ -366,10 +345,10 @@ fn credential_json_shape(json: &[u8]) -> Result<CredentialJsonShape> {
     let mut deserializer = serde_json::Deserializer::from_slice(json);
     let shape = deserializer
         .deserialize_map(Shape)
-        .map_err(|_| Error::Invalid("Dot credential JSON"))?;
+        .map_err(|error| redacted_json_error(error, "Dot credential JSON"))?;
     deserializer
         .end()
-        .map_err(|_| Error::Invalid("Dot credential JSON"))?;
+        .map_err(|error| redacted_json_error(error, "Dot credential JSON"))?;
     Ok(shape)
 }
 
@@ -534,8 +513,8 @@ impl CredentialImport {
         if json.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
             return Err(Error::Invalid("Dot session JSON"));
         }
-        let record: PastedSessionRecord =
-            serde_json::from_slice(json).map_err(|_| Error::Invalid("Dot session JSON"))?;
+        let record: PastedSessionRecord = serde_json::from_slice(json)
+            .map_err(|error| redacted_json_error(error, "Dot session JSON"))?;
         let Secret(access_token) = record.access_token;
         let Secret(workspace) = record.account.id;
         validate_access_token(&access_token)?;
@@ -1024,6 +1003,76 @@ mod tests {
     }
 
     #[test]
+    fn pasted_session_streams_unrelated_metadata_without_relaxing_identity() {
+        let mut account = dot();
+        account.set_dot_account_id("workspace-fixture").unwrap();
+        let valid = br#"{
+            "accessToken":"opaque-fixture-access",
+            "user":null, "expires":123, "isNewUser":"recorded",
+            "account":{"id":"workspace-fixture","planType":null,"extra":[1,false]},
+            "newMetadata":{"details":[null,{"label":"PRIVATE_FIXTURE"}]},
+            "other":true
+        }"#;
+        let preview = CredentialImport::prepare_session_record(&account, valid).unwrap();
+        assert_eq!(preview.target(), &account);
+        assert!(!format!("{preview:?}").contains("PRIVATE_FIXTURE"));
+        let new_account = crate::dot_account_create::NewDotAccountReview::prepare_pasted(&dot(), valid)
+            .unwrap();
+        assert_eq!(new_account.account().dot_account_id.as_deref(), Some("workspace-fixture"));
+        let mut snapshot = crate::Snapshot::default();
+        snapshot.add_account(account.clone()).unwrap();
+        assert!(crate::credential_fence::InstallSessionReview::prepare_pasted(
+            &snapshot, &Credentials::default(), account.id, valid
+        ).is_ok());
+        let mut different = dot();
+        different.set_dot_account_id("different-workspace").unwrap();
+        assert!(matches!(
+            CredentialImport::prepare_session_record(&different, valid),
+            Err(Error::Conflict)
+        ));
+        for rejected in [
+            br#"{"account":{"id":"workspace-fixture"}}"#.as_slice(),
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"Access_Token":null}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"ACCOUNT":null}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"metadata":{"nested":{"cookie":"PRIVATE_FIXTURE"}}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"metadata":{"workspace_id":"other"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"metadata":{"name":1,"name":2}}"#,
+        ] {
+            assert!(CredentialImport::prepare_session_record(&account, rejected).is_err());
+        }
+    }
+
+    #[test]
+    fn pasted_session_diagnostics_classify_without_echoing_user_data() {
+        let mut account = dot();
+        account.set_dot_account_id("workspace-fixture").unwrap();
+        let malformed = br#"{"accessToken":"PRIVATE_FIXTURE","account":{"#;
+        assert!(matches!(
+            CredentialImport::prepare_session_record(&account, malformed),
+            Err(Error::Invalid("malformed Dot JSON"))
+        ));
+        assert!(matches!(
+            json_is_session_record(malformed),
+            Err(Error::Invalid("malformed Dot JSON"))
+        ));
+        let rejected: &[&[u8]] = &[
+            br#"{"accessToken":"PRIVATE_FIXTURE","account":{}}"#,
+            br#"{"accessToken":"PRIVATE_FIXTURE","account":{"id":10}}"#,
+            br#"{"accessToken":"PRIVATE_FIXTURE","account":{"id":"workspace-fixture"},"refreshToken":"PRIVATE_FIXTURE"}"#,
+        ];
+        for raw in rejected {
+            let err = CredentialImport::prepare_session_record(&account, raw).unwrap_err();
+            assert!(matches!(err, Error::Invalid("Dot session JSON")));
+            let redacted = format!("{err} {err:?}");
+            assert!(!redacted.contains("PRIVATE_FIXTURE") && !redacted.contains("PRIVATE_FIELD"));
+        }
+        let duplicate = br#"{"accessToken":"PRIVATE_FIXTURE","accessToken":"OTHER_PRIVATE"}"#;
+        let err = json_is_session_record(duplicate).unwrap_err();
+        assert!(matches!(err, Error::Invalid("Dot credential JSON")));
+        assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+    }
+
+    #[test]
     fn pasted_session_rejects_ambiguous_schema_and_secrets_recursively() {
         let mut account = dot();
         account.set_dot_account_id("workspace-fixture").unwrap();
@@ -1041,9 +1090,6 @@ mod tests {
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"chatgptAccountId":"workspace-fixture"}"#,
             br#"{"accessToken":"opaque-fixture","user":{"id":"workspace-fixture"}}"#,
             br#"{"accessToken":"opaque-fixture","account":{"id":123}}"#,
-            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture","planType":123}}"#,
-            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":[]}"#,
-            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":null}"#,
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"name":"x","name":"y"}}"#,
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"details":{"x":1,"x":1}}}"#,
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"list":[{"name":"x","name":"x"}]}}"#,
@@ -1054,8 +1100,6 @@ mod tests {
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"extra":{"accounts":[]}}}"#,
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"other":{"accountId":"other"}}}"#,
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"other":{"proxy_url":"PRIVATE_SECRET"}}}"#,
-            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"expires":123}"#,
-            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"unknown":"PRIVATE_SECRET"}"#,
             br#"{"accessToken":"rt_PRIVATE_SECRET","account":{"id":"workspace-fixture"}}"#,
             br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"}} true"#,
         ];
